@@ -64,8 +64,6 @@ use brokk_bifrost_analysis::analyzer::usages::call_shape::{CallShapeReport, call
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSyntaxKind;
 
-use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
-
 use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
@@ -360,6 +358,11 @@ fn resolve_outgoing(
         let Some(profile) = go.context_profile_for_file(
             &brokk_bifrost_core::path_utils::rel_path_string(caller.source()),
         ) else {
+            if cancellation.is_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                ));
+            }
             return Ok(SelectedResolutionOperationOutcome::Unavailable(
                 brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable::GoContextUnavailable {
                     persisted_relative_path: caller.source().rel_path().to_string_lossy().into_owned(),
@@ -371,6 +374,11 @@ fn resolve_outgoing(
             .analyzer_store()
             .selected_go_context(snapshot, &profile)?
         else {
+            if cancellation.is_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                ));
+            }
             return Ok(SelectedResolutionOperationOutcome::Unavailable(
                 brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable::GoContextUnavailable {
                     persisted_relative_path: caller.source().rel_path().to_string_lossy().into_owned(),
@@ -827,19 +835,6 @@ fn resolve_outgoing(
                         // arguments are separate shapes.
                         continue;
                     }
-                    if let Some(site) = workspace_unqualified_call_site(
-                        analyzer,
-                        caller,
-                        &source,
-                        &tree,
-                        &shapes[call_index],
-                        &session,
-                        budget,
-                        cancellation,
-                    ) {
-                        result.sites.push(site);
-                        continue;
-                    }
                     let external = external_call(
                         analyzer,
                         go,
@@ -1089,19 +1084,6 @@ fn resolve_outgoing(
                 )
                 .is_some()
                 {
-                    continue;
-                }
-                if let Some(site) = workspace_unqualified_call_site(
-                    analyzer,
-                    caller,
-                    &source,
-                    &tree,
-                    shape,
-                    &session,
-                    budget,
-                    cancellation,
-                ) {
-                    result.sites.push(site);
                     continue;
                 }
                 result.diagnostics.push(diagnostic(
@@ -1943,79 +1925,6 @@ fn selected_syntax<'tree>(
         WalkControl::Continue
     });
     GoSelectedSyntax { calls, unreadable }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn workspace_unqualified_call_site(
-    analyzer: &dyn IAnalyzer,
-    caller: &CodeUnit,
-    source: &str,
-    tree: &tree_sitter::Tree,
-    shape: &GoCallShape,
-    session: &ResolutionSession,
-    budget: ReceiverAnalysisBudget,
-    cancellation: &CancellationToken,
-) -> Option<CallSite> {
-    let callee_range = shape.report.outcome.callee_range?;
-    let text = source.get(callee_range.start_byte..callee_range.end_byte)?;
-    let site = ResolvedReferenceSite {
-        path: brokk_bifrost_core::path_utils::rel_path_string(caller.source()),
-        text: text.to_owned(),
-        range: callee_range,
-        focus_start_byte: callee_range.start_byte,
-        focus_end_byte: callee_range.end_byte,
-    };
-    let resolution =
-        crate::analyzer::usages::get_definition::go::go_native_workspace_unqualified_call_resolution(
-            BoundedReceiverQuery {
-                analyzer,
-                file: caller.source(),
-                source,
-                tree: Some(tree),
-                site: &site,
-                budget,
-                cancellation: Some(cancellation),
-            },
-            session,
-        )?;
-    if resolution.status != DefinitionLookupStatus::Resolved {
-        return None;
-    }
-    let [callee] = resolution.definitions.as_slice() else {
-        return None;
-    };
-    if !callee.is_function() {
-        return None;
-    }
-    let callee = callee.clone();
-    let call_wide_positions = shape.report.call_wide_positions();
-    let arguments = shape
-        .report
-        .arguments
-        .iter()
-        .zip(&call_wide_positions)
-        .map(|(argument, &(position, written_position))| CallArgument {
-            range: argument.range,
-            name: argument.name.clone(),
-            position,
-            written_position,
-            formal_index: None,
-            formal_name: None,
-            variadic: false,
-            spread: argument.spread,
-        })
-        .collect();
-    Some(CallSite {
-        file: caller.source().clone(),
-        range: shape.report.outcome.range,
-        callee_range,
-        caller: caller.clone(),
-        callee,
-        kind: CallSyntaxKind::Function,
-        proof: UsageProof::Proven,
-        receiver: None,
-        arguments,
-    })
 }
 
 #[cfg(test)]

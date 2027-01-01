@@ -1,28 +1,30 @@
 use super::JavaGraphSource;
 use super::hits;
 use super::resolver::{
-    ReceiverTargetMatch, SuperReceiver, TargetKind, TargetSpec, TypeSegments, argument_list_arity,
-    bare_field_context_matches_target, bare_method_context_matches_target,
+    ReceiverTargetMatch, SuperReceiver, TargetKind, TargetSpec, TerminalType, TypeSegments,
+    argument_list_arity, bare_field_context_matches_target, bare_method_context_matches_target,
     constructor_method_reference_receiver, has_proven_static_import,
     has_proven_static_method_import, infer_type_from_value, is_declaration_name,
     is_ignored_type_context, is_module_type_reference, is_record_pattern_type_reference,
     java_call_has_competing_overload, java_call_receiver_scope, java_method_signatures_match,
     java_owner_declares_same_arity_overload, method_reference_parts, nested_type_for_owner,
-    node_text, receiver_matches_target, receiver_type_matches_target, resolve_field_access_type,
+    node_text, receiver_matches_target, receiver_selector_type, receiver_type_matches_target,
     resolve_field_access_type_segments, resolve_non_nested_type_resolution_from_node,
-    resolve_type_from_node, resolve_type_segments_with_ambiguity, same_owner_context,
-    seed_class_binding, super_receiver, super_receiver_matches_target,
+    resolve_terminal_type, resolve_type_from_node, resolve_type_segments_with_ambiguity,
+    same_owner_context, seed_class_binding, selector_to_record, super_receiver,
+    super_receiver_matches_target,
 };
-use super::return_type::{
-    FileReturnCache, MethodAnonymousReturnCache, MethodReturnCache, java_type_name_components,
-};
+use super::return_type::{FileReturnCache, MethodAnonymousReturnCache, MethodReturnCache};
+use super::value_scope::{Binding, JavaValueName, JavaValueName::*, ValueScope, ValueSite};
 use crate::java::declarations::{
-    JavaScopeDeclaration, java_field_access_is_selector_object as is_member_access_object,
+    JavaScopeDeclaration, is_java_record_component, is_java_type_body, is_java_variable_scope_node,
+    java_declared_binding_type, java_enhanced_for_of_body, java_enhanced_for_value_type,
+    java_field_access_is_selector_object as is_member_access_object, java_record_body_parameters,
     java_scope_declarations,
 };
 use crate::java::graph_support::{
     JavaSource, JavaUsageTypeResolution, is_java_member_type, java_switch_selector_expression,
-    resolve_java_usage_type_components_in, resolve_java_usage_type_resolution_in,
+    resolve_java_usage_type_resolution_in,
 };
 use crate::java::structural::expression_name_node;
 use brokk_bifrost_core::CancellationToken;
@@ -39,7 +41,7 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
 use brokk_bifrost_core::analyzer::usages::model::UsageHit;
 use brokk_bifrost_core::analyzer::usages::parsed_tree::{ParseSpec, ParsedTreeHandle};
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOutcome;
-use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use tree_sitter::Node;
@@ -166,10 +168,25 @@ pub struct ScanCtx<'a> {
     pub method_anonymous_return_cache: &'a MethodAnonymousReturnCache,
     pub file_return_cache: &'a FileReturnCache,
     pub enclosing_cache: HashMap<(usize, usize), hits::EnclosingContext>,
-    class_scope_depths: Vec<usize>,
+    values: ValueScope,
 }
 
 impl ScanCtx<'_> {
+    pub(super) fn value_name(&self, node: Node<'_>) -> JavaValueName {
+        self.values.classify(
+            ValueSite {
+                reads: self.reads,
+                graph: self.graph,
+                java: self.java,
+                file: self.file,
+                source: self.source,
+                ranges: &self.class_ranges,
+                bindings: self.bindings,
+            },
+            node,
+        )
+    }
+
     /// Resolve a spelled type name through Java's own import and package tiers,
     /// against the *realm-aware* declaration index.
     ///
@@ -180,17 +197,10 @@ impl ScanCtx<'_> {
     /// the reference. Only the universe of declarations widens here — Java's
     /// visibility rules are unchanged, so a class in another package still needs
     /// an import (#1239 milestone 4).
-    pub fn resolve_realm_type_components(&self, components: &[String]) -> Option<CodeUnit> {
-        resolve_java_usage_type_components_in(
-            self.java,
-            self.graph.token,
-            self.graph.relational_definitions,
-            self.file,
-            components,
-        )
-    }
-
-    fn resolve_realm_type_resolution(&self, components: &[String]) -> JavaUsageTypeResolution {
+    pub(super) fn resolve_realm_type_resolution(
+        &self,
+        components: &[String],
+    ) -> JavaUsageTypeResolution {
         resolve_java_usage_type_resolution_in(
             self.java,
             self.graph.token,
@@ -384,7 +394,7 @@ fn scan_prepared_file(
         method_anonymous_return_cache: return_caches.method_anonymous_return,
         file_return_cache: return_caches.file_return,
         enclosing_cache: HashMap::default(),
-        class_scope_depths: Vec::new(),
+        values: ValueScope::default(),
     };
     scan_node(
         prepared.parsed.tree().root_node(),
@@ -458,7 +468,7 @@ fn scan_node(
                 continue;
             }
             Work::ExitClassScope => {
-                ctx.class_scope_depths.pop();
+                ctx.values.depths.pop();
                 continue;
             }
             Work::SeedResource(resource) => {
@@ -467,6 +477,9 @@ fn scan_node(
             }
             Work::Visit(node) => node,
         };
+        if let Some(statement) = java_enhanced_for_of_body(node) {
+            seed_enhanced_for_binding(statement, token, ctx);
+        }
         if node.kind() == "try_with_resources_statement" {
             ctx.bindings.enter_scope();
             let resources = node.child_by_field_name("resources");
@@ -494,23 +507,12 @@ fn scan_node(
             continue;
         }
         let enters_class_scope = is_java_type_body(node.kind());
-        let enters_scope = enters_class_scope
-            || matches!(
-                node.kind(),
-                "method_declaration"
-                    | "constructor_declaration"
-                    | "compact_constructor_declaration"
-                    | "block"
-                    | "lambda_expression"
-                    | "catch_clause"
-                    | "enhanced_for_statement"
-                    | "for_statement"
-            );
+        let enters_scope = is_java_variable_scope_node(node.kind());
 
         if enters_scope {
             ctx.bindings.enter_scope();
             if enters_class_scope {
-                ctx.class_scope_depths.push(ctx.bindings.scope_depth());
+                ctx.values.depths.push(ctx.bindings.scope_depth());
             }
             seed_declarations(node, token, ctx);
         } else {
@@ -537,21 +539,6 @@ fn scan_node(
     }
 }
 
-/// Whether a node is the body of a Java type declaration, and so the scope its
-/// members are declared in.
-///
-/// tree-sitter-java gives each declaration form its own body node. Treating
-/// only `class_body` as a member scope left an enum's, an interface's and an
-/// annotation's fields declared in whatever scope happened to be open around
-/// them, which is what hid a bare implicit-this read of an enum-body field:
-/// the field's own declaration counted as a shadowing local (#2156).
-fn is_java_type_body(kind: &str) -> bool {
-    matches!(
-        kind,
-        "class_body" | "enum_body" | "interface_body" | "annotation_type_body"
-    )
-}
-
 fn seed_declarations(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
     for declaration in java_scope_declarations(node) {
         match declaration {
@@ -564,10 +551,13 @@ fn seed_declarations(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_
             JavaScopeDeclaration::CatchParameter(parameter) => {
                 seed_typed_binding(parameter, token, ctx);
             }
-            JavaScopeDeclaration::EnhancedForName(name) => {
-                ctx.bindings.declare_shadow(node_text(name, ctx.source));
-            }
+            // Seeded when the walk reaches the contained statement, the name's
+            // whole scope (`seed_enhanced_for_binding`).
+            JavaScopeDeclaration::EnhancedForName(_) => {}
         }
+    }
+    for component in java_record_body_parameters(node) {
+        seed_typed_binding(component, token, ctx);
     }
 }
 
@@ -576,7 +566,9 @@ fn seed_inline_declarations(node: Node<'_>, token: QueryToken<'_>, ctx: &mut Sca
         "local_variable_declaration" | "field_declaration" => {
             seed_variable_declaration(node, token, ctx)
         }
-        "formal_parameter" => seed_typed_binding(node, token, ctx),
+        "formal_parameter" if !is_java_record_component(node) => {
+            seed_typed_binding(node, token, ctx)
+        }
         _ => {}
     }
 }
@@ -651,14 +643,32 @@ fn seed_typed_binding(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'
         ctx.bindings.declare_shadow(binding_name.to_string());
         return;
     }
-    match node
-        .child_by_field_name("type")
+    match java_declared_binding_type(node)
         .and_then(|type_node| resolve_type_from_node(type_node, token, ctx))
     {
         Some(resolved) => ctx
             .bindings
             .seed_symbol(binding_name.to_string(), resolved.fq_name()),
         None => ctx.bindings.declare_shadow(binding_name.to_string()),
+    }
+}
+
+/// Seed an enhanced-for variable with its declared type, or as an untyped
+/// shadow when that type is not its value's type (`java_enhanced_for_value_type`).
+fn seed_enhanced_for_binding(statement: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
+    let Some(name) = statement.child_by_field_name("name") else {
+        return;
+    };
+    let binding_name = node_text(name, ctx.source).to_string();
+    if ctx.spec.kind == TargetKind::Type {
+        ctx.bindings.declare_shadow(binding_name);
+        return;
+    }
+    match java_enhanced_for_value_type(statement, ctx.source)
+        .and_then(|type_node| resolve_type_from_node(type_node, token, ctx))
+    {
+        Some(resolved) => ctx.bindings.seed_symbol(binding_name, resolved.fq_name()),
+        None => ctx.bindings.declare_shadow(binding_name),
     }
 }
 
@@ -679,7 +689,9 @@ fn maybe_record_type_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCt
         return;
     }
     if node.kind() == "field_access" {
-        record_selector_type_segments(node, token, ctx);
+        if let Some(selector) = selector_to_record(node) {
+            record_selector_type_segments(selector, token, ctx);
+        }
         return;
     }
     if maybe_record_static_qualifier_type_hit(node, token, ctx) {
@@ -719,13 +731,25 @@ fn record_selector_type_segments(node: Node<'_>, token: QueryToken<'_>, ctx: &mu
     if !tree_contains_target_terminal(node, ctx.source, &ctx.spec.member_name) {
         return;
     }
-    let segments = match node.kind() {
+    let mut head = node;
+    while head.kind() == "field_access" {
+        let Some(base) = head.child_by_field_name("object") else {
+            return;
+        };
+        head = base;
+    }
+    let value = ctx.value_name(head);
+    if matches!(value, Bound(_)) {
+        return;
+    }
+    let mut segments = match node.kind() {
         "field_access" => resolve_field_access_type_segments(
             node,
             ctx.source,
+            ctx.java,
+            ctx.graph,
             |base| Ok(resolve_selector_root_type(base, token, ctx)),
             |qualified| ctx.resolve_realm_type_resolution(qualified),
-            |owner, name| nested_type_for_owner(owner, name, ctx),
         ),
         "identifier"
         | "type_identifier"
@@ -739,6 +763,9 @@ fn record_selector_type_segments(node: Node<'_>, token: QueryToken<'_>, ctx: &mu
         ),
         _ => TypeSegments::default(),
     };
+    if value == Open {
+        segments.demote_resolved_to_ambiguous();
+    }
     record_type_segments(segments, ctx);
 }
 
@@ -788,12 +815,7 @@ fn resolve_selector_root_type(
     ctx: &ScanCtx<'_>,
 ) -> JavaUsageTypeResolution {
     let name = node_text(node, ctx.source);
-    let direct = || match java_type_name_components(node, ctx.source)
-        .map(|components| ctx.resolve_realm_type_resolution(&components))
-    {
-        Some(JavaUsageTypeResolution::Unique(unit)) => JavaUsageTypeResolution::Unique(unit),
-        _ => resolve_non_nested_type_resolution_from_node(node, token, ctx),
-    };
+    let direct = || resolve_non_nested_type_resolution_from_node(node, token, ctx);
     match ctx.bindings.resolve_symbol(name) {
         SymbolResolution::Precise(_) => direct(),
         SymbolResolution::Ambiguous => JavaUsageTypeResolution::Missing,
@@ -802,6 +824,94 @@ fn resolve_selector_root_type(
         }
         SymbolResolution::Unknown => direct(),
     }
+}
+
+/// Lexical lookup omits inherited member types. Only retain doubt when
+/// a path can reach the target before a nearer declaration hides it.
+fn inherited_member_type_may_bind_target(
+    node: Node<'_>,
+    bound: Option<&CodeUnit>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    if !is_java_member_type(&ctx.spec.target) {
+        return false;
+    }
+    let mut scope = hits::enclosing_context(node, ctx).owner;
+    // A local type shadows inherited names in its nearest class. An
+    // imported member type does not bind in its owner's enclosing classes.
+    let mut local_scope = bound
+        .and_then(|unit| ctx.java.parent_of(unit))
+        .filter(|parent| !parent.is_class());
+    let mut seen = HashSet::default();
+    while let Some(parent) = &local_scope {
+        if parent.is_class() {
+            break;
+        }
+        if !seen.insert(parent.clone()) {
+            return true;
+        }
+        local_scope = ctx.java.parent_of(parent);
+    }
+    let name = node_text(node, ctx.source);
+    let declarations = |owner: &CodeUnit| {
+        ctx.graph
+            .structural_members(owner.fq(), name)
+            .into_iter()
+            .filter(CodeUnit::is_class)
+    };
+    let mut visited = HashSet::default();
+    while let Some(owner) = scope {
+        if !visited.insert(owner.clone()) {
+            return true;
+        }
+        scope = ctx.java.parent_of(&owner);
+        if !owner.is_class() {
+            continue;
+        }
+        if local_scope.as_ref() == Some(&owner) || declarations(&owner).next().is_some() {
+            return false;
+        }
+        let Some(hierarchy) = ctx.graph.hierarchy else {
+            if !ctx.java.raw_supertypes_of(&owner).is_empty() {
+                return true;
+            }
+            continue;
+        };
+        let mut inherits_other = false;
+        // Finding the target and losing coverage both preclude proving absence.
+        let walk = super::return_type::visit_written_ancestors(
+            ctx.java,
+            hierarchy,
+            &owner,
+            &|| true,
+            |ancestor| {
+                let mut descend = true;
+                for member in declarations(ancestor) {
+                    // The declaration hides deeper ones on this path even
+                    // when `owner` does not inherit it (JLS 8.5).
+                    descend = false;
+                    if super::resolver::member_is_inherited(
+                        ctx.graph, hierarchy, &owner, ancestor, &member,
+                    )? {
+                        if member.fq() == ctx.spec.target.fq() {
+                            return Err(());
+                        }
+                        inherits_other = true;
+                    }
+                }
+                Ok(descend)
+            },
+        );
+        if walk.is_err() {
+            return true;
+        }
+        // An inherited name hides outer scopes only after every path in
+        // this scope has excluded the target.
+        if inherits_other {
+            return false;
+        }
+    }
+    false
 }
 
 fn maybe_record_static_qualifier_type_hit(
@@ -816,28 +926,48 @@ fn maybe_record_static_qualifier_type_hit(
     if text != ctx.spec.member_name {
         return false;
     }
-    match ctx.bindings.resolve_symbol(text) {
-        SymbolResolution::Precise(targets)
-            if targets
-                .iter()
-                .any(|target| target == &ctx.spec.target.fq_name()) =>
-        {
-            hits::push_hit(node, ctx);
-            true
-        }
-        SymbolResolution::Unknown if ctx.bindings.is_shadowed(text) => true,
-        SymbolResolution::Unknown => {
+    match ctx.value_name(node) {
+        Bound(_) => return true,
+        Open => {
+            // Only the value binding is uncertain. A type reading that names
+            // a different type uniquely cannot reach the target.
             if resolve_type_from_node(node, token, ctx)
-                .is_some_and(|resolved| resolved == ctx.spec.target)
+                .is_none_or(|resolved| resolved == ctx.spec.target)
             {
-                hits::push_hit(node, ctx);
-            } else {
                 hits::push_unproven_hit(node, ctx);
             }
-            true
+            return true;
         }
-        SymbolResolution::Ambiguous | SymbolResolution::Precise(_) => true,
+        Absent => {}
     }
+    match resolve_selector_root_type(node, token, ctx) {
+        JavaUsageTypeResolution::Unique(unit) => {
+            if unit.fq_name() == ctx.spec.target.fq_name() {
+                hits::push_hit(node, ctx);
+            } else if inherited_member_type_may_bind_target(node, Some(&unit), ctx) {
+                hits::push_unproven_hit(node, ctx);
+            }
+        }
+        JavaUsageTypeResolution::Ambiguous(candidates) => {
+            if candidates
+                .iter()
+                .any(|candidate| candidate.fq_name() == ctx.spec.target.fq_name())
+                || inherited_member_type_may_bind_target(node, None, ctx)
+            {
+                hits::push_unproven_hit(node, ctx);
+            }
+        }
+        JavaUsageTypeResolution::Missing => match ctx.bindings.resolve_symbol(text) {
+            SymbolResolution::Precise(targets) if targets.contains(&ctx.spec.target.fq_name()) => {
+                hits::push_hit(node, ctx)
+            }
+            SymbolResolution::Unknown if !ctx.bindings.is_shadowed(text) => {
+                hits::push_unproven_hit(node, ctx)
+            }
+            _ => {}
+        },
+    }
+    true
 }
 
 fn maybe_record_import_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
@@ -889,6 +1019,43 @@ fn maybe_record_import_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut Scan
     );
 }
 
+/// Record a possible construction at the call site. Only a proven owner
+/// proceeds to overload selection.
+fn record_constructor_owner_evidence(
+    site: Node<'_>,
+    ty: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &mut ScanCtx<'_>,
+) -> bool {
+    let resolution = if ty.kind() == "field_access" {
+        resolve_field_access_type_segments(
+            ty,
+            ctx.source,
+            ctx.java,
+            ctx.graph,
+            |base| {
+                Ok(resolve_non_nested_type_resolution_from_node(
+                    base, token, ctx,
+                ))
+            },
+            |qualified| ctx.resolve_realm_type_resolution(qualified),
+        )
+        .terminal(ty.child_by_field_name("field").unwrap_or(ty))
+    } else {
+        resolve_terminal_type(ty, token, ctx)
+    };
+    match resolution {
+        TerminalType::Unique(owner) => owner.fq_name() == ctx.spec.owner.fq_name(),
+        TerminalType::Ambiguous(segments) => {
+            if !unproven_type_tokens(&segments, ctx).is_empty() {
+                hits::push_unproven_hit(site, ctx);
+            }
+            false
+        }
+        TerminalType::Missing => false,
+    }
+}
+
 fn maybe_record_constructor_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
     if let Some(receiver) = constructor_method_reference_receiver(node) {
         maybe_record_constructor_method_reference(node, token, receiver, ctx);
@@ -903,13 +1070,9 @@ fn maybe_record_constructor_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut
     if !type_terminal_name_matches(type_node, ctx) {
         return;
     }
-    let Some(resolved) = resolve_type_from_node(type_node, token, ctx) else {
-        return;
-    };
-    if resolved.fq_name() != ctx.spec.owner.fq_name() {
-        return;
-    }
-    if !callable_arity_matches_target(node, ctx) {
+    if !callable_arity_matches_target(node, ctx)
+        || !record_constructor_owner_evidence(node, type_node, token, ctx)
+    {
         return;
     }
     if java_owner_declares_same_arity_overload(
@@ -930,12 +1093,10 @@ fn maybe_record_constructor_method_reference(
     receiver: Node<'_>,
     ctx: &mut ScanCtx<'_>,
 ) {
-    let Some(owner) = resolve_type_from_node(receiver, token, ctx) else {
-        return;
-    };
-    if owner != ctx.spec.owner {
+    if !record_constructor_owner_evidence(node, receiver, token, ctx) {
         return;
     }
+    let owner = &ctx.spec.owner;
     let candidates = ctx
         .graph
         .structural_members(owner.fq(), owner.identifier())
@@ -1094,8 +1255,11 @@ fn method_receiver_object_is_same_owner(
             // enclosing declaration is owned by that same type. A binding to a
             // local/parameter value is not a type receiver, so only treat it as
             // same-owner when it is not a shadowed value binding.
-            let name = node_text(object, ctx.source);
-            if !name.is_empty() && ctx.bindings.is_shadowed(name) {
+            // A root seed (the owner's own name) is a shadow value
+            // classification ignores; it still blocks the type reading.
+            if ctx.value_name(object) != Absent
+                || ctx.bindings.is_shadowed(node_text(object, ctx.source))
+            {
                 return false;
             }
             match resolve_type_from_node(object, token, ctx) {
@@ -1201,32 +1365,32 @@ fn method_reference_owner_fq_names(
             .and_then(SuperReceiver::indexed_class)
             .map(|superclass| vec![superclass.fq_name()])
             .unwrap_or_default(),
+        "identifier"
+            if matches!(
+                ctx.value_name(receiver),
+                Open | Bound(Binding::Untyped | Binding::Field(_))
+            ) =>
+        {
+            Vec::new()
+        }
         "identifier" => ctx
             .bindings
             .resolve_symbol(node_text(receiver, ctx.source))
             .as_precise()
             .map(|targets| targets.iter().cloned().collect())
             .unwrap_or_else(|| {
+                if ctx.value_name(receiver) != Absent {
+                    return Vec::new();
+                }
                 resolve_type_from_node(receiver, token, ctx)
                     .map(|unit| vec![unit.fq_name()])
                     .unwrap_or_default()
             }),
-        "field_access" => resolve_field_access_type(
-            receiver,
-            ctx.source,
-            |base| {
-                let name = node_text(base, ctx.source);
-                if ctx.bindings.is_shadowed(name) {
-                    Err(())
-                } else {
-                    Ok(resolve_type_from_node(base, token, ctx))
-                }
-            },
-            |qualified| ctx.resolve_realm_type_components(qualified),
-            |owner, name| nested_type_for_owner(owner, name, ctx),
-        )
-        .map(|owner| vec![owner.fq_name()])
-        .unwrap_or_default(),
+        "field_access" => receiver_selector_type(receiver, token, ctx)
+            .ok()
+            .flatten()
+            .map(|owner| vec![owner.fq_name()])
+            .unwrap_or_default(),
         _ => resolve_type_from_node(receiver, token, ctx)
             .map(|unit| vec![unit.fq_name()])
             .unwrap_or_default(),
@@ -1372,7 +1536,7 @@ fn maybe_record_field_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanC
         return;
     }
     let same_owner = same_owner_context(node, ctx);
-    let shadowed = ctx.class_scope_depths.last().map_or_else(
+    let shadowed = ctx.values.depths.last().map_or_else(
         || ctx.bindings.is_shadowed(ctx.spec.member_name.as_str()),
         |depth| {
             if !same_owner {
@@ -1405,8 +1569,7 @@ fn type_reference_node(node: Node<'_>) -> Option<Node<'_>> {
         "type_identifier" | "scoped_type_identifier" | "generic_type" => Some(node),
         "identifier" | "scoped_identifier" if is_record_pattern_type_reference(node) => Some(node),
         "identifier" | "scoped_identifier" if is_module_type_reference(node) => Some(node),
-        "annotation" | "marker_annotation" => node.child_by_field_name("name"),
-        _ => None,
+        _ => super::annotation_name(node),
     }
 }
 

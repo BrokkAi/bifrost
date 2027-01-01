@@ -210,12 +210,6 @@ fn record_go_reverse_fallback(cause: GoReverseFallbackCause) {
     }
 }
 
-/// A caller file is read once, in a module that its context owns.
-const GO_REVERSE_OWNED_PACKAGE: &str = "
-    AND (package.provider_module_path IS NULL OR EXISTS(
-      SELECT 1 FROM main.go_context_domain_modules AS owner
-      WHERE owner.context_id=?1 AND owner.module_path=package.provider_module_path))";
-
 /// The target's package, the listed packages and the packages that import them.
 fn go_reverse_importing_packages() -> String {
     format!(
@@ -251,7 +245,7 @@ fn go_reverse_importing_packages() -> String {
 
 // Admit source members before confirming candidates or their completeness.
 // A go member stays in scope even when mounted in an augmented test variant.
-fn go_reverse_candidate_sql(visible: &str, union: &str, owned: &str) -> String {
+fn go_reverse_candidate_sql(visible: &str, union: &str) -> String {
     let mentions_name = go_file_mentions_name!("=?3");
     format!(
         r#"{visible}, candidate_mounts(mount_ordinal, source_role, package_id, transient, summary_role) AS (
@@ -274,7 +268,7 @@ fn go_reverse_candidate_sql(visible: &str, union: &str, owned: &str) -> String {
     ON members.package_id=package.package_id
   JOIN temp.selected_resolution_mounts AS mounted
     ON mounted.file_version_id=members.file_version_id
-  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'{owned}
+  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'
     AND (?5=1 OR (package.for_test='' AND members.source_role NOT IN ('test','xtest')))
   {union}
   SELECT placed.mount_ordinal, members.source_role, package.package_id, 1,
@@ -298,7 +292,7 @@ fn go_reverse_candidate_sql(visible: &str, union: &str, owned: &str) -> String {
     ON placed.file_version_id=members.file_version_id
   JOIN temp.selected_resolution_mounts AS mounted
     ON mounted.mount_ordinal=placed.mount_ordinal
-  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'{owned}
+  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'
     AND (?5=1 OR (package.for_test='' AND members.source_role NOT IN ('test','xtest')))
 )
 SELECT mounted.mount_ordinal, mounted.persisted_relative_path,
@@ -333,18 +327,13 @@ WHERE mounted.storage_language='go'
 
 pub(crate) static GO_REVERSE_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
-        go_reverse_candidate_sql(
-            &go_reverse_importing_packages(),
-            "UNION",
-            GO_REVERSE_OWNED_PACKAGE,
-        )
+        go_reverse_candidate_sql(&go_reverse_importing_packages(), "UNION")
     });
 pub(crate) static GO_REVERSE_ADMITTED_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         go_reverse_candidate_sql(
             "WITH visible_packages(package_id) AS (SELECT value FROM json_each(?6))",
             "UNION ALL",
-            GO_REVERSE_OWNED_PACKAGE,
         )
     });
 /// Reads every package, including indexed files of a replaced or vendored
@@ -356,7 +345,6 @@ pub(crate) static GO_REVERSE_EVERY_PACKAGE_CANDIDATE_SITES_SQL: std::sync::LazyL
   SELECT package_id FROM main.go_package_instances
   WHERE context_id=?1 AND (?5=1 OR for_test=''))",
             "UNION ALL",
-            "",
         )
     });
 
@@ -411,11 +399,11 @@ impl SelectedResolutionOperation<'_, '_> {
         use crate::analyzer::resolution::go_external_authority::GoDeclaringPackage;
         use crate::analyzer::store::selected_read::queries::go::GoWorldProductionMount;
         use crate::analyzer::store::selected_read::queries::go_world_reverse::{
-            GoReverseFilesToCheck, GoReverseIncompleteWorkspacePackage,
+            GoReverseFilesToCheck, GoReverseUnsearchedCompiledPackageSource,
         };
         if self
             .ready
-            .go_selection::<GoReverseIncompleteWorkspacePackage>(
+            .go_selection::<GoReverseUnsearchedCompiledPackageSource>(
                 &(context_id, false),
                 cancellation,
             )?
@@ -886,7 +874,7 @@ pub(crate) fn go_reverse_dot_export_rows_sql() -> String {
     format!(
         r#"
 WITH dot_imports AS (
-  SELECT COALESCE(imports.state,
+  SELECT source_import.import_id,COALESCE(imports.state,
            CASE WHEN ?14=1
                 THEN CASE WHEN overlay_target.package_id IS NULL
                           THEN 'unresolved' ELSE 'resolved' END END) AS state,
@@ -912,6 +900,7 @@ LEFT JOIN main.resolution_unit_summary_imports AS imports
    AND dependency.dependency_ordinal=imports.dependency_ordinal
   LEFT JOIN main.go_package_imports AS overlay_import
     ON ?14=1 AND overlay_import.context_id=?11
+   AND (?1 IS NOT NULL OR overlay_import.complete=1)
    AND overlay_import.importer_package_id=?12
    AND overlay_import.import_role=?13
    AND overlay_import.source_spelling=(
@@ -928,7 +917,7 @@ LEFT JOIN main.resolution_unit_summary_imports AS imports
    AND target_package.unit_key=dependency.dependency_unit_key
   WHERE source_import.blob_id=?2 AND source_import.alias='.'
 ), live_children AS (
-  SELECT dot.state,dot.dependency_unit_key AS unit_key,summary.summary_id,
+  SELECT dot.import_id,dot.state,dot.dependency_unit_key AS unit_key,summary.summary_id,
          dot.boundary,dot.has_selected_sources
   FROM dot_imports AS dot
   LEFT JOIN main.resolution_unit_summary_versions AS versions
@@ -989,7 +978,7 @@ SELECT child.state,child.unit_key,child.summary_id,
         WHERE member.summary_id=export.summary_id
           AND member.member_ordinal=export.declaration_member_ordinal) AND translated.id_space=0
           AND translated.surface_ordinal=export.site_surface_ordinal)),
-       child.boundary,child.has_selected_sources
+       child.boundary,child.has_selected_sources,child.import_id
 FROM live_children AS child
 CROSS JOIN (SELECT CAST(value->>0 AS INTEGER) AS identity_id,
                    value->>1 AS namespace FROM json_each(?3)) AS demanded
@@ -1076,11 +1065,7 @@ WITH target_packages(package_id,tool_import_path,package_name,for_test,source_ro
       JOIN ({}) AS source
         ON source.context_id=?1 AND source.rel_path=member.rel_path
        AND source.source_role<>'ignored'
-      JOIN main.go_package_instances AS package ON package.package_id=source.package_id
-      WHERE member.summary_id=versions.summary_id
-        AND (package.provider_module_path IS NULL OR EXISTS(
-          SELECT 1 FROM main.go_context_domain_modules AS owner
-          WHERE owner.context_id=?1 AND owner.module_path=package.provider_module_path)))
+      WHERE member.summary_id=versions.summary_id)
     AND versions.valid_from<=?8
     AND (versions.valid_until IS NULL OR ?8<versions.valid_until)
     AND (?4=1 OR NOT EXISTS(
@@ -1558,6 +1543,7 @@ struct GoReverseSummaryExport {
 
 #[derive(Debug)]
 struct GoReverseDotExport {
+    import_id: i64,
     state: String,
     unit_key: Option<Vec<u8>>,
     summary_id: Option<i64>,
@@ -1644,7 +1630,7 @@ pub(crate) static GO_RENAME_TARGET_UNITS_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
             r#"
-SELECT DISTINCT package.tool_import_path,package.for_test,members.source_role,
+SELECT package.tool_import_path,package.for_test,package.package_id,
        CASE WHEN package.for_test<>'' AND members.source_role='go'
             THEN CASE WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
                        WHERE role.package_id=package.package_id AND role.source_role='test')
@@ -1655,130 +1641,226 @@ SELECT DISTINCT package.tool_import_path,package.for_test,members.source_role,
                        AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
                        WHERE role.package_id=package.package_id AND role.source_role='test') THEN 'xtest'
                       ELSE 'recompiled_go_only' END
-            ELSE members.source_role END
+            ELSE roles.value END, members.source_role, package.provider_provenance
 FROM temp.selected_resolution_mounts AS mounted
 JOIN ({}) AS members
   ON members.file_version_id=mounted.file_version_id
 JOIN main.go_package_instances AS package
   ON package.package_id=members.package_id AND package.context_id=?1
+CROSS JOIN json_each(CASE WHEN package.provider_provenance='source_inventory'
+ AND members.source_role='go' THEN '["go","test","xtest"]'
+ ELSE json_array(members.source_role) END) roles
 WHERE mounted.storage_language='go' AND mounted.persisted_relative_path=?2 AND members.source_role<>'ignored'
+ AND (roles.value=members.source_role OR EXISTS (
+ SELECT 1 FROM main.go_package_files extra
+ WHERE extra.package_id=package.package_id AND extra.source_role=roles.value))
 "#,
             super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
         )
     });
 
-pub(crate) const GO_RENAME_LOCAL_NAME_CONFLICT_SQL: &str = r#"
-WITH scopes(blob_id,site,scope_key) AS (
-  SELECT CAST(value->>0 AS INTEGER),CAST(value->>1 AS INTEGER),
-         CAST(value->>2 AS INTEGER)
-  FROM json_each(?1)
-), names(identity_id) AS (
-  SELECT CAST(value AS INTEGER) FROM json_each(?2)
-), matches(blob_id,site,scope_key,definition_key,identity_id) AS (
-  SELECT scopes.blob_id,scopes.site,scopes.scope_key,binding.end_node,
-         binding.start_lead_identity
-  FROM scopes
-  CROSS JOIN names
-  CROSS JOIN main.resolution_paths AS binding INDEXED BY resolution_paths_forward
-    ON binding.blob_id=scopes.blob_id AND binding.start_node=scopes.scope_key
-   AND binding.start_lead_identity=names.identity_id
-  WHERE binding.end_node>=0 AND binding.root_terminal IS NULL
-  UNION
-  SELECT scopes.blob_id,scopes.site,scopes.scope_key,binding.end_node,
-         names.identity_id
-  FROM scopes
-  CROSS JOIN names
-  CROSS JOIN main.resolution_semantic_catalog AS semantic
-    ON semantic.blob_id=scopes.blob_id
-   AND semantic.shared_identity=names.identity_id
-  CROSS JOIN main.resolution_paths AS binding INDEXED BY resolution_paths_forward
-    ON binding.blob_id=scopes.blob_id AND binding.start_node=scopes.scope_key
-   AND binding.start_lead_local=semantic.local_key
-  WHERE binding.end_node>=0 AND binding.root_terminal IS NULL
-)
-SELECT DISTINCT mounted.persisted_relative_path,declaration.name_start_byte,
-       declaration.name_end_byte,identity.spelling,semantic.source_site
-FROM matches
-CROSS JOIN temp.selected_resolution_mounts AS mounted
-  ON mounted.blob_id=matches.blob_id
-JOIN main.resolution_node_catalog AS endpoint
-  ON endpoint.blob_id=matches.blob_id AND endpoint.local_key=matches.definition_key
- AND endpoint.semantic_local_key IS NOT NULL
-JOIN main.resolution_semantic_sites AS semantic
-  ON semantic.blob_id=endpoint.blob_id AND semantic.semantic_role='definition'
- AND semantic.semantic_key=endpoint.semantic_local_key
-JOIN main.source_native_declaration_bridges AS bridge
-  ON bridge.blob_id=semantic.blob_id AND bridge.source_site=semantic.source_site
-JOIN main.source_declarations AS declaration
-  ON declaration.blob_id=bridge.blob_id
- AND declaration.declaration_id=bridge.declaration_id
-JOIN main.resolution_identities AS identity
-  ON identity.id=matches.identity_id
-WHERE matches.identity_id IN (SELECT identity_id FROM names)
-  AND declaration.name_start_byte IS NOT NULL
-  AND declaration.name_end_byte IS NOT NULL
+// Check selected headers before asking for any dependent summary. A stale
+// summary cannot establish the import kind. Placed overlays keep the header.
+pub(crate) const GO_RENAME_DOT_IMPORTERS_SQL: &str = r#"
+SELECT file.rel_path, facts.blob_id, importer.tool_import_path, importer.for_test,
+       file.source_role,
+       EXISTS(SELECT 1 FROM main.go_package_files tests
+              WHERE tests.package_id=file.package_id AND tests.source_role='test'),
+       EXISTS(SELECT 1 FROM main.go_package_files tests
+              WHERE tests.package_id=file.package_id AND tests.source_role='xtest'),
+       importer.package_id, importer.complete, binding.complete,
+       target.package_id, importer.provider_directory=target.provider_directory
+FROM json_each(?1) ids
+CROSS JOIN main.go_package_instances target ON target.package_id=ids.value
+CROSS JOIN main.go_package_imports binding INDEXED BY idx_go_package_imports_target
+ ON binding.target_package_id=ids.value AND binding.context_id=?2
+CROSS JOIN main.go_package_instances importer ON importer.package_id=binding.importer_package_id
+CROSS JOIN main.go_package_files file
+ ON file.package_id=importer.package_id AND file.source_role=binding.import_role
+LEFT JOIN temp.selected_resolution_mounts mount
+ ON mount.storage_language='go' AND mount.persisted_relative_path=file.rel_path
+LEFT JOIN main.source_fact_manifests facts
+ ON facts.blob_id=mount.blob_id AND facts.publication_state='complete'
+WHERE facts.blob_id IS NULL OR EXISTS(
+ SELECT 1 FROM main.source_imports i
+ WHERE i.blob_id=facts.blob_id AND i.alias='.'
+ AND binding.source_spelling=(SELECT group_concat(segment,'/') FROM (
+   SELECT segment FROM main.source_import_segments
+   WHERE blob_id=i.blob_id AND import_id=i.import_id ORDER BY ordinal)))
+LIMIT 65537
 "#;
 
-pub(crate) const GO_RENAME_EDIT_SITE_SCOPE_KEYS_SQL: &str = r#"
-WITH rename_sites(blob_id,site) AS (
-  SELECT CAST(value->>0 AS INTEGER),CAST(value->>1 AS INTEGER)
-  FROM json_each(?1)
-), stored_scopes(blob_id,site,scope_key) AS (
-  SELECT path.blob_id,path.start_node,CAST(scope.value AS INTEGER)
-  FROM rename_sites
-  CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
-    ON path.blob_id=rename_sites.blob_id AND path.start_node=rename_sites.site
-  CROSS JOIN json_each(path.body,'$[2]') AS scope
-  UNION
-  SELECT path.blob_id,path.start_node,CAST(symbol_scope.value AS INTEGER)
-  FROM rename_sites
-  CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
-    ON path.blob_id=rename_sites.blob_id AND path.start_node=rename_sites.site
-  CROSS JOIN json_each(path.body,'$[0]') AS symbol
-  CROSS JOIN json_each(
-    CASE WHEN json_type(symbol.value)='array'
-         THEN json_extract(symbol.value,'$[1]') ELSE '[]' END
-  ) AS symbol_scope
-  UNION
-  SELECT path.blob_id,path.start_node,CAST(witness.value AS INTEGER)
-  FROM rename_sites
-  CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
-    ON path.blob_id=rename_sites.blob_id AND path.start_node=rename_sites.site
-  CROSS JOIN json_each(path.body,'$[9]') AS witness
-  WHERE json_type(witness.value)='integer'
-)
-SELECT DISTINCT stored_scopes.blob_id,stored_scopes.site,stored_scopes.scope_key
-FROM stored_scopes
-JOIN main.resolution_node_catalog AS scope
-  ON scope.blob_id=stored_scopes.blob_id
- AND scope.local_key=stored_scopes.scope_key AND scope.kind=1
+// Only share declarations and named imports across identical selected files.
+// Dot imports still require the bindings of each recompiled instance.
+pub(crate) const GO_RENAME_TWIN_SQL: &str = r#"
+SELECT plain.tool_import_path, plain.complete=1 AND plain.provider_provenance='go_tool'
+FROM main.go_package_files member INDEXED BY idx_go_package_files_file_role
+CROSS JOIN main.go_package_instances plain ON plain.package_id=member.package_id
+WHERE member.rel_path=?2 AND member.source_role='go'
+ AND plain.context_id=?1 AND plain.for_test=''
+ AND NOT EXISTS (
+ SELECT 1 FROM main.go_package_files f WHERE f.package_id=?3 AND f.source_role<>'ignored'
+ AND NOT EXISTS (SELECT 1 FROM main.go_package_files other WHERE other.package_id=plain.package_id
+ AND other.source_role=f.source_role AND other.rel_path=f.rel_path))
+ AND NOT EXISTS (
+ SELECT 1 FROM main.go_package_files f WHERE f.package_id=plain.package_id AND f.source_role<>'ignored'
+ AND NOT EXISTS (SELECT 1 FROM main.go_package_files other WHERE other.package_id=?3
+ AND other.source_role=f.source_role AND other.rel_path=f.rel_path))
+LIMIT 2
 "#;
 
-pub(crate) const GO_RENAME_IMPORT_NAME_CONFLICT_SQL: &str = r#"
-WITH rename_sites(blob_id,site) AS (
-  SELECT CAST(value->>0 AS INTEGER),CAST(value->>1 AS INTEGER)
-  FROM json_each(?1)
-), names(identity_id) AS (
-  SELECT CAST(value AS INTEGER) FROM json_each(?2)
-)
-SELECT DISTINCT mounted.persisted_relative_path,source_import.import_id,
-       source_import.declaration_start_byte,source_import.declaration_end_byte
-FROM rename_sites
-CROSS JOIN temp.selected_resolution_mounts AS mounted
-  ON mounted.blob_id=rename_sites.blob_id
-CROSS JOIN names
-CROSS JOIN main.resolution_semantic_catalog AS semantic
-  ON semantic.blob_id=rename_sites.blob_id
- AND semantic.shared_identity=names.identity_id
-CROSS JOIN main.resolution_go_package_imports AS binder
-  INDEXED BY resolution_go_package_imports_choice
-  ON binder.blob_id=rename_sites.blob_id
- AND binder.spelling_choice_key=semantic.local_key
-CROSS JOIN main.source_imports AS source_import
-  ON source_import.blob_id=binder.blob_id
- AND source_import.declaration_start_byte=binder.start_byte
- AND source_import.declaration_end_byte=binder.end_byte
-WHERE binder.kind='named'
+pub(crate) const GO_RENAME_RECOMPILED_PROVIDER_SQL: &str = r#"
+SELECT provider.package_id,
+ (SELECT rel_path FROM main.go_package_files
+  WHERE package_id=provider.package_id AND source_role='go' LIMIT 1)
+FROM main.go_package_instances provider INDEXED BY go_package_instances_unit_key
+WHERE provider.context_id=?1 AND provider.unit_key=?2 AND provider.for_test<>''
+ AND provider.complete=1 AND provider.provider_provenance='go_tool'
+ AND EXISTS (SELECT 1 FROM main.go_package_files
+             WHERE package_id=provider.package_id AND source_role='go')
+ AND NOT EXISTS (SELECT 1 FROM main.go_package_files
+                 WHERE package_id=provider.package_id AND source_role NOT IN ('go','ignored'))
+LIMIT 2
+"#;
+
+struct GoRenameTwin {
+    complete_go_tool: bool,
+    summary_id: Option<i64>,
+}
+
+fn go_rename_twin(
+    connection: &rusqlite::Connection,
+    context: &GoReverseSummaryContext,
+    live: &mut HashMap<[u8; 32], Option<i64>>,
+    path: &str,
+    package: i64,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Option<GoRenameTwin>> {
+    let twins = connection
+        .prepare_cached(GO_RENAME_TWIN_SQL)?
+        .query_map(params![context.context_id, path, package], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    check_cancelled()?;
+    let [(plain, complete_go_tool)] = twins.as_slice() else {
+        return Ok(None);
+    };
+    let key = super::super::go_unit_summaries::go_unit_key(plain, "", "go");
+    Ok(Some(GoRenameTwin {
+        complete_go_tool: *complete_go_tool,
+        summary_id: read_go_live_reverse_summary_cached(live, connection, context, &key)?,
+    }))
+}
+
+fn go_rename_recompiled_provider(
+    connection: &rusqlite::Connection,
+    context: &GoReverseSummaryContext,
+    live: &mut HashMap<[u8; 32], Option<i64>>,
+    unit_key: &[u8],
+    demands: &str,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Option<i64>> {
+    let providers = connection
+        .prepare_cached(GO_RENAME_RECOMPILED_PROVIDER_SQL)?
+        .query_map(params![context.context_id, unit_key], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    check_cancelled()?;
+    let [(package, path)] = providers.as_slice() else {
+        return Ok(None);
+    };
+    let Some(GoRenameTwin {
+        complete_go_tool: true,
+        summary_id: Some(id),
+    }) = go_rename_twin(connection, context, live, path, *package, check_cancelled)?
+    else {
+        return Ok(None);
+    };
+    check_cancelled()?;
+    // The missing child contributed no gap flags. Only certify declared
+    // names here: recompilation can change the targets of aliases.
+    let exports =
+        read_go_reverse_summary_exports(connection, context, id, demands, true, false, "[]", None)?;
+    check_cancelled()?;
+    Ok((!exports
+        .iter()
+        .any(|row| row.incomplete_provider || row.conflicting_names))
+    .then_some(id))
+}
+
+pub(crate) const GO_RENAME_PROVIDER_TEST_SQL: &str = r#"
+SELECT package.tool_import_path,member.source_role,
+       importer.provider_directory=package.provider_directory, importer.package_id=package.package_id
+FROM main.go_package_instances package INDEXED BY go_package_instances_unit_key
+CROSS JOIN main.go_package_files member INDEXED BY idx_go_package_files_file_role
+ ON member.rel_path=?3 AND member.source_role<>'ignored'
+CROSS JOIN main.go_package_instances importer ON importer.package_id=member.package_id
+ AND importer.context_id=?1
+WHERE package.context_id=?1 AND package.unit_key=?2 AND package.provider_provenance='source_inventory'
+ AND EXISTS (SELECT 1 FROM main.go_package_files f WHERE f.package_id=package.package_id AND f.source_role='test')
+"#;
+
+pub(crate) const GO_RENAME_IMPORT_FILES_SQL: &str = r#"
+SELECT target.unit_key,target.summary_id,member.rel_path,member.blob_id,member.member_ordinal
+FROM json_each(?1) ids
+CROSS JOIN main.resolution_unit_summaries target ON target.summary_id=ids.value
+CROSS JOIN temp.selected_unit_member_blobs member ON member.summary_id=target.summary_id
+UNION ALL
+SELECT NULL,member.summary_id,member.rel_path,
+ (SELECT b.blob_id FROM temp.selected_unit_member_blobs b
+ WHERE b.summary_id=member.summary_id AND b.member_ordinal=member.member_ordinal),member.member_ordinal
+FROM json_each(?2) dot
+LEFT JOIN main.resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_path
+ ON member.rel_path=dot.value->>1 AND member.summary_id=dot.value->>0
+LIMIT 65537
+"#;
+
+// Placement preserves the import header, but declarations come from current content.
+pub(crate) const GO_RENAME_DECLARATIONS_SQL: &str = r#"
+SELECT member.rel_path,m.mount_ordinal IS NULL OR
+ EXISTS(SELECT 1 FROM main.resolution_fragment_interiors interior
+ JOIN main.source_fact_manifests source ON source.blob_id=interior.blob_id
+ WHERE interior.blob_id=m.blob_id AND interior.lang=m.storage_language
+ AND interior.semantic_language=m.semantic_language AND interior.producer_epoch=m.producer_epoch
+ AND interior.interior_digest=m.interior_digest AND interior.publication_state='complete'
+ AND source.publication_state='complete'),
+ CASE WHEN m.mount_ordinal IS NULL THEN EXISTS(
+ SELECT 1 FROM json_each(?2) ids
+ CROSS JOIN main.resolution_unit_summary_exports e
+ ON e.summary_id=member.summary_id AND e.identity_id=ids.value
+ AND e.declaration_member_ordinal=member.member_ordinal AND e.target_kind='own')
+ ELSE EXISTS(SELECT 1 FROM main.resolution_semantic_catalog l INDEXED BY resolution_semantic_catalog_shared_identity
+ CROSS JOIN main.resolution_package_members decl INDEXED BY resolution_package_members_lookup
+ ON decl.blob_id=l.blob_id AND decl.lookup_key=l.local_key
+ WHERE l.blob_id=m.blob_id AND l.shared_identity IN (SELECT value FROM json_each(?2)))
+ OR EXISTS(SELECT 1 FROM temp.selected_resolution_stage_package_members staged
+ WHERE staged.host_ordinal=m.mount_ordinal AND staged.lookup_shared IN (SELECT value FROM json_each(?2)))
+ END,m.mount_ordinal IS NOT NULL
+FROM json_each(?1) affected
+CROSS JOIN main.resolution_unit_summary_members member ON member.summary_id=affected.value
+LEFT JOIN temp.selected_resolution_mounts m ON m.storage_language='go'
+ AND m.persisted_relative_path=member.rel_path AND m.file_version_id IS NULL
+LIMIT 65537
+"#;
+
+pub(crate) const GO_RENAME_NAMED_IMPORTS_SQL: &str = r#"
+SELECT i.import_id, coalesce(i.alias, provider.package_name)
+FROM main.source_imports i
+LEFT JOIN main.resolution_unit_summary_imports imp ON imp.summary_id=?2
+ AND imp.member_ordinal=?3 AND imp.import_surface_ordinal=(SELECT surface.surface_ordinal FROM temp.surface_dense surface WHERE surface.blob_id=i.blob_id AND surface.id_space=5 AND surface.dense_id=i.import_id)
+ AND imp.kind='named' AND imp.state='resolved'
+LEFT JOIN main.resolution_unit_summary_dependencies dep ON dep.summary_id=imp.summary_id
+ AND dep.dependency_ordinal=imp.dependency_ordinal
+LEFT JOIN main.go_package_instances provider ON provider.context_id=?4
+ AND provider.unit_key=dep.dependency_unit_key AND provider.complete=1 AND provider.package_name<>''
+WHERE i.blob_id=?1 AND (i.alias IS NULL OR (i.alias=?5 AND i.alias NOT IN ('_','.')))
+LIMIT 65537
+"#;
+
+pub(crate) const GO_RENAME_IMPORT_PATH_SQL: &str = r#"
+SELECT segment FROM main.source_import_segments WHERE blob_id=?1 AND import_id=?2 ORDER BY ordinal
 "#;
 
 pub(crate) const GO_RENAME_PACKAGE_NAME_CONFLICT_SQL: &str = r#"
@@ -2206,11 +2288,19 @@ fn read_go_reverse_qualified_import(
     Ok(binding)
 }
 
+struct GoImportFile<'a> {
+    blob_id: i64,
+    package_id: i64,
+    summary_role: &'a str,
+    transient: bool,
+    row_limit: usize,
+}
+
 fn read_go_reverse_dot_exports(
     connection: &rusqlite::Connection,
     context: &GoReverseSummaryContext,
-    caller_summary_id: i64,
-    candidate: &GoReverseCandidate,
+    caller_summary_id: Option<i64>,
+    candidate: &GoImportFile<'_>,
     demands_json: &str,
     target_declarations_json: &str,
 ) -> Result<Vec<GoReverseDotExport>> {
@@ -2233,8 +2323,14 @@ fn read_go_reverse_dot_exports(
     ])?;
     let mut exports = Vec::new();
     while let Some(row) = rows.next()? {
+        if exports.len() >= candidate.row_limit {
+            break;
+        }
         exports.push(GoReverseDotExport {
-            state: row.get(0)?,
+            import_id: row.get(20)?,
+            state: row
+                .get::<_, Option<String>>(0)?
+                .unwrap_or_else(|| "unresolved".into()),
             unit_key: row.get(1)?,
             summary_id: row.get(2)?,
             provider: GoReverseImportProvider {
@@ -2377,8 +2473,14 @@ fn confirm_go_reverse_summary_site(
     let dot_exports = read_go_reverse_dot_exports(
         connection,
         context,
-        caller_summary_id,
-        candidate,
+        Some(caller_summary_id),
+        &GoImportFile {
+            blob_id: candidate.blob_id,
+            package_id: candidate.package_id,
+            summary_role: &candidate.summary_role,
+            transient: candidate.transient,
+            row_limit: usize::MAX,
+        },
         demands_json,
         declarations_json,
     )?;
@@ -2450,6 +2552,12 @@ fn follow_go_reverse_aliases(
                 continue;
             };
             found_export = true;
+            // A type-alias declaration can itself be the reverse target; match
+            // it before following the alias to its underlying target.
+            if export.target_declaration {
+                found_target = true;
+                continue;
+            }
             if matches!(origin, "alias" | "reexport") {
                 if depth >= 8 || export.alias_child_missing {
                     return Ok(GoReverseSummaryResult::Fallback(
@@ -2491,8 +2599,6 @@ fn follow_go_reverse_aliases(
                     export.alias_dependency_ordinal.is_some() || check_overlay,
                     next_transient_caller,
                 ));
-            } else if export.target_declaration {
-                found_target = true;
             }
         }
         if alias_hop && !found_export {
@@ -2544,6 +2650,74 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         Ok(())
     }
+
+    /// Whether an indexed `//go:linkname` directive can name the package-level
+    /// declaration `name` in the package containing `relative_path`. Reverse
+    /// reads probe the current name and renames probe the proposed name. An
+    /// unknown placement (`file_version` None) or overflowing directive set
+    /// counts as reached.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one probe shared by reverse reads and renames"
+    )]
+    fn go_linkname_reaches(
+        &self,
+        name: &str,
+        relative_path: &str,
+        method: bool,
+        package_type: bool,
+        context_id: i64,
+        file_version: Option<i64>,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<bool, super::go_world::GoReadError> {
+        use crate::analyzer::store::selected_read::queries::{
+            go_linkname::{GoLinknameLocals, GoLinknameTargets, reaches},
+            go_world_reverse::GoReverseTargetPackages,
+        };
+        use brokk_bifrost_core::analyzer::go_facts::GoLinkname;
+        let name = name.to_owned();
+        let targets = self
+            .ready
+            .go_selection::<GoLinknameTargets>(&name, cancellation)?;
+        if targets.len() > 65_536 {
+            return Ok(true);
+        }
+        if !method && !package_type {
+            let directory = std::path::Path::new(relative_path).parent();
+            let locals = self
+                .ready
+                .go_selection::<GoLinknameLocals>(&name, cancellation)?;
+            if locals.iter().any(|path| {
+                let parent = std::path::Path::new(path).parent();
+                directory.is_none() || parent.is_none() || parent == directory
+            }) {
+                return Ok(true);
+            }
+        }
+        let mut prefixes = targets
+            .iter()
+            .flat_map(|target| GoLinkname::symbol_prefixes(target, &name))
+            .peekable();
+        if prefixes.peek().is_none() {
+            return Ok(false);
+        }
+        let Some(file_version) = file_version else {
+            return Ok(true);
+        };
+        let packages = self.ready.go_selection::<GoReverseTargetPackages>(
+            &(context_id, file_version, i64::MAX),
+            cancellation,
+        )?;
+        Ok(packages.is_empty()
+            || prefixes.any(|before| {
+                packages.iter().any(|(_, path, package, _, _)| {
+                    path.as_deref()
+                        .zip(package.as_deref())
+                        .is_none_or(|(path, package)| reaches(before, path, package, method))
+                })
+            }))
+    }
+
     /// Refuse a rename when saved Go bundles show a binding that the new
     /// package name would capture or rebind. All reads are keyed by selected
     /// sites, scope endpoints, summary ids, and lookup identities.
@@ -2554,6 +2728,7 @@ impl SelectedResolutionOperation<'_, '_> {
         rename_context: &GoReverseRenameContext,
         target: &CodeUnit,
         edited_sites: &[(u32, u32)],
+        edited_files: &[(u32, &str)],
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
@@ -2579,6 +2754,14 @@ impl SelectedResolutionOperation<'_, '_> {
             !rename_context.target_declarations.is_empty(),
             "a selected Go rename target has declaration sites"
         );
+        let package_target = ((target.is_function() || target.is_field())
+            && !target.owner_is_type_scope())
+            || (target.is_class() && target.declaration_segment_count() == 1);
+        if new_name == "_" || (package_target && new_name == "init") {
+            return Ok(Some(format!(
+                "Go rename to {new_name:?} cannot introduce a binding here"
+            )));
+        }
         // A renamed method can be captured by another member on a receiver,
         // including a receiver recompiled in a test world. Lexical scope and
         // package summary checks below do not establish that selector proof.
@@ -2631,8 +2814,10 @@ impl SelectedResolutionOperation<'_, '_> {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2643,7 +2828,15 @@ impl SelectedResolutionOperation<'_, '_> {
             )));
         }
         let mut summary_ids = Vec::with_capacity(target_units.len());
-        for (import_path, for_test, _source_role, summary_role) in target_units {
+        let mut packages = std::collections::BTreeSet::new();
+        let mut inventory_test_targets = std::collections::BTreeSet::new();
+        let mut import_paths = std::collections::BTreeSet::new();
+        for (import_path, for_test, package, summary_role, member_role, provenance) in target_units
+        {
+            if provenance == "source_inventory" && member_role == "test" {
+                inventory_test_targets.insert(package);
+            }
+            packages.insert(package);
             if summary_role == "recompiled_go_only" {
                 return Err(StoreError::new(format!(
                     "Go rename cannot certify a recompiled go-only unit: {import_path} {for_test}"
@@ -2662,6 +2855,58 @@ impl SelectedResolutionOperation<'_, '_> {
                 )));
             };
             summary_ids.push(summary_id);
+            import_paths.insert(import_path);
+        }
+
+        let excluded = |mount| {
+            use super::go_world::GoReadError;
+            use crate::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+            match self
+                .ready
+                .go_production_mount(context_id, mount, cancellation)
+            {
+                Ok((package, _)) => Ok(package == GoDeclaringPackage::Excluded),
+                Err(GoReadError::Store(error)) => Err(error),
+                Err(GoReadError::Cancelled) => {
+                    Err(StoreError::cancelled("Go rename placement cancelled"))
+                }
+            }
+        };
+        let mut test_only = true;
+        for &(mount, _) in &rename_context.target_declarations {
+            if !excluded(mount)? {
+                test_only = false;
+                break;
+            }
+        }
+        let loses_export =
+            go_identifier_is_exported(target.identifier()) && !go_identifier_is_exported(new_name);
+        for &(mount, path) in edited_files {
+            check_cancelled()?;
+            if test_only && !excluded(mount)? {
+                return Ok(Some(format!(
+                    "Go rename target is declared only in test files, but {path} may also compile in the production build"
+                )));
+            }
+            if loses_export {
+                let mut units = target_units_statement.query(params![context_id, path])?;
+                let mut seen = false;
+                while let Some(row) = units.next()? {
+                    let package: String = row.get(0)?;
+                    if !import_paths.contains(&package) {
+                        return Ok(Some(format!(
+                            "Go rename to {new_name:?} makes `{}` unexported, but {path} in another package ({package}) uses it",
+                            target.identifier()
+                        )));
+                    }
+                    seen = true;
+                }
+                if !seen {
+                    return Ok(Some(format!(
+                        "Go rename cannot certify package visibility in {path}"
+                    )));
+                }
+            }
         }
         summary_ids.sort_unstable();
         summary_ids.dedup();
@@ -2687,77 +2932,513 @@ impl SelectedResolutionOperation<'_, '_> {
             )));
         }
 
-        let mut reference_rows = Vec::<(i64, i64)>::new();
-        for &(mount_ordinal, source_site) in edited_sites {
-            if cancellation.is_cancelled() {
-                return Err(StoreError::cancelled(
-                    "Go rename conflict read was cancelled",
+        // A linker directive naming the new symbol would bind the renamed
+        // declaration (a pull) or duplicate it at link time (a push), even in
+        // a build or file that Go bindings do not see.
+        let package_field = target.is_field() && !target.owner_is_type_scope();
+        let package_type = target.is_class() && target.declaration_segment_count() == 1;
+        if target.is_function() || package_field || package_type {
+            let (mount_ordinal, _) = rename_context.target_declarations[0];
+            let record = self
+                .ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(mount_ordinal))?;
+            let reached = match record.file_version_id() {
+                Some(version) => Ok(Some(version)),
+                None => self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(
+                    &record.ordinal().get(), cancellation,
+                ),
+            }
+            .and_then(|file_version| {
+                self.go_linkname_reaches(
+                    new_name,
+                    &target_path,
+                    false,
+                    package_type,
+                    context_id,
+                    file_version,
+                    cancellation,
+                )
+            });
+            match reached {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Ok(Some(format!(
+                        "Go rename to {new_name:?} can bind or duplicate a //go:linkname linker symbol"
+                    )));
+                }
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Err(StoreError::cancelled(
+                        "Go rename conflict read was cancelled",
+                    ));
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        }
+
+        if package_target {
+            let exported = go_identifier_is_exported(new_name);
+            let c = summary_context;
+            let mut target_keys = std::collections::HashSet::new();
+            let mut files = std::collections::BTreeSet::new();
+            use crate::analyzer::store::selected_read::queries::{
+                go::GoWorldUnplaced, go_world_reverse::GoReverseUnplacedOverlays,
+            };
+            let unplaced = if exported {
+                self.ready
+                    .go_selection::<GoReverseUnplacedOverlays>(&(), cancellation)
+            } else {
+                let snapshot = self.ready.snapshot("go").expect("selected Go snapshot");
+                self.ready
+                    .go_selection::<GoWorldUnplaced>(&(), cancellation)
+                    .map(|rows| {
+                        rows.len() > 65536
+                            || rows.iter().any(|(workspace, generation, path, _)| {
+                                workspace == snapshot.workspace_id.as_str()
+                                    && *generation == snapshot.generation.get()
+                                    && std::path::Path::new(path).parent()
+                                        == std::path::Path::new(&target_path).parent()
+                            })
+                    })
+            };
+            match unplaced {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Ok(Some(
+                        "Go rename cannot certify unplaced overlay imports".into(),
+                    ));
+                }
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Err(StoreError::cancelled(
+                        "Go rename conflict read was cancelled",
+                    ));
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+            let mut affected = std::collections::BTreeSet::new();
+            let mut budget = 65536;
+            // Inventory does not identify the ordinary packages recompiled
+            // for a test. Only its sibling external tests certainly see the
+            // test exports. Other packages' test files never participate.
+            enum TestVisibility {
+                Certain,
+                Possible,
+                Hidden,
+            }
+            let visibility = |role: &str, same_directory: bool, same_package: bool| match role {
+                "xtest" if same_directory => TestVisibility::Certain,
+                "go" if !same_package => TestVisibility::Possible,
+                _ => TestVisibility::Hidden,
+            };
+            let mut uncertain = std::collections::BTreeSet::new();
+            let mut target_uncertain = false;
+            let mut dot_reads = std::collections::BTreeSet::new();
+            let mut dot_files = std::collections::BTreeSet::new();
+            if exported {
+                let mut selected = connection.prepare_cached(GO_RENAME_DOT_IMPORTERS_SQL)?;
+                let mut rows = selected.query(params![
+                    serde_json::to_string(&packages).expect("Go package ids serialize"),
+                    context_id
+                ])?;
+                let mut live = HashMap::default();
+                while let Some(row) = rows.next()? {
+                    check_cancelled()?;
+                    if budget == 0 {
+                        return Ok(Some("Go rename exceeds dot importer limit".into()));
+                    }
+                    budget -= 1;
+                    if row.get::<_, Option<i64>>(1)?.is_none() {
+                        return Ok(Some(
+                            "Go rename cannot certify selected importer facts".into(),
+                        ));
+                    }
+                    let path = row.get::<_, String>(0)?;
+                    let import_path = row.get::<_, String>(2)?;
+                    let for_test = row.get::<_, String>(3)?;
+                    let role = row.get::<_, String>(4)?;
+                    let package = row.get::<_, i64>(7)?;
+                    let target_package = row.get::<_, i64>(10)?;
+                    if inventory_test_targets.contains(&target_package) {
+                        match visibility(&role, row.get(11)?, package == target_package) {
+                            TestVisibility::Certain => {}
+                            TestVisibility::Possible => {
+                                target_uncertain = true;
+                                continue;
+                            }
+                            TestVisibility::Hidden => continue,
+                        }
+                    }
+                    // Mirror STAGE_UNITS_SQL and UNIT_MEMBERS_SQL: ordinary Go
+                    // members also participate in the package's test units.
+                    let mut found = false;
+                    for (unit_role, included) in [
+                        ("go", role == "go" && for_test.is_empty()),
+                        (
+                            "test",
+                            role == "test" || (role == "go" && row.get::<_, bool>(5)?),
+                        ),
+                        (
+                            "xtest",
+                            role == "xtest" || (role == "go" && row.get::<_, bool>(6)?),
+                        ),
+                    ] {
+                        if !included {
+                            continue;
+                        }
+                        let key = super::super::go_unit_summaries::go_unit_key(
+                            &import_path,
+                            &for_test,
+                            unit_role,
+                        );
+                        let Some(id) =
+                            read_go_live_reverse_summary_cached(&mut live, connection, c, &key)?
+                        else {
+                            return Ok(Some(
+                                "Go rename cannot certify live dot importer summary".into(),
+                            ));
+                        };
+                        found = true;
+                        dot_files.insert((id, path.clone()));
+                    }
+                    if !row.get::<_, bool>(9)? {
+                        return Ok(Some("Go rename cannot certify dot importer binding".into()));
+                    }
+                    if !found {
+                        if role != "go" || for_test.is_empty() || !row.get::<_, bool>(8)? {
+                            return Ok(Some("Go rename cannot certify dot importer unit".into()));
+                        }
+                        if budget < 2 {
+                            return Ok(Some("Go rename exceeds dot importer limit".into()));
+                        }
+                        budget -= 2;
+                        let Some(twin) = go_rename_twin(
+                            connection,
+                            c,
+                            &mut live,
+                            &path,
+                            package,
+                            &check_cancelled,
+                        )?
+                        else {
+                            return Ok(Some("Go rename cannot certify dot importer twin".into()));
+                        };
+                        let Some(id) = twin.summary_id else {
+                            return Ok(Some(
+                                "Go rename cannot certify live dot importer twin".into(),
+                            ));
+                        };
+                        dot_reads.insert((path.clone(), None, row.get::<_, i64>(1)?, package));
+                        dot_files.insert((id, path));
+                    }
+                }
+            }
+            let mut provider_twins = HashMap::default();
+            let mut provider_live = HashMap::default();
+            let mut stmt = connection.prepare_cached(GO_RENAME_IMPORT_FILES_SQL)?;
+            let mut rows = stmt.query(params![
+                summary_ids_json,
+                serde_json::to_string(&dot_files).expect("Go dot files serialize")
+            ])?;
+            while let Some(row) = rows.next()? {
+                check_cancelled()?;
+                if budget == 0 {
+                    return Ok(Some("Go rename exceeds import file limit".into()));
+                }
+                budget -= 1;
+                if let Some(key) = row.get::<_, Option<Vec<u8>>>(0)? {
+                    target_keys.insert(key);
+                }
+                let (Some(id), Some(path), Some(blob)) = (
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ) else {
+                    return Ok(Some(
+                        "Go rename cannot certify live dot importer summary".into(),
+                    ));
+                };
+                affected.insert(id);
+                files.insert((path, id, blob, row.get::<_, i64>(4)?));
+            }
+            let demands = ALL_RESOLUTION_NAMESPACES
+                .iter()
+                .filter(|n| **n != ResolutionNamespace::TypeOrValue)
+                .filter_map(|n| {
+                    ResolutionLookupSemanticRecipe::new(Language::Go, *n, new_name)
+                        .semantic(&self.ready.shared_names())
+                        .shared_name_id()
+                        .map(|id| (id.get(), n.label()))
+                })
+                .collect::<Vec<_>>();
+            let demands = serde_json::to_string(&demands).expect("Go rename demands serialize");
+            let mut named = connection.prepare_cached(GO_RENAME_NAMED_IMPORTS_SQL)?;
+            for (path, id, blob, ordinal) in files {
+                check_cancelled()?;
+                let mut imports = named.query(params![blob, id, ordinal, context_id, new_name])?;
+                let mut unknown = None;
+                let mut conflict = false;
+                while let Some(row) = imports.next()? {
+                    check_cancelled()?;
+                    if budget == 0 {
+                        return Ok(Some("Go rename exceeds import limit".into()));
+                    }
+                    budget -= 1;
+                    if let Some(name) = row.get::<_, Option<String>>(1)? {
+                        conflict |= name == new_name;
+                    } else {
+                        let import = row.get::<_, i64>(0)?;
+                        unknown = Some(unknown.map_or(import, |id: i64| id.min(import)));
+                    }
+                }
+                if conflict {
+                    return Ok(Some(format!(
+                        "Go rename to {new_name:?} conflicts with import binder in {path}"
+                    )));
+                }
+                if let Some(import) = unknown {
+                    let provider = connection
+                        .prepare_cached(GO_RENAME_IMPORT_PATH_SQL)?
+                        .query_map(params![blob, import], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .join("/");
+                    return Ok(Some(format!(
+                        "Go rename cannot certify the import name of {provider} in {path}"
+                    )));
+                }
+                if !exported {
+                    continue;
+                }
+                dot_reads.insert((path, Some(id), blob, 0));
+            }
+            for (path, id, blob, package_id) in dot_reads {
+                check_cancelled()?;
+                let file = GoImportFile {
+                    blob_id: blob,
+                    package_id,
+                    summary_role: "go",
+                    transient: id.is_none(),
+                    row_limit: budget + 1,
+                };
+                let mut dots =
+                    read_go_reverse_dot_exports(connection, c, id, &file, &demands, "[]")?;
+                if dots.len() > budget {
+                    return Ok(Some("Go rename exceeds dot import limit".into()));
+                }
+                budget -= dots.len();
+                dots.sort_by_key(|d| d.import_id);
+                for dot in dots {
+                    if dot
+                        .unit_key
+                        .as_ref()
+                        .is_some_and(|key| target_keys.contains(key))
+                    {
+                        continue;
+                    }
+                    let summary = if dot.state != "resolved" || !dot.provider.has_selected_sources {
+                        None
+                    } else if let Some(id) = dot.summary_id {
+                        (!dot.export.incomplete_provider && !dot.export.conflicting_names)
+                            .then_some(id)
+                    } else if let Some(key) = dot.unit_key.as_ref() {
+                        if let Some(&id) = provider_twins.get(key) {
+                            Some(id)
+                        } else {
+                            if budget < 4 {
+                                return Ok(Some("Go rename exceeds dot import limit".into()));
+                            }
+                            budget -= 4;
+                            check_cancelled()?;
+                            let id = go_rename_recompiled_provider(
+                                connection,
+                                c,
+                                &mut provider_live,
+                                key,
+                                &demands,
+                                &check_cancelled,
+                            )?;
+                            if let Some(id) = id {
+                                provider_twins.insert(key.clone(), id);
+                            }
+                            id
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(summary) = summary else {
+                        let provider = connection
+                            .prepare_cached(GO_RENAME_IMPORT_PATH_SQL)?
+                            .query_map(params![file.blob_id, dot.import_id], |row| {
+                                row.get::<_, String>(0)
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                            .join("/");
+                        return Ok(Some(format!(
+                            "Go rename cannot certify dot-imported names of {provider} in {path}"
+                        )));
+                    };
+                    affected.insert(summary);
+                    if budget == 0 {
+                        return Ok(Some("Go rename exceeds dot import limit".into()));
+                    }
+                    budget -= 1;
+                    check_cancelled()?;
+                    let mut provider = connection.prepare_cached(GO_RENAME_PROVIDER_TEST_SQL)?;
+                    let mut tests = provider.query(params![context_id, dot.unit_key, path])?;
+                    while let Some(test) = tests.next()? {
+                        check_cancelled()?;
+                        let summaries = match visibility(
+                            &test.get::<_, String>(1)?,
+                            test.get(2)?,
+                            test.get(3)?,
+                        ) {
+                            TestVisibility::Certain => &mut affected,
+                            TestVisibility::Possible => &mut uncertain,
+                            TestVisibility::Hidden => continue,
+                        };
+                        if budget == 0 {
+                            return Ok(Some("Go rename exceeds dot import limit".into()));
+                        }
+                        budget -= 1;
+                        check_cancelled()?;
+                        let key = super::super::go_unit_summaries::go_unit_key(
+                            &test.get::<_, String>(0)?,
+                            "",
+                            "test",
+                        );
+                        let Some(id) = read_go_live_reverse_summary(connection, c, &key)? else {
+                            return Ok(Some(
+                                "Go rename cannot certify dot provider test summary".into(),
+                            ));
+                        };
+                        summaries.insert(id);
+                    }
+                }
+            }
+            let mut declarations = connection.prepare_cached(GO_RENAME_DECLARATIONS_SQL)?;
+            uncertain.retain(|id| !affected.contains(id));
+            for (summaries, possible) in [(&affected, false), (&uncertain, true)] {
+                if summaries.is_empty() {
+                    continue;
+                }
+                let mut rows = declarations.query(params![
+                    serde_json::to_string(summaries).expect("Go summaries serialize"),
+                    identity_ids_json
+                ])?;
+                let mut problems = std::collections::BTreeSet::new();
+                while let Some(row) = rows.next()? {
+                    check_cancelled()?;
+                    if budget == 0 {
+                        return Ok(Some("Go rename exceeds declaration file limit".into()));
+                    }
+                    budget -= 1;
+                    let path = row.get::<_, String>(0)?;
+                    if possible {
+                        if !row.get::<_, bool>(1)? || row.get::<_, bool>(2)? {
+                            problems.insert(format!(
+                                "Go rename cannot certify test-only declaration in {path}"
+                            ));
+                        }
+                    } else if !row.get::<_, bool>(1)? {
+                        problems.insert(format!(
+                            "Go rename cannot certify overlay declarations in {path}"
+                        ));
+                    } else if row.get::<_, bool>(2)? {
+                        let source = if row.get::<_, bool>(3)? {
+                            "overlay "
+                        } else {
+                            ""
+                        };
+                        problems.insert(format!(
+                            "Go rename to {new_name:?} conflicts with {source}declaration in {path}"
+                        ));
+                    }
+                }
+                if let Some(message) = problems.pop_first() {
+                    return Ok(Some(message));
+                }
+            }
+            // Any package of the context can dot-import the target package and
+            // declare an exported new name. The walk above reads only indexed
+            // files and their import edges, so a compiled file it cannot read
+            // may hold the collision. Rename always includes tests.
+            if exported {
+                use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseUnsearchedCompiledPackageSource;
+                match self
+                    .ready
+                    .go_selection::<GoReverseUnsearchedCompiledPackageSource>(
+                        &(context_id, true),
+                        cancellation,
+                    ) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Ok(Some(
+                            "Go rename cannot certify dot importers in unsearched compiled source"
+                                .into(),
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Err(StoreError::cancelled(
+                            "Go rename conflict read was cancelled",
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                }
+            }
+            if target_uncertain {
+                return Ok(Some(
+                    "Go rename cannot certify importers of a test-only target".into(),
                 ));
             }
-            let mount = SelectedResolutionMountOrdinal::new(mount_ordinal);
+        }
+
+        // The outward walk can also see a dot importer's package bindings.
+        // Give the more specific import diagnostics above precedence.
+        let mut reference_rows = Vec::<(i64, i64)>::new();
+        let mut ordered_sites = edited_sites.to_vec();
+        ordered_sites.sort_unstable();
+        ordered_sites.dedup();
+        // One query per edited file: every site of the file shares its blob.
+        for file_sites in ordered_sites.chunk_by(|left, right| left.0 == right.0) {
+            let mount = SelectedResolutionMountOrdinal::new(file_sites[0].0);
             let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
             let blob_id = record.blob_id();
-            reference_rows.push((blob_id, i64::from(source_site)));
+            let sites = file_sites.iter().map(|&(_, site)| site).collect::<Vec<_>>();
+            let sites_json =
+                serde_json::to_string(&sites).expect("Go rename edited sites serialize");
+            let binding = connection
+                .prepare_cached(super::super::resolution_lexical::RENAME_LOCAL_BINDINGS_SQL)?
+                .query_row(params![blob_id, sites_json, identity_ids_json], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                })
+                .optional()?;
+            check_cancelled()?;
+            if let Some((kind, start, end, site)) = binding {
+                let path = record.persisted_relative_path();
+                return Ok(Some(match (kind, start, end, site) {
+                    (0, Some(start), Some(end), _) => format!(
+                        "Go rename to {new_name:?} is captured at byte range {start}..{end} in {path} by {new_name:?}"
+                    ),
+                    (_, _, _, Some(site)) => {
+                        format!("Go rename cannot certify lexical scope in {path} at site {site}")
+                    }
+                    _ => format!("Go rename cannot certify lexical scope in {path}"),
+                }));
+            }
+            reference_rows.extend(
+                file_sites
+                    .iter()
+                    .map(|&(_, site)| (blob_id, i64::from(site))),
+            );
         }
         reference_rows.sort_unstable();
         reference_rows.dedup();
         let reference_rows_json =
             serde_json::to_string(&reference_rows).expect("Go rename reference sites serialize");
-
-        let scope_rows = connection
-            .prepare_cached(GO_RENAME_EDIT_SITE_SCOPE_KEYS_SQL)?
-            .query_map([reference_rows_json.as_str()], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        check_cancelled()?;
-        let scope_rows_json =
-            serde_json::to_string(&scope_rows).expect("Go rename scope endpoints serialize");
-
-        if !scope_rows.is_empty() {
-            let conflicts = connection
-                .prepare_cached(GO_RENAME_LOCAL_NAME_CONFLICT_SQL)?
-                .query_map(params![scope_rows_json, identity_ids_json], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            check_cancelled()?;
-            if let Some((path, start, end, spelling, _site)) = conflicts.first() {
-                return Ok(Some(format!(
-                    "Go rename to {new_name:?} is captured at byte range {start}..{end} in {path} by {spelling:?}"
-                )));
-            }
-        }
-
-        if !reference_rows.is_empty() {
-            let imports = connection
-                .prepare_cached(GO_RENAME_IMPORT_NAME_CONFLICT_SQL)?
-                .query_map(params![reference_rows_json, identity_ids_json], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            check_cancelled()?;
-            if let Some((path, import_id, start, end)) = imports.first() {
-                return Ok(Some(format!(
-                    "Go rename to {new_name:?} conflicts with import binder {import_id} at {path}:{start}..{end}"
-                )));
-            }
-        }
 
         let universe_scope_name = if [
             ResolutionNamespace::Type,
@@ -2869,7 +3550,10 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(GoReverseCandidateOutcome::Cancelled);
         }
         let relative_path = crate::path_utils::rel_path_string(target.source());
-        let Some(mount) = self.mount_table().mount_for_path("go", &relative_path)? else {
+        let Some(mount) = go_read_or!(
+            self.go_mount_for_path(&relative_path, cancellation),
+            GoReverseCandidateOutcome::Cancelled
+        ) else {
             return Ok(GoReverseCandidateOutcome::TargetUncovered(format!(
                 "Go target is outside the selected source mounts: {relative_path}"
             )));
@@ -2879,18 +3563,10 @@ impl SelectedResolutionOperation<'_, '_> {
             .inventory
             .mount_record_by_ordinal(mount.ordinal())?;
         let connection = self.ready.inventory.connection();
-        let file_version = if let Some(version) = record.file_version_id() {
-            Some(version)
-        } else {
-            match self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(
-                &record.ordinal().get(), cancellation,
-            ) {
-                Ok(version) => version,
-                Err(super::go_world::GoReadError::Cancelled) => return Ok(GoReverseCandidateOutcome::Cancelled),
-                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
-            }
-        };
-        let Some(file_version) = file_version else {
+        let Some(file_version) = go_read_or!(
+            self.ready.go_placement_version(&record, cancellation),
+            GoReverseCandidateOutcome::Cancelled
+        ) else {
             // Placement can be absent for the whole publication, not just this target.
             // Read its published evidence before treating the target as uncovered.
             let placement_inventory = connection.prepare_cached("SELECT json(c.gaps),
@@ -2904,6 +3580,11 @@ impl SelectedResolutionOperation<'_, '_> {
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
                 )
                 .optional()?;
+            #[cfg(test)]
+            super::go_world::cancel_at("reverse");
+            if cancellation.is_cancelled() {
+                return Ok(GoReverseCandidateOutcome::Cancelled);
+            }
             match placement_inventory {
                 None => {
                     return Ok(GoReverseCandidateOutcome::Unavailable(
@@ -3118,6 +3799,26 @@ impl SelectedResolutionOperation<'_, '_> {
         } = planned;
         let mut world_inventory_complete =
             plan.anchors_complete && !visible_unattested && !family_proof_budget.is_exhausted();
+        // Any package of the context can name an exported declaration, and a
+        // field is reachable through a value without importing its package.
+        // The search reads only indexed files and their import edges, so a
+        // compiled file it cannot read may hold a use.
+        if kind == GoTargetCallableKind::NonMethod && target_exported {
+            use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseUnsearchedCompiledPackageSource;
+            let unsearched = match self
+                .ready
+                .go_selection::<GoReverseUnsearchedCompiledPackageSource>(
+                    &(context_id, include_tests),
+                    cancellation,
+                ) {
+                Ok(value) => value,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+            world_inventory_complete &= !unsearched;
+        }
         let production = &plan.worlds.production;
         let test_worlds = &plan.worlds;
         use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseUnplacedOverlays;
@@ -3185,7 +3886,7 @@ impl SelectedResolutionOperation<'_, '_> {
         } else if target_is_method && (interface_target || include_tests || used_embedding_closure)
         {
             use crate::analyzer::store::selected_read::queries::go_world_reverse::{
-                GoReverseContextCoverage, GoReverseIncompleteWorkspacePackage,
+                GoReverseContextCoverage, GoReverseUnsearchedCompiledPackageSource,
             };
             let (scoped, pending_missing_paths, mut coverage_mounts_complete) =
                 match self.ready.go_selection::<GoReverseContextCoverage>(
@@ -3203,7 +3904,7 @@ impl SelectedResolutionOperation<'_, '_> {
             if coverage_mounts_complete {
                 coverage_mounts_complete = match self
                     .ready
-                    .go_selection::<GoReverseIncompleteWorkspacePackage>(
+                    .go_selection::<GoReverseUnsearchedCompiledPackageSource>(
                         &(context_id, include_tests),
                         cancellation,
                     ) {
@@ -3342,11 +4043,15 @@ impl SelectedResolutionOperation<'_, '_> {
         let target_in_standard_package: bool = connection
             .prepare_cached(GO_INTERVAL_GO_REVERSE_CANDIDATE_SITES_0_SQL)?
             .query_row(params![context_id, file_version], |row| row.get(0))?;
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
         super::super::go_unit_summaries::register_go_summary_sql_functions(connection)?;
-        let Some(language) = self
-            .ready
-            .inventory
-            .languages()?
+        let languages = self.ready.inventory.languages()?;
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
+        let Some(language) = languages
             .iter()
             .find(|language| language.storage_language() == "go")
         else {
@@ -3358,6 +4063,9 @@ impl SelectedResolutionOperation<'_, '_> {
             [],
             |row| row.get(0),
         )?;
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
         let summary_context = GoReverseSummaryContext {
             context_id,
             workspace_id: language.workspace_id().to_owned(),
@@ -3539,12 +4247,42 @@ impl SelectedResolutionOperation<'_, '_> {
             )
             .optional()?
             .unwrap_or(false);
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
         if interface_target {
             family.family_incomplete |=
                 !inventory_complete || !method_census_complete || !world_inventory_complete;
         }
+        let method = kind == GoTargetCallableKind::Method;
+        let package_field = target.is_field() && !target.owner_is_type_scope();
+        // Go aliases are field units with a type-namespace definition.
+        let package_type = (target.is_class() && target.declaration_segment_count() == 1)
+            || (package_field
+                && target_surfaces
+                    .iter()
+                    .any(|surface| surface.namespace == ResolutionNamespace::Type.label()));
+        let linkname = if method || target_is_package_function || package_field || package_type {
+            match self.go_linkname_reaches(
+                target.terminal_name(),
+                &relative_path,
+                method,
+                package_type,
+                context_id,
+                Some(file_version),
+                cancellation,
+            ) {
+                Ok(found) => found,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        } else {
+            false
+        };
         let mut candidate_inventory_complete =
-            inventory_complete && method_census_complete && world_inventory_complete;
+            !linkname && inventory_complete && method_census_complete && world_inventory_complete;
         // Go owns the package-visible mount set and the namespace surfaces;
         // the shared reader owns the three route arms over those keys.
         let mut candidate_rows = Vec::new();
@@ -3957,6 +4695,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 .map(|candidate| candidate.locator.relative_path().to_owned())
                 .collect();
         });
+        if cancellation.is_cancelled() {
+            return Ok(GoReverseCandidateOutcome::Cancelled);
+        }
         Ok(GoReverseCandidateOutcome::Ready(GoReverseCandidateSet {
             proof_budget: Some(family_proof_budget.snapshot()),
             target: target_semantic,
@@ -3968,7 +4709,8 @@ impl SelectedResolutionOperation<'_, '_> {
             summary_context,
             candidates,
             candidate_inventory_complete,
-            callable_only_in_package: own_directory.is_some(),
+            linkname,
+            callable_only_in_package: !linkname && own_directory.is_some(),
         }))
     }
 
@@ -4144,15 +4886,10 @@ impl SelectedResolutionOperation<'_, '_> {
                     }
                     let mount = SelectedResolutionMountOrdinal::new(*mount_ordinal);
                     let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
-                    let version = match record.file_version_id() {
-                        Some(v) => Some(v),
-                        None => match self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(mount_ordinal, cancellation) {
-                            Ok(v) => v,
-                            Err(super::go_world::GoReadError::Cancelled) => return Ok(SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())),
-                            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
-                        },
-                    };
-                    let Some(version) = version else {
+                    let Some(version) = go_read_or!(
+                        self.ready.go_placement_version(&record, cancellation),
+                        SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())
+                    ) else {
                         continue;
                     };
                     match self.go_caller_admission(
@@ -5640,6 +6377,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 references,
                 completion: completion.clone(),
                 candidate_inventory_complete,
+                linkname: candidates.linkname,
                 callable_only_in_package: candidates.callable_only_in_package,
             },
             &completion,
@@ -5905,6 +6643,7 @@ pub(super) fn prepare_callback_bridge_test(
         summary_context,
         candidates: vec![candidate],
         candidate_inventory_complete: true,
+        linkname: false,
         callable_only_in_package: false,
     }
 }

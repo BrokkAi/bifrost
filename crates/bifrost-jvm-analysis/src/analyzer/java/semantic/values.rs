@@ -1371,30 +1371,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let receiver = self
             .receiver
             .expect("an implicit instance field access has a receiver");
-        // The implicit receiver has no spelling of its own. Its read is
-        // anchored on the field identifier, the token where `this.` is
-        // implied, and marked Synthetic so it is distinct from the field's
-        // own read at the same token.
-        let anchor = source_anchor(node, 0).map_err(JavaLoweringError::Invalid)?;
-        let metadata = self
-            .session
-            .add_mapping(builder, anchor, SourceMappingKind::Synthetic)?;
-        let base = self.session.add_value_with_metadata(
-            builder,
-            metadata,
-            SemanticValueKind::Temporary,
-        )?;
-        self.session.append_effect_with_metadata(
-            builder,
-            point,
-            metadata,
-            SemanticEffect::ValueFlow {
-                kind: ValueFlowKind::Receiver,
-                source: receiver,
-                target: base,
-            },
-        )?;
-        Ok(base)
+        self.session
+            .add_receiver_read(builder, point, node, receiver)
     }
 
     #[track_caller]

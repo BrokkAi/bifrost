@@ -3025,12 +3025,8 @@ mod tests {
             panic!("valid configuration document");
         };
         let file = ProjectFile::new(std::env::temp_dir().join("fixture"), "settings.json");
-        let configuration = ConfigurationFactValue {
-            file: file.clone(),
-            document: Arc::new(*facts),
-            source: Arc::from(source),
-            index: 0,
-        };
+        let configuration =
+            ConfigurationFactValue::new(file.clone(), Arc::new(*facts), Arc::from(source));
         let bytes = |key: String| {
             let row = |value| PipelineRow {
                 call_path_evidence: None,

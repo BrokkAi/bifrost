@@ -1272,7 +1272,8 @@ pub(crate) mod tests {
             _target: &CodeUnit,
             _cancellation: &CancellationToken,
             _session: &ResolutionSession,
-        ) -> Result<SelectedResolutionOperationOutcome<NormalizedDirectParents>> {
+        ) -> Result<BoundedResolution<SelectedResolutionOperationOutcome<NormalizedDirectParents>>>
+        {
             unimplemented!()
         }
         fn finish_native_status(
@@ -1446,6 +1447,7 @@ pub(crate) mod tests {
             _placement_context: Option<i64>,
             _module_dir: Option<&Path>,
             _module_path: Option<&str>,
+            _cancellation: &CancellationToken,
         ) -> Result<GraphFileSkipReason> {
             unimplemented!()
         }

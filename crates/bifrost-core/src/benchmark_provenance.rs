@@ -2,9 +2,16 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+/// The bound on each provenance subprocess. A diff of a dirty checkout and
+/// the hardware queries finish in seconds; one that does not leaves the
+/// provenance field unknown instead of stalling the benchmark.
+const PROVENANCE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PROVENANCE_STDOUT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PROVENANCE_STDERR_BYTES: usize = 1024 * 1024;
 
 pub fn git_tree_fingerprint(root: &Path, excluded_paths: &[&Path]) -> Option<String> {
     let commit = git_commit(root)?;
@@ -14,27 +21,24 @@ pub fn git_tree_fingerprint(root: &Path, excluded_paths: &[&Path]) -> Option<Str
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .collect::<Vec<_>>();
 
-    let mut diff = Command::new("git");
-    diff.current_dir(root)
-        .args(["diff", "--binary", "HEAD", "--", "."]);
-    for relative in &excluded {
-        diff.arg(format!(":(exclude){relative}"));
-    }
-    let diff = diff
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let untracked = Command::new("git")
-        .current_dir(root)
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
+    let exclusions = excluded
+        .iter()
+        .map(|relative| format!(":(exclude){relative}"))
+        .collect::<Vec<_>>();
+    let mut diff_args = vec!["diff", "--binary", "HEAD", "--", "."];
+    diff_args.extend(exclusions.iter().map(String::as_str));
+    let diff = bounded_output(root, "git", &diff_args, PROVENANCE_COMMAND_TIMEOUT)?;
+    let untracked = bounded_output(
+        root,
+        "git",
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        PROVENANCE_COMMAND_TIMEOUT,
+    )?;
 
     let mut hasher = Sha256::new();
     hash_field(&mut hasher, b'c', commit.as_bytes())?;
-    hash_field(&mut hasher, b'd', &diff.stdout)?;
-    for raw_path in untracked.stdout.split(|byte| *byte == 0) {
+    hash_field(&mut hasher, b'd', &diff)?;
+    for raw_path in untracked.split(|byte| *byte == 0) {
         if raw_path.is_empty() {
             continue;
         }
@@ -64,14 +68,37 @@ pub fn command_output(program: &str, arguments: &[&str]) -> Option<String> {
 }
 
 pub fn command_output_in(root: &Path, program: &str, arguments: &[&str]) -> Option<String> {
-    Command::new(program)
-        .current_dir(root)
-        .args(arguments)
-        .output()
+    let stdout = bounded_output(root, program, arguments, PROVENANCE_COMMAND_TIMEOUT)?;
+    String::from_utf8(stdout)
+        .ok()
+        .map(|output| output.trim().to_owned())
+}
+
+/// The stdout of a successful `program` run in `root`, or `None` when it
+/// cannot start, fails, overruns `timeout` or writes more than the output
+/// limits. The child inherits this process's environment.
+fn bounded_output(
+    root: &Path,
+    program: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let request = crate::process::BoundedProcessRequest {
+        program: program.into(),
+        args: arguments.iter().map(Into::into).collect(),
+        env: Vec::new(),
+        clear_env: false,
+        cwd: root.to_path_buf(),
+        stdin: None,
+        timeout,
+        stdout_limit: MAX_PROVENANCE_STDOUT_BYTES,
+        stderr_limit: MAX_PROVENANCE_STDERR_BYTES,
+        description: format!("benchmark provenance command {program} {arguments:?}"),
+    };
+    crate::process::run_bounded_process(&request, || false)
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|output| output.trim().to_owned())
+        .map(|output| output.stdout)
 }
 
 fn hash_field(hasher: &mut Sha256, tag: u8, bytes: &[u8]) -> Option<()> {
@@ -84,6 +111,50 @@ fn hash_field(hasher: &mut Sha256, tag: u8, bytes: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21365: benchmark provenance ran git with no timeout or output cap"
+    )]
+    fn provenance_commands_are_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let started = std::time::Instant::now();
+        let hung = bounded_output(
+            root,
+            "sh",
+            &["-c", "echo partial; exec sleep 30"],
+            Duration::from_millis(200),
+        );
+        assert_eq!(hung, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let git = |args: &[&str]| {
+            assert!(bounded_output(root, "git", args, PROVENANCE_COMMAND_TIMEOUT).is_some());
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("tracked.rs"), "fn tracked() {}\n").unwrap();
+        git(&["add", "tracked.rs"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "m",
+        ]);
+        let commit = git_commit(root).unwrap();
+        assert_eq!(commit.len(), 40, "{commit}");
+        let clean = git_tree_fingerprint(root, &[]).unwrap();
+        std::fs::write(root.join("untracked.rs"), "fn untracked() {}\n").unwrap();
+        assert_ne!(git_tree_fingerprint(root, &[]).unwrap(), clean);
+    }
 
     #[test]
     fn field_framing_distinguishes_path_content_boundaries() {

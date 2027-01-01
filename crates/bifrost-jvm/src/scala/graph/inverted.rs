@@ -47,11 +47,11 @@ use super::syntax::{
     is_call_function_reference_with_parents, is_constructor_like_reference, is_declaration_name,
     is_enclosing_template_qualifier_reference, is_extractor_reference_with_parents,
     is_field_expression_value, is_identifier_node, is_infix_pattern_operator,
-    is_owner_qualified_this, is_qualified_stable_root_with_parents,
-    is_scala_case_pattern_binder_with_parents, is_scala_class_reference_with_parents,
-    is_scala_named_argument_assignment, is_scala_object_reference, is_semantic_call_argument,
-    is_stable_type_qualifier_with_parents, is_terminal_stable_field_reference,
-    named_argument_invocation_owner_with_parents, node_text,
+    is_infix_type_operator_reference_with_parents, is_owner_qualified_this,
+    is_qualified_stable_root_with_parents, is_scala_case_pattern_binder_with_parents,
+    is_scala_class_reference_with_parents, is_scala_named_argument_assignment,
+    is_scala_object_reference, is_semantic_call_argument, is_stable_type_qualifier_with_parents,
+    is_terminal_stable_field_reference, named_argument_invocation_owner_with_parents, node_text,
     qualified_stable_type_reference_with_parents, resolve_stable_object_expression,
     scala_callable_alternative_is_candidate, scala_callable_alternative_matches,
     scala_callable_shape_matches, scala_definition_binder_names, scala_import_is_visible_at_byte,
@@ -59,6 +59,9 @@ use super::syntax::{
     stable_identifier_prefix_reference, stable_identifier_reference_with_parents,
     stable_path_segments, stable_type_prefix_reference, template_direct_term_member_named,
     template_self_types, terminal_invocation_owner_name,
+};
+use crate::graph_hits::{
+    UsageTypeResolution, extend_ambiguous_heads, record_unproven_type_candidates,
 };
 use crate::scala::declarations::scala_class_parameter_field_keyword;
 use crate::scala::graph_support::{
@@ -225,6 +228,18 @@ pub trait ScalaReferenceSink {
     }
 
     fn record_unproven_name(&mut self, _name: &str, _start: usize, _end: usize) {}
+
+    /// A type, object or member name that competing bindings of the deciding tier leave
+    /// ambiguous (#22063): the reference may name any of `candidates`. Sinks
+    /// keep it as unproven evidence; the default drops it.
+    fn record_ambiguous(
+        &mut self,
+        _candidates: &[CodeUnit],
+        _role: ScalaReferenceRole,
+        _start: usize,
+        _end: usize,
+    ) {
+    }
 
     fn record_import_name(
         &mut self,
@@ -464,7 +479,7 @@ pub struct ProjectTypes {
     facts: Arc<dyn ScalaCallableFactsIndex>,
     direct_ancestors_by_owner: Option<Arc<HashMap<String, Vec<CodeUnit>>>>,
     direct_ancestors_by_unit: Option<Arc<HashMap<CodeUnit, Vec<CodeUnit>>>>,
-    ambiguous_direct_ancestor_owners: Option<Arc<HashSet<CodeUnit>>>,
+    ambiguous_direct_ancestor_owners: Option<Arc<HashMap<CodeUnit, Vec<CodeUnit>>>>,
     structural_parent_by_unit: Option<Arc<HashMap<CodeUnit, CodeUnit>>>,
     scala_trait_fqns: Option<Arc<HashSet<String>>>,
     package_types_by_package: PackageTypeRegion,
@@ -712,7 +727,7 @@ pub struct ScalaProjectTypesSeed {
     type_aliases: Arc<HashSet<CodeUnit>>,
     direct_ancestors_by_owner: Option<Arc<HashMap<String, Vec<CodeUnit>>>>,
     direct_ancestors_by_unit: Option<Arc<HashMap<CodeUnit, Vec<CodeUnit>>>>,
-    ambiguous_direct_ancestor_owners: Option<Arc<HashSet<CodeUnit>>>,
+    ambiguous_direct_ancestor_owners: Option<Arc<HashMap<CodeUnit, Vec<CodeUnit>>>>,
     structural_parent_by_unit: Arc<HashMap<CodeUnit, CodeUnit>>,
     scala_trait_fqns: Arc<HashSet<String>>,
     facts: ScalaSeedFileFacts,
@@ -809,8 +824,9 @@ impl ScalaProjectTypesSeed {
             bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
                 + retained_map(map, retained_heap, retained_heap);
         }
-        if let Some(set) = &self.ambiguous_direct_ancestor_owners {
-            bytes += arc_allocation::<HashSet<CodeUnit>>() + retained_set(set);
+        if let Some(map) = &self.ambiguous_direct_ancestor_owners {
+            bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
         }
         bytes
     }
@@ -1058,8 +1074,9 @@ impl ProjectTypes {
             bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
                 + retained_map(map, retained_heap, retained_heap);
         }
-        if let Some(set) = &self.ambiguous_direct_ancestor_owners {
-            bytes += arc_allocation::<HashSet<CodeUnit>>() + retained_set(set);
+        if let Some(map) = &self.ambiguous_direct_ancestor_owners {
+            bytes += arc_allocation::<HashMap<CodeUnit, Vec<CodeUnit>>>()
+                + retained_map(map, retained_heap, retained_heap);
         }
         bytes
     }
@@ -1590,6 +1607,50 @@ impl ProjectTypes {
         bindings
     }
 
+    /// Resolve an export qualifier in the lexical and import scope of its declaration.
+    pub fn export_source_owner(
+        &self,
+        scala: &dyn ScalaSource,
+        token: QueryToken<'_>,
+        exporter: &CodeUnit,
+        export: &ScalaExportInfo,
+    ) -> Option<CodeUnit> {
+        if export.owner_path.is_empty() {
+            return None;
+        }
+        let imports = self.imports_for_export_owner(exporter);
+        // Export qualifier paths are elaborated before aliases in the
+        // same owner. Excluding member bindings here enforces that
+        // path-before-alias rule while retaining ordinary import and
+        // package precedence.
+        let visible_imports =
+            visible_imports_at_byte(&imports, Some(export.declaration_start_byte));
+        let resolver = NameResolver::for_file_with_facts_impl(
+            scala,
+            token,
+            Some(exporter.source()),
+            &[exporter.package_name().to_string()],
+            &visible_imports,
+            self,
+            false,
+            &HashMap::default(),
+        );
+        let lexical_root = export
+            .owner_path
+            .first()
+            .and_then(|root| self.exact_nested_object_for_owner(scala, exporter, root));
+        // Keep the physical unit the resolver selected: a normalized-FQN
+        // lookup would pick the first indexed copy when several source roots
+        // declare the same owner.
+        self.resolve_qualified_stable_type_unit_at(
+            scala,
+            &resolver,
+            &export.owner_path,
+            true,
+            lexical_root,
+        )
+    }
+
     /// Resolve the original declarations exposed as members of `exporter`.
     ///
     /// Export aliases are compiler-generated declarations and therefore do
@@ -1618,42 +1679,9 @@ impl ProjectTypes {
                 continue;
             }
             owners.insert(current_fqn.clone(), current.clone());
-            let imports = self.imports_for_export_owner(&current);
             for export in self.export_infos_for_owner(&current) {
-                if export.owner_path.is_empty() {
-                    continue;
-                }
-                // Export qualifier paths are elaborated before aliases in the
-                // same owner. Excluding member bindings here enforces that
-                // path-before-alias rule while retaining ordinary import and
-                // package precedence.
-                let visible_imports =
-                    visible_imports_at_byte(&imports, Some(export.declaration_start_byte));
-                let resolver = NameResolver::for_file_with_facts_impl(
-                    scala,
-                    token,
-                    Some(current.source()),
-                    &[current.package_name().to_string()],
-                    &visible_imports,
-                    self,
-                    false,
-                    &HashMap::default(),
-                );
-                let lexical_root = export
-                    .owner_path
-                    .first()
-                    .and_then(|root| self.exact_nested_object_for_owner(scala, &current, root));
-                let Some(source_owner_fqn) = self.resolve_qualified_stable_type_at(
-                    scala,
-                    &resolver,
-                    &export.owner_path,
-                    true,
-                    lexical_root,
-                ) else {
-                    continue;
-                };
-                let normalized = scala_normalized_fq_name(&source_owner_fqn);
-                let Some(source_owner) = self.object_by_normalized_fqn(scala, &normalized) else {
+                let Some(source_owner) = self.export_source_owner(scala, token, &current, &export)
+                else {
                     continue;
                 };
                 let source_owner_fqn = source_owner.fq_name();
@@ -1773,9 +1801,12 @@ impl ProjectTypes {
         &self,
         file_inputs: &HashMap<ProjectFile, F>,
         projected_parent_by_unit: &HashMap<CodeUnit, CodeUnit>,
-    ) -> (HashMap<CodeUnit, Vec<CodeUnit>>, HashSet<CodeUnit>) {
+    ) -> (
+        HashMap<CodeUnit, Vec<CodeUnit>>,
+        HashMap<CodeUnit, Vec<CodeUnit>>,
+    ) {
         let mut ancestors_by_owner = HashMap::default();
-        let mut ambiguous_owners = HashSet::default();
+        let mut ambiguous_owners = HashMap::default();
         for (file, state) in file_inputs {
             if state.supertype_lookup_paths().is_empty() {
                 continue;
@@ -1829,6 +1860,7 @@ impl ProjectTypes {
                 };
                 let mut ancestors = Vec::new();
                 let mut seen = HashSet::default();
+                let mut has_tie = false;
                 for path in lookup_paths {
                     let Some(fqn) = self.resolve_type_in_owner_context(
                         resolver,
@@ -1838,11 +1870,7 @@ impl ProjectTypes {
                         &parent_by_child,
                         projected_parent_by_unit,
                     ) else {
-                        if self.type_lookup_path_is_ambiguous(resolver, path.segments()) {
-                            ambiguous_owners.insert(owner.clone());
-                            ancestors.clear();
-                            break;
-                        }
+                        has_tie |= self.type_lookup_path_is_ambiguous(resolver, path.segments());
                         continue;
                     };
                     if !seen.insert(fqn.clone()) {
@@ -1850,7 +1878,11 @@ impl ProjectTypes {
                     }
                     ancestors.extend(self.exact_type_declarations_for_owner_context(&fqn, &owner));
                 }
-                if !ancestors.is_empty() {
+                // A tied owner keeps its resolved siblings apart from the
+                // hierarchy, so only a walk that reads the tie sees them (#23540).
+                if has_tie {
+                    ambiguous_owners.insert(owner.clone(), ancestors);
+                } else if !ancestors.is_empty() {
                     ancestors_by_owner.insert(owner.clone(), ancestors);
                 }
             }
@@ -1939,18 +1971,18 @@ impl ProjectTypes {
         token: QueryToken<'_>,
         owner: &CodeUnit,
     ) -> ScalaDirectAncestorResolution {
-        if self
+        if let Some(resolved) = self
             .ambiguous_direct_ancestor_owners
             .as_ref()
-            .is_some_and(|owners| owners.contains(owner))
+            .and_then(|owners| owners.get(owner))
         {
-            // This tie was proved from the precomputed ambiguous-owner set,
-            // which records THAT an owner's supertype name tied, not which
-            // declarations tied. Nothing here can be asked whether it declares
-            // a given name, so the tie stays disqualifying for every name
-            // (#2229).
+            // This tie was proved from the precomputed ambiguous-owner map,
+            // which records THAT an owner's supertype name tied (with the
+            // sibling supertypes that did resolve), not which declarations
+            // tied. Nothing here can be asked whether it declares a given
+            // name, so the tie stays disqualifying for every name (#2229).
             return ScalaDirectAncestorResolution::Ambiguous {
-                resolved: Vec::new(),
+                resolved: resolved.clone(),
                 tied: ScalaTiedSupertypes::Unnamed,
             };
         }
@@ -1966,19 +1998,12 @@ impl ProjectTypes {
         let resolver = NameResolver::for_file_types(scala, token, owner, self);
         let mut ancestors = Vec::new();
         let mut seen = HashSet::default();
+        let mut has_tie = false;
         for path in facts.supertype_lookup_paths {
             let Some(fqn) =
                 self.resolve_type_in_hierarchy_context(scala, &resolver, path.segments())
             else {
-                if self.type_lookup_path_is_ambiguous(&resolver, path.segments()) {
-                    // The predicate proves the tie from the name tables and
-                    // never holds the tied declarations, so it cannot answer
-                    // the per-name question #2229 asks.
-                    return ScalaDirectAncestorResolution::Ambiguous {
-                        resolved: Vec::new(),
-                        tied: ScalaTiedSupertypes::Unnamed,
-                    };
-                }
+                has_tie |= self.type_lookup_path_is_ambiguous(&resolver, path.segments());
                 continue;
             };
             for declaration in self.exact_type_declarations_for_owner_context(&fqn, owner) {
@@ -1986,6 +2011,16 @@ impl ProjectTypes {
                     ancestors.push(declaration);
                 }
             }
+        }
+        if has_tie {
+            // The predicate proves the tie from the name tables and never
+            // holds the tied declarations, so it cannot answer the per-name
+            // question #2229 asks. The sibling supertypes that did resolve
+            // are kept (#23540).
+            return ScalaDirectAncestorResolution::Ambiguous {
+                resolved: ancestors,
+                tied: ScalaTiedSupertypes::Unnamed,
+            };
         }
         ScalaDirectAncestorResolution::Resolved(ancestors)
     }
@@ -2002,17 +2037,54 @@ impl ProjectTypes {
             owners_nearest_first,
             name,
             authoritative_local_barrier,
-            |owner, member| {
-                self.members_for_exact_owner_unit(scala, owner, member)
-                    .into_iter()
-                    .filter(|unit| {
-                        unit.is_class() && !unit.short_name().ends_with('$')
-                            || self.is_type_alias(scala, unit)
-                    })
-                    .collect()
-            },
+            |owner, member| self.exact_type_members(scala, owner, member),
             |owner| self.exact_direct_ancestor_resolution(scala, token, owner),
         )
+    }
+
+    /// [`Self::exact_lexical_type_namespace`] as if every supertype tie whose
+    /// declarations are unnamed declared nothing (#23540).
+    ///
+    /// Such a tie answers `Ambiguous(empty)` for every name in the tied
+    /// template's body, because either tied declaration may declare it. The
+    /// declarations this walk finds past the tie are therefore only what the
+    /// reference may name: callers keep them as unproven evidence, never as a
+    /// proven hit.
+    pub fn lexical_type_namespace_past_unnamed_ties(
+        &self,
+        scala: &dyn ScalaSource,
+        token: QueryToken<'_>,
+        owners_nearest_first: impl IntoIterator<Item = CodeUnit>,
+        name: &str,
+    ) -> ScalaTypeNamespaceResolution {
+        resolve_exact_lexical_type_namespace(
+            owners_nearest_first,
+            name,
+            false,
+            |owner, member| self.exact_type_members(scala, owner, member),
+            |owner| match self.exact_direct_ancestor_resolution(scala, token, owner) {
+                ScalaDirectAncestorResolution::Ambiguous {
+                    resolved,
+                    tied: ScalaTiedSupertypes::Unnamed,
+                } => ScalaDirectAncestorResolution::Incomplete(resolved),
+                resolution => resolution,
+            },
+        )
+    }
+
+    fn exact_type_members(
+        &self,
+        scala: &dyn ScalaSource,
+        owner: &CodeUnit,
+        member: &str,
+    ) -> Vec<CodeUnit> {
+        self.members_for_exact_owner_unit(scala, owner, member)
+            .into_iter()
+            .filter(|unit| {
+                unit.is_class() && !unit.short_name().ends_with('$')
+                    || self.is_type_alias(scala, unit)
+            })
+            .collect()
     }
 
     fn direct_field_ancestors_for_owner(
@@ -2080,6 +2152,7 @@ impl ProjectTypes {
         while !level.is_empty() {
             let mut matches = Vec::new();
             let mut next = Vec::new();
+            let mut next_is_ambiguous = false;
             for owner in level {
                 if !seen.insert(owner.clone()) {
                     continue;
@@ -2106,7 +2179,10 @@ impl ProjectTypes {
                         self.direct_ancestors_for_declaration(scala, &owner)
                     }
                     ScalaDirectAncestorResolution::Ambiguous { .. } => {
-                        return FieldResolution::Unresolved;
+                        // A declaration at this tier stays authoritative; a tied
+                        // supertype only blocks moving past a tier with no match.
+                        next_is_ambiguous = true;
+                        Vec::new()
                     }
                 };
                 next.extend(ancestors);
@@ -2121,6 +2197,7 @@ impl ProjectTypes {
                     });
                 }
                 [_, _, ..] => return FieldResolution::Unresolved,
+                [] if next_is_ambiguous => return FieldResolution::Unresolved,
                 [] => level = next,
             }
         }
@@ -4419,6 +4496,40 @@ impl ProjectTypes {
         }
     }
 
+    fn stable_path_candidates(
+        &self,
+        scala: &dyn ScalaSource,
+        mut owners: Vec<CodeUnit>,
+        rest: &[String],
+        terminal_object: bool,
+    ) -> Vec<CodeUnit> {
+        let (terminal, prefix) = rest.split_last().expect("nonempty suffix");
+        for segment in prefix {
+            owners = owners
+                .iter()
+                .flat_map(|owner| self.stable_nested_objects_for_owner(scala, owner, segment))
+                .collect();
+            let mut seen = HashSet::default();
+            owners.retain(|owner| seen.insert(owner.clone()));
+        }
+
+        let matches = owners
+            .iter()
+            .flat_map(|owner| {
+                if terminal_object {
+                    self.stable_nested_objects_for_owner(scala, owner, terminal)
+                } else {
+                    self.exact_nested_types_for_owner(scala, owner, terminal)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut seen = HashSet::default();
+        matches
+            .into_iter()
+            .filter(|unit| seen.insert(unit.clone()))
+            .collect::<Vec<_>>()
+    }
+
     pub fn resolve_qualified_stable_type_at(
         &self,
         scala: &dyn ScalaSource,
@@ -4509,34 +4620,9 @@ impl ProjectTypes {
 
         match resolver.resolve_qualified_type_root(self, first, lexical_roots) {
             ScalaQualifiedTypeRootResolution::Resolved(
-                ScalaQualifiedTypeRootBinding::StableObjects(mut owners),
+                ScalaQualifiedTypeRootBinding::StableObjects(owners),
             ) => {
-                for segment in &rest[..rest.len() - 1] {
-                    owners = owners
-                        .iter()
-                        .flat_map(|owner| {
-                            self.stable_nested_objects_for_owner(scala, owner, segment)
-                        })
-                        .collect();
-                    let mut seen = HashSet::default();
-                    owners.retain(|owner| seen.insert(owner.clone()));
-                }
-                let terminal = rest.last()?;
-                let matches = owners
-                    .iter()
-                    .flat_map(|owner| {
-                        if terminal_object {
-                            self.stable_nested_objects_for_owner(scala, owner, terminal)
-                        } else {
-                            self.exact_nested_types_for_owner(scala, owner, terminal)
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let mut seen = HashSet::default();
-                let matches = matches
-                    .into_iter()
-                    .filter(|unit| seen.insert(unit.clone()))
-                    .collect::<Vec<_>>();
+                let matches = self.stable_path_candidates(scala, owners, rest, terminal_object);
                 let [resolved] = matches.as_slice() else {
                     return None;
                 };
@@ -7064,6 +7150,36 @@ impl VisibleNameBindings {
         }
     }
 
+    /// What the deciding tier of this namespace made of `name`. Valid only for
+    /// the `names` and `object_names` tables, whose every insert carries its
+    /// declaration (`add_declaration`, `add_type_declaration`), unlike the
+    /// package and member tables. The binding holds only the winning
+    /// `(tier, priority)`, so every declaration here is a contender of that
+    /// one tier. `Unique` is the single-declaration answer [`Self::resolve_exact`]
+    /// gives (a replica family or a missing entry is `Missing` and keeps its
+    /// existing handling); several candidate names are always `Ambiguous`,
+    /// keeping every competing declaration instead of dropping the name (#22063).
+    fn resolution(&self, name: &str) -> UsageTypeResolution {
+        let Some(binding) = self.entries.get(name) else {
+            return UsageTypeResolution::Missing;
+        };
+        if binding.candidates.len() < 2 {
+            return self
+                .resolve_exact(name)
+                .map_or(UsageTypeResolution::Missing, UsageTypeResolution::Unique);
+        }
+        let resolution = UsageTypeResolution::from_candidates(sorted_unique_units(
+            binding.declarations.iter().cloned().collect(),
+        ));
+        assert!(
+            matches!(resolution, UsageTypeResolution::Ambiguous(_)),
+            "every binding in the type and object namespaces carries its declarations, so {} candidates {:?} must stay ambiguous",
+            binding.candidates.len(),
+            binding.candidates
+        );
+        resolution
+    }
+
     fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(name)
     }
@@ -7943,6 +8059,18 @@ impl NameResolver {
         self.import_collision_blocks(simple, names.priority(simple)) || names.is_ambiguous(simple)
     }
 
+    /// The type namespace's answer for `raw`, keeping the competing
+    /// declarations of an ambiguous deciding tier (#22063).
+    pub fn type_resolution(&self, raw: &str) -> UsageTypeResolution {
+        let Some(simple) = simple_type_name(raw) else {
+            return UsageTypeResolution::Missing;
+        };
+        if self.import_collision_blocks(simple, self.names.priority(simple)) {
+            return UsageTypeResolution::Missing;
+        }
+        self.names.resolution(simple)
+    }
+
     pub fn resolve_object(&self, raw: &str) -> Option<String> {
         let simple = simple_type_name(raw)?;
         if self.import_collision_blocks(simple, self.object_names.priority(simple)) {
@@ -8236,6 +8364,7 @@ fn simple_type_name(type_text: &str) -> Option<&str> {
 /// over the workspace.
 /// `nodes`/`keep_file` mirror the Go builder.
 struct ScalaEdgeSink<'a> {
+    object_terminal: std::cell::RefCell<String>,
     input: &'a FileEdgeScanInput<'a>,
     edges: PerFileEdges,
     scala: &'a dyn ScalaSource,
@@ -8243,9 +8372,24 @@ struct ScalaEdgeSink<'a> {
     imports: &'a [ImportInfo],
 }
 
+impl ScalaEdgeSink<'_> {
+    fn may_match_source_name(&self, name: &str) -> bool {
+        if self.input.may_match_terminal(name) {
+            return true;
+        }
+        // Scala references omit the trailing '$' of object keys. Reuse one
+        // buffer per file for the common case of a rejected spelling.
+        let mut terminal = self.object_terminal.borrow_mut();
+        terminal.clear();
+        terminal.push_str(name);
+        terminal.push('$');
+        self.input.may_match_terminal(&terminal)
+    }
+}
+
 impl ScalaReferenceSink for ScalaEdgeSink<'_> {
     fn may_match_name(&self, name: &str) -> bool {
-        self.input.may_match_terminal(name)
+        self.may_match_source_name(name)
             || self
                 .imports
                 .iter()
@@ -8254,7 +8398,7 @@ impl ScalaReferenceSink for ScalaEdgeSink<'_> {
                     import.path.as_ref().is_none_or(|path| {
                         path.segments
                             .last()
-                            .is_none_or(|terminal| self.input.may_match_terminal(terminal))
+                            .is_none_or(|terminal| self.may_match_source_name(terminal))
                     })
                 })
     }
@@ -8369,6 +8513,16 @@ impl ScalaReferenceSink for ScalaEdgeSink<'_> {
             .record_unproven_name(self.input, name, start, end);
     }
 
+    fn record_ambiguous(
+        &mut self,
+        candidates: &[CodeUnit],
+        _role: ScalaReferenceRole,
+        start: usize,
+        end: usize,
+    ) {
+        record_unproven_type_candidates(&mut self.edges, self.input, candidates, start, end);
+    }
+
     fn record_import_name(
         &mut self,
         imports: &[ImportInfo],
@@ -8443,6 +8597,7 @@ pub fn scan_edge_file(
 ) -> PerFileEdges {
     let parents = ParentIndex::new(input.root());
     let mut sink = ScalaEdgeSink {
+        object_terminal: Default::default(),
         input,
         edges: PerFileEdges::default(),
         scala,
@@ -8829,22 +8984,25 @@ impl ScalaScan<'_, '_, '_> {
                     ),
             };
         }
-        let mut owners = Vec::new();
-        let mut current = self.class_ranges.enclosing_unit(node.start_byte()).cloned();
-        while let Some(owner) = current {
-            current = self.types.exact_structural_parent(self.scala, &owner);
-            if owner.is_class() {
-                owners.push(owner);
-            }
-        }
-        let lexical = self.types.exact_lexical_type_namespace(
-            self.scala,
-            self.token,
-            owners.iter().cloned(),
-            root_name,
-            false,
-        );
-        match lexical {
+        let owners = self.enclosing_template_owners(node.start_byte());
+        self.lexical_type_tiers(lookup_node, root_name, owners, |owners| {
+            self.types
+                .exact_lexical_type_namespace(self.scala, self.token, owners, root_name, false)
+        })
+    }
+
+    /// The tiers of the enclosing `owners` (nearest first) for a type root,
+    /// then their companions unless an explicit import names the root.
+    /// `namespace` answers one list of owners; `NoMatch` leaves the root to
+    /// the imports.
+    fn lexical_type_tiers(
+        &self,
+        lookup_node: Node<'_>,
+        root_name: &str,
+        owners: Vec<CodeUnit>,
+        mut namespace: impl FnMut(Vec<CodeUnit>) -> ScalaTypeNamespaceResolution,
+    ) -> ScalaTypeNamespaceResolution {
+        match namespace(owners.clone()) {
             ScalaTypeNamespaceResolution::NoMatch => {}
             other => return other,
         }
@@ -8860,10 +9018,7 @@ impl ScalaScan<'_, '_, '_> {
             if companions.is_empty() {
                 continue;
             }
-            match self
-                .types
-                .exact_lexical_type_namespace(self.scala, self.token, companions, root_name, false)
-            {
+            match namespace(companions) {
                 ScalaTypeNamespaceResolution::NoMatch => {}
                 other => return other,
             }
@@ -9090,6 +9245,131 @@ impl ScalaScan<'_, '_, '_> {
                         .map(ScalaResolvedReference::Logical)
                 })
         })
+    }
+
+    /// Keep a type reference the scan cannot prove as unproven evidence for
+    /// each declaration it may name.
+    ///
+    /// - Competing bindings of the deciding tier are all candidates (#22063).
+    /// - A supertype tie whose declarations are unnamed answers no name in the
+    ///   tied template's body: either tied supertype may declare it, or else
+    ///   it denotes what the lookup finds past the tie (#23540). A parent name
+    ///   is read in the scope that encloses its template instead, so the
+    ///   template's own tie says nothing about it, but a tie further out may.
+    fn record_unproven_type(&mut self, token: QueryToken<'_>, node: Node<'_>, name: &str) {
+        let resolution = match self.exact_lexically_visible_type(token, node) {
+            ScalaTypeNamespaceResolution::Resolved(declaration) => {
+                UsageTypeResolution::Unique(declaration)
+            }
+            ScalaTypeNamespaceResolution::Ambiguous(candidates) if !candidates.is_empty() => {
+                UsageTypeResolution::Ambiguous(candidates)
+            }
+            ScalaTypeNamespaceResolution::Ambiguous(_) => {
+                let owners = self
+                    .enclosing_scope_owners_of_parent_name(node)
+                    .unwrap_or_else(|| self.enclosing_template_owners(node.start_byte()));
+                let candidates = self.type_candidates_past_unnamed_tie(token, node, name, owners);
+                if !candidates.is_empty() {
+                    self.sink.record_ambiguous(
+                        &candidates,
+                        ScalaReferenceRole::Type,
+                        node.start_byte(),
+                        node.end_byte(),
+                    );
+                }
+                return;
+            }
+            ScalaTypeNamespaceResolution::AuthoritativeMiss => UsageTypeResolution::Missing,
+            ScalaTypeNamespaceResolution::NoMatch => self.resolver.type_resolution(name),
+        };
+        self.record_ambiguous(&resolution, ScalaReferenceRole::Type, node);
+    }
+
+    /// The owners enclosing the template whose parent list spells `node`, or
+    /// `None` when `node` is not a parent type (or a type argument of one) of
+    /// the nearest enclosing template. Constructor arguments, annotations and
+    /// bodies are not parent names. The parent roots are the ones
+    /// [`scala_supertype_lookup_nodes`] reads for the hierarchy.
+    ///
+    /// The template is the innermost indexed unit at `node`, accepted only when
+    /// its simple name is the declaration's own name; a declaration with no
+    /// unit of its own therefore gets `None`. The one residual mismatch, an
+    /// unindexed declaration inside an outer template of the same simple name,
+    /// changes only the unproven evidence its callers record, never a proven
+    /// edge.
+    fn enclosing_scope_owners_of_parent_name(&self, node: Node<'_>) -> Option<Vec<CodeUnit>> {
+        let mut declaration = self.parents.parent(node)?;
+        while !matches!(
+            declaration.kind(),
+            "class_definition" | "object_definition" | "trait_definition" | "enum_definition"
+        ) {
+            if declaration.kind() == "template_body" {
+                return None;
+            }
+            declaration = self.parents.parent(declaration)?;
+        }
+        if !scala_supertype_lookup_nodes(declaration)
+            .iter()
+            .any(|(parent, _)| {
+                parent.start_byte() <= node.start_byte() && node.end_byte() <= parent.end_byte()
+            })
+        {
+            return None;
+        }
+        let owners = self.enclosing_template_owners(node.start_byte());
+        let (template, enclosing) = owners.split_first()?;
+        let name = declaration.child_by_field_name("name")?;
+        (scala_simple_type_name(template) == node_text(name, self.source).trim())
+            .then(|| enclosing.to_vec())
+    }
+
+    /// What a single-segment type name read from `owners` (nearest first),
+    /// one of which has an unnamed supertype tie, denotes if no tied supertype
+    /// declares it: the remaining lexical tiers, then the imports (#23540).
+    /// Every answer is a candidate, the unique one included, because a tied
+    /// supertype may declare the name instead. A qualified root is left
+    /// unrecorded.
+    fn type_candidates_past_unnamed_tie(
+        &self,
+        token: QueryToken<'_>,
+        node: Node<'_>,
+        name: &str,
+        owners: Vec<CodeUnit>,
+    ) -> Vec<CodeUnit> {
+        let lookup_node = scala_qualified_type_root_with_parents(node, self.parents);
+        if scala_type_lookup_segments(lookup_node, self.source).len() != 1 {
+            return Vec::new();
+        }
+        let lexical = self.lexical_type_tiers(lookup_node, name, owners, |owners| {
+            self.types
+                .lexical_type_namespace_past_unnamed_ties(self.scala, token, owners, name)
+        });
+        match lexical {
+            ScalaTypeNamespaceResolution::Resolved(declaration) => vec![declaration],
+            ScalaTypeNamespaceResolution::Ambiguous(candidates) => candidates,
+            ScalaTypeNamespaceResolution::AuthoritativeMiss => Vec::new(),
+            ScalaTypeNamespaceResolution::NoMatch => match self.resolver.type_resolution(name) {
+                UsageTypeResolution::Unique(declaration) => vec![declaration],
+                UsageTypeResolution::Ambiguous(candidates) => candidates,
+                UsageTypeResolution::Missing => Vec::new(),
+            },
+        }
+    }
+
+    /// Keep an ambiguous resolution as unproven evidence for each candidate;
+    /// any other answer is the caller's to record.
+    fn record_ambiguous(
+        &mut self,
+        resolution: &UsageTypeResolution,
+        role: ScalaReferenceRole,
+        node: Node<'_>,
+    ) -> bool {
+        let UsageTypeResolution::Ambiguous(candidates) = resolution else {
+            return false;
+        };
+        self.sink
+            .record_ambiguous(candidates, role, node.start_byte(), node.end_byte());
+        true
     }
 
     fn lexically_visible_object(&self, byte: usize, name: &str) -> Option<String> {
@@ -10213,6 +10493,14 @@ fn record_reference(
             // A type the Scala index does not hold gets one structured chance
             // through the realm before the reference goes unrecorded (#1859).
             if resolved.is_none() {
+                // A name that competing bindings of one tier leave ambiguous is
+                // unproven evidence for each of them (#22063).
+                if !object_reference
+                    && !is_declaration_name(node)
+                    && is_scala_class_reference_with_parents(node, ctx.source, ctx.parents)
+                {
+                    ctx.record_unproven_type(token, node, text);
+                }
                 record_foreign_type_reference(node, token, text, ctx, bindings);
                 return;
             }
@@ -10284,6 +10572,7 @@ fn record_reference(
                         record_super_member(field, token, name, ctx);
                         return;
                     }
+                    record_tied_member(receiver, field, name, ctx, bindings);
                     // `C.apply(..)` on a case class selects the synthetic apply
                     // its companion carries, which is the primary constructor.
                     // Ordinary member lookup cannot reach it: the companion
@@ -10717,6 +11006,17 @@ fn record_reference(
             if name.is_empty() {
                 return;
             }
+            // The operator of an infix type names a type. Resolve it in the
+            // type namespace only, so a same-named term such as `val :+:` or
+            // `def Pair` cannot consume it (#23577).
+            if is_infix_type_operator_reference_with_parents(node, ctx.parents) {
+                if let Some(target) = ctx.visible_type_reference(token, node, name) {
+                    ctx.record_resolved(target, ScalaReferenceRole::Type, node);
+                    return;
+                }
+                ctx.record_unproven_type(token, node, name);
+                return;
+            }
             if has_ancestor_kind(node, "import_declaration") {
                 record_local_stable_imported_member(node, token, name, ctx, bindings);
                 return;
@@ -10778,6 +11078,14 @@ fn record_reference(
             }
             if record_qualified_root_owner_reference(node, token, name, ctx, bindings) {
                 return;
+            }
+            if is_terminal_stable_field_reference(node)
+                && let Some(receiver) = ctx
+                    .parents
+                    .parent(node)
+                    .and_then(|parent| parent.child_by_field_name("value"))
+            {
+                record_tied_member(receiver, node, name, ctx, bindings);
             }
             if record_intermediate_stable_object_reference(node, ctx, bindings) {
                 return;
@@ -10875,10 +11183,12 @@ fn record_reference(
             }
             if is_scala_class_reference_with_parents(node, ctx.source, ctx.parents)
                 && !bare_companion_method_value
-                && let Some(target) = ctx.visible_type_reference(token, node, name)
             {
-                ctx.record_resolved(target, ScalaReferenceRole::Type, node);
-                return;
+                if let Some(target) = ctx.visible_type_reference(token, node, name) {
+                    ctx.record_resolved(target, ScalaReferenceRole::Type, node);
+                    return;
+                }
+                ctx.record_unproven_type(token, node, name);
             }
             if let ScalaMethodValueContext::Function(shape) =
                 companion_method_value_context(node, token, ctx, bindings)
@@ -11335,6 +11645,272 @@ fn record_reference(
     }
 }
 
+/// A qualifier and its selectors can reach the scan independently. Check the
+/// root's lexical tiers even when only a member is in the query catalog.
+fn tied_stable_heads(
+    node: Node<'_>,
+    name: &str,
+    ctx: &ScalaScan<'_, '_, '_>,
+    bindings: &LocalInferenceEngine<ScalaLocalBinding>,
+) -> Option<Vec<CodeUnit>> {
+    let objects = &ctx.resolver.object_names;
+    if !objects.is_ambiguous(name) {
+        return None;
+    }
+    let priority = objects.priority(name)?;
+    if ctx.resolver.import_collision_blocks(name, Some(priority))
+        || ctx.resolver.package_names.priority(name) >= Some(priority)
+        || ctx.resolver.names.priority(name) > Some(priority)
+        || ctx.resolver.member_names.priority(name) > Some(priority)
+        || !bindings.resolve_symbol(name).is_unknown()
+        || bindings.is_shadowed(name)
+        || ctx
+            .lexically_visible_object_unit(node.start_byte(), name)
+            .is_some()
+        || !matches!(
+            lexical_field_lookup(node, ctx.token, name, ctx, bindings),
+            LexicalFieldLookup::NoMatch
+        )
+    {
+        return None;
+    }
+    // An inherited object, like an inherited field, hides imported terms.
+    // Use the existing nearest-tier walk with the object namespace hook.
+    let lexical = resolve_exact_lexical_type_namespace(
+        ctx.enclosing_template_owners(node.start_byte()),
+        name,
+        false,
+        |owner, member| {
+            ctx.types
+                .exact_nested_objects_for_owner(ctx.scala, owner, member)
+        },
+        |owner| {
+            ctx.types
+                .exact_direct_ancestor_resolution(ctx.scala, ctx.token, owner)
+        },
+    );
+    if !matches!(lexical, ScalaTypeNamespaceResolution::NoMatch) {
+        return None;
+    }
+    let UsageTypeResolution::Ambiguous(heads) = objects.resolution(name) else {
+        return None;
+    };
+    Some(heads)
+}
+
+fn record_tied_path(
+    node: Node<'_>,
+    segments: &[String],
+    role: ScalaReferenceRole,
+    constructor: Option<Node<'_>>,
+    ctx: &mut ScalaScan<'_, '_, '_>,
+    bindings: &LocalInferenceEngine<ScalaLocalBinding>,
+) {
+    let Some((root, rest)) = segments.split_first() else {
+        return;
+    };
+    let Some(heads) = tied_stable_heads(node, root, ctx, bindings) else {
+        return;
+    };
+    // The parser spells a path that ends in a stable term (`Root.tag.type`,
+    // the prefix `Root.Nested` of `Root.Nested.Item`) as `stable_identifier`
+    // or `singleton_type`, and a path that ends in a type (`Root.Item`,
+    // `new Root.C`) as `stable_type_identifier`. The terminal's namespace
+    // decides which members it can name.
+    let term_path = ctx
+        .parents
+        .parent(node)
+        .is_some_and(|parent| matches!(parent.kind(), "stable_identifier" | "singleton_type"));
+    if role == ScalaReferenceRole::Type
+        && !term_path
+        && !matches!(
+            ctx.exact_lexically_visible_type_root(ctx.token, node),
+            ScalaTypeNamespaceResolution::NoMatch
+        )
+    {
+        return;
+    }
+    // A stable value (`Root.tag.type`) or a type alias (`Root.Alias`) is a
+    // member of the surviving owners of the prefix, not a nested type.
+    if role == ScalaReferenceRole::Type
+        && constructor.is_none()
+        && let Some((member, prefix)) = rest.split_last()
+    {
+        let owners = if prefix.is_empty() {
+            heads.clone()
+        } else {
+            ctx.types
+                .stable_path_candidates(ctx.scala, heads.clone(), prefix, true)
+        };
+        for owner in owners {
+            let member = if term_path {
+                match ctx
+                    .types
+                    .field_for_owner_unit(ctx.scala, ctx.token, &owner, member)
+                {
+                    FieldResolution::Resolved(field)
+                        if ctx
+                            .types
+                            .has_term_field_declaration(ctx.scala, &field.declaration) =>
+                    {
+                        Some((field.declaration, ScalaReferenceRole::Field))
+                    }
+                    _ => None,
+                }
+            } else {
+                match ctx
+                    .types
+                    .stable_type_member_for_owner_unit(ctx.scala, ctx.token, &owner, member)
+                {
+                    FieldResolution::Resolved(field)
+                        if ctx.types.is_type_alias(ctx.scala, &field.declaration) =>
+                    {
+                        Some((field.declaration, ScalaReferenceRole::Type))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((declaration, member_role)) = member {
+                ctx.sink.record_ambiguous(
+                    &[declaration],
+                    member_role,
+                    node.start_byte(),
+                    node.end_byte(),
+                );
+            }
+        }
+    }
+    let resolution = extend_ambiguous_heads(heads, rest, |head, path| {
+        ctx.types.stable_path_candidates(
+            ctx.scala,
+            vec![head.clone()],
+            path,
+            role == ScalaReferenceRole::StableObject || term_path,
+        )
+    });
+    let record_role = if term_path {
+        ScalaReferenceRole::StableObject
+    } else {
+        role
+    };
+    ctx.record_ambiguous(&resolution, record_role, node);
+    if let Some(expression) = constructor
+        && let UsageTypeResolution::Ambiguous(classes) = resolution
+    {
+        let shape = call_site_shape_for_reference_with_parents(expression, ctx.parents, ctx.source);
+        for class in classes {
+            let application = ctx.types.resolve_type_application(
+                ctx.scala,
+                ctx.token,
+                &ctx.resolver,
+                Some(&class.fq_name()),
+                None,
+                class.identifier(),
+                shape.as_ref(),
+                TypeApplicationRole::ExplicitConstructor,
+                Some(ctx.source_file),
+            );
+            ctx.sink.record_ambiguous(
+                &application.callable_targets,
+                ScalaReferenceRole::Callable,
+                node.start_byte(),
+                node.end_byte(),
+            );
+        }
+    }
+}
+
+/// Adds unproven evidence for the matching members of the tied owners that
+/// survive the receiver path. It never consumes the selection: the existing
+/// receiver, extension and fallback rules still run.
+fn record_tied_member(
+    receiver: Node<'_>,
+    field: Node<'_>,
+    name: &str,
+    ctx: &mut ScalaScan<'_, '_, '_>,
+    bindings: &LocalInferenceEngine<ScalaLocalBinding>,
+) {
+    let Some(owners) = resolve_stable_object_expression(
+        receiver,
+        ctx.source,
+        |root| tied_stable_heads(receiver, root, ctx, bindings),
+        |owners, member| {
+            Some(sorted_unique_units(
+                owners
+                    .iter()
+                    .flat_map(|owner| {
+                        ctx.types
+                            .stable_nested_objects_for_owner(ctx.scala, owner, member)
+                    })
+                    .collect(),
+            ))
+        },
+    ) else {
+        return;
+    };
+    let shape = call_site_shape_for_reference_with_parents(field, ctx.parents, ctx.source);
+    for owner in owners {
+        let mut record = |targets: &[CodeUnit], role| {
+            if !targets.is_empty() {
+                ctx.sink
+                    .record_ambiguous(targets, role, field.start_byte(), field.end_byte());
+            }
+        };
+        if let FieldResolution::Resolved(target) = ctx
+            .types
+            .field_for_owner_unit(ctx.scala, ctx.token, &owner, name)
+        {
+            record(&[target.declaration], ScalaReferenceRole::Field);
+        }
+        let objects = ctx
+            .types
+            .stable_nested_objects_for_owner(ctx.scala, &owner, name);
+        record(&objects, ScalaReferenceRole::StableObject);
+        if let Some(shape) = &shape {
+            let classes = ctx
+                .types
+                .exact_nested_types_for_owner(ctx.scala, &owner, name);
+            for (class, object) in classes
+                .iter()
+                .map(|class| (Some(class.fq_name()), None))
+                .chain(objects.iter().map(|object| (None, Some(object.fq_name()))))
+            {
+                let application = ctx.types.resolve_type_application(
+                    ctx.scala,
+                    ctx.token,
+                    &ctx.resolver,
+                    class.as_deref(),
+                    object.as_deref(),
+                    name,
+                    Some(shape),
+                    TypeApplicationRole::BareApplication,
+                    Some(ctx.source_file),
+                );
+                record(
+                    &application.callable_targets,
+                    ScalaReferenceRole::CompanionApplication,
+                );
+                if let Some(target) = application.type_target {
+                    record(&[target], ScalaReferenceRole::Type);
+                }
+            }
+        }
+        let methods = match &shape {
+            Some(shape) => ctx
+                .types
+                .effective_method_declarations_for_exact_owner_with_shape(
+                    ctx.scala, ctx.token, &owner, name, shape,
+                ),
+            None => ctx
+                .types
+                .bare_member_declarations_for_owner(ctx.scala, ctx.token, &owner, name, None),
+        };
+        if let BareMemberResolution::Resolved(methods) = methods {
+            record(&methods, ScalaReferenceRole::Callable);
+        }
+    }
+}
+
 fn record_qualified_root_owner_reference(
     node: Node<'_>,
     token: QueryToken<'_>,
@@ -11347,6 +11923,23 @@ fn record_qualified_root_owner_reference(
         || bindings.is_shadowed(name)
     {
         return false;
+    }
+    if let Some(heads) = tied_stable_heads(node, name, ctx, bindings)
+        && (is_field_expression_value(node)
+            || matches!(
+                ctx.exact_lexically_visible_type_root(token, node),
+                ScalaTypeNamespaceResolution::NoMatch
+            ))
+    {
+        for head in heads {
+            let role = if head.short_name().ends_with('$') {
+                ScalaReferenceRole::StableObject
+            } else {
+                ScalaReferenceRole::Type
+            };
+            ctx.sink
+                .record_ambiguous(&[head], role, node.start_byte(), node.end_byte());
+        }
     }
     let mut recorded = false;
     let object_reference = ctx.visible_object_reference(node.start_byte(), name);
@@ -12314,6 +12907,20 @@ fn record_qualified_stable_reference(
         return reference.role == ScalaQualifiedStableTypeRole::Type
             && !is_terminal_stable_field_reference(node);
     }
+    if matches!(
+        reference.role,
+        ScalaQualifiedStableTypeRole::Type | ScalaQualifiedStableTypeRole::Constructor
+    ) {
+        record_tied_path(
+            node,
+            &reference.segments,
+            ScalaReferenceRole::Type,
+            (reference.role == ScalaQualifiedStableTypeRole::Constructor)
+                .then_some(reference.expression),
+            ctx,
+            bindings,
+        );
+    }
     // In a qualified extractor such as `Domain.Continuous(value)`, the stable
     // enum/type root is an independently meaningful reference in addition to
     // the terminal extractor. Preserve the complete parser expression as the
@@ -12582,6 +13189,14 @@ fn record_intermediate_stable_object_reference(
         // receiver-chain paths below, not to namespace-rooted stable objects.
         return false;
     }
+    record_tied_path(
+        node,
+        &reference.segments,
+        ScalaReferenceRole::StableObject,
+        None,
+        ctx,
+        bindings,
+    );
     let mut lexical_roots = Vec::new();
     // A cross-built root is one logical symbol with several physical homes
     // (#2021); each member contributes its own companion objects, and the
@@ -12871,9 +13486,38 @@ fn record_lexically_visible_field_reference(
     ctx: &mut ScalaScan<'_, '_, '_>,
     bindings: &LocalInferenceEngine<ScalaLocalBinding>,
 ) -> LexicalFieldReferenceResolution {
+    match lexical_field_lookup(node, token, name, ctx, bindings) {
+        LexicalFieldLookup::Exact(field) => {
+            ctx.record_exact(field, ScalaReferenceRole::Field, node)
+        }
+        LexicalFieldLookup::Owner(owner) => {
+            ctx.record_exact_owner_member(owner, name, ScalaReferenceRole::Field, node)
+        }
+        LexicalFieldLookup::Consumed => {}
+        LexicalFieldLookup::CallableBound => return LexicalFieldReferenceResolution::CallableBound,
+        LexicalFieldLookup::NoMatch => return LexicalFieldReferenceResolution::NoMatch,
+    }
+    LexicalFieldReferenceResolution::Consumed
+}
+
+enum LexicalFieldLookup {
+    Exact(CodeUnit),
+    Owner(CodeUnit),
+    Consumed,
+    CallableBound,
+    NoMatch,
+}
+
+fn lexical_field_lookup(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    name: &str,
+    ctx: &ScalaScan<'_, '_, '_>,
+    bindings: &LocalInferenceEngine<ScalaLocalBinding>,
+) -> LexicalFieldLookup {
     let bound_field_owner = exact_owner_field_binding(bindings, name);
     if bindings.is_shadowed(name) && bound_field_owner.is_none() {
-        return LexicalFieldReferenceResolution::Consumed;
+        return LexicalFieldLookup::Consumed;
     }
     let enclosing_templates = enclosing_template_declarations_with_parents(node, ctx.parents)
         .into_iter()
@@ -12897,7 +13541,7 @@ fn record_lexically_visible_field_reference(
     let mut seen = HashSet::default();
     while let Some(current) = owner {
         if !seen.insert(current.clone()) {
-            return LexicalFieldReferenceResolution::Consumed;
+            return LexicalFieldLookup::Consumed;
         }
         owner = ctx.types.exact_structural_parent(ctx.scala, &current);
         if !current.is_class() {
@@ -12906,25 +13550,23 @@ fn record_lexically_visible_field_reference(
         if applied_call_shape.is_some()
             && callable_name_is_bound_for_exact_owner(&current, name, ctx)
         {
-            return LexicalFieldReferenceResolution::CallableBound;
+            return LexicalFieldLookup::CallableBound;
         }
         match ctx
             .types
             .field_for_owner_unit(ctx.scala, token, &current, name)
         {
             FieldResolution::Resolved(field) => {
-                ctx.record_exact(field.declaration, ScalaReferenceRole::Field, node);
-                return LexicalFieldReferenceResolution::Consumed;
+                return LexicalFieldLookup::Exact(field.declaration);
             }
-            FieldResolution::Unresolved => return LexicalFieldReferenceResolution::Consumed,
+            FieldResolution::Unresolved => return LexicalFieldLookup::Consumed,
             FieldResolution::NoMatch if bound_field_owner.as_ref() == Some(&current) => {
-                ctx.record_exact_owner_member(current, name, ScalaReferenceRole::Field, node);
-                return LexicalFieldReferenceResolution::Consumed;
+                return LexicalFieldLookup::Owner(current);
             }
             FieldResolution::NoMatch => {}
         }
         if callable_name_is_bound_for_exact_owner(&current, name, ctx) {
-            return LexicalFieldReferenceResolution::CallableBound;
+            return LexicalFieldLookup::CallableBound;
         }
         let Some((_, declaration)) = enclosing_templates
             .iter()
@@ -12934,17 +13576,16 @@ fn record_lexically_visible_field_reference(
         };
         match self_type_field_resolution(*declaration, token, name, ctx) {
             FieldResolution::Resolved(field) => {
-                ctx.record_exact(field.declaration, ScalaReferenceRole::Field, node);
-                return LexicalFieldReferenceResolution::Consumed;
+                return LexicalFieldLookup::Exact(field.declaration);
             }
-            FieldResolution::Unresolved => return LexicalFieldReferenceResolution::Consumed,
+            FieldResolution::Unresolved => return LexicalFieldLookup::Consumed,
             FieldResolution::NoMatch => {}
         }
     }
     if bound_field_owner.is_some() {
-        LexicalFieldReferenceResolution::Consumed
+        LexicalFieldLookup::Consumed
     } else {
-        LexicalFieldReferenceResolution::NoMatch
+        LexicalFieldLookup::NoMatch
     }
 }
 

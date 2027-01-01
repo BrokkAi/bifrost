@@ -613,11 +613,20 @@ impl ReadySelectedResolution<'_, '_> {
     /// Read one mount's package members in two bounded passes, applying staged
     /// overlay authority by definition and namespace before grouping by lookup.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn selected_package_members_by_lookup(
         &self,
         mount: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
+    ) -> Result<SelectedPackageRows<HashMap<SemanticId, Vec<LoweredPackageMember>>>> {
+        self.package_members_with_staged_keys(mount, cancellation, |_| {})
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(super) fn package_members_with_staged_keys(
+        &self,
+        mount: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+        mut on_staged: impl FnMut((SemanticId, ResolutionNamespace)),
     ) -> Result<SelectedPackageRows<HashMap<SemanticId, Vec<LoweredPackageMember>>>> {
         let connection = self.inventory.connection();
         let names = self.shared_names();
@@ -634,6 +643,7 @@ impl ReadySelectedResolution<'_, '_> {
                 }
                 let member = PackageMemberCoordinates::staged(row)?.member();
                 let key = (member.definition, member.namespace);
+                on_staged(key);
                 if by_identity
                     .insert(key, member)
                     .is_some_and(|previous| previous != member)

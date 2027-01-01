@@ -361,7 +361,7 @@ impl PreparedCppTemplates {
             return Ok(());
         }
         if cancellation.is_cancelled() {
-            return Err(StoreError::new("C++ template publication cancelled"));
+            return Err(StoreError::cancelled("C++ template publication cancelled"));
         }
         let payload = self.payload()?;
         // Nothing reaches the database that the reader would reject.
@@ -702,6 +702,23 @@ mod tests {
             text: Some("T".into()),
             atom_kind: None,
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23322: C++ template insertion returned untyped StoreError on cancellation, so is_cancelled() was false"
+    )]
+    fn typed_cancellation_cpp_template() {
+        let metadata = complex_metadata();
+        let prepared =
+            PreparedCppTemplates::prepare_keyed(metadata.iter().map(|(k, m)| (*k, m)).collect())
+                .unwrap();
+        let cancellation = crate::CancellationToken::new();
+        cancellation.cancel();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        let err = prepared.insert(&tx, 1, &cancellation).unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub enum PolicyObligationKind {
     /// itself is not established and neither verdict may be published.
     VerdictRequiresWitnessedRows,
     DeclaredInconclusive,
+    MayProofIncomplete,
 }
 
 impl PolicyObligationKind {
@@ -38,6 +39,7 @@ impl PolicyObligationKind {
             Self::AbsenceRequiresExhaustiveCoverage => "absence_requires_exhaustive_coverage",
             Self::VerdictRequiresWitnessedRows => "verdict_requires_witnessed_rows",
             Self::DeclaredInconclusive => "declared_inconclusive",
+            Self::MayProofIncomplete => "may_proof_incomplete",
         }
     }
 }
@@ -352,6 +354,38 @@ mod declared_tests {
         assert_eq!(
             serde_json::to_value(valid).unwrap()["certainty"],
             "possible"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21534: may proof obligations must not acquire declaration fields"
+    )]
+    fn may_proof_obligation_uses_coverage_payload() {
+        let make = |reason, certainty| {
+            PolicyObligation::try_new(
+                "assertion",
+                PolicyObligationKind::MayProofIncomplete,
+                "group",
+                Some("key"),
+                Vec::new(),
+                false,
+                vec![PolicyIncompleteReason::MayProofIncomplete],
+                reason,
+                certainty,
+            )
+        };
+        let obligation = make(None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&obligation).unwrap(),
+            r#"{"assertion":"assertion","kind":"may_proof_incomplete","group":"group","group_key":"key","reasons":["may_proof_incomplete"]}"#
+        );
+        assert!(
+            make(
+                Some("not a declaration"),
+                Some(PolicyObligationCertainty::Possible)
+            )
+            .is_err()
         );
     }
 }

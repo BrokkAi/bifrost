@@ -12,7 +12,6 @@ use brokk_bifrost_analysis::analyzer::Range;
 use brokk_bifrost_analysis::analyzer::resolve_analyzer;
 use brokk_bifrost_analysis::cancellation::CancellationToken;
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
-use brokk_bifrost_core::analyzer::usages::inverted_edges::first_precise;
 use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -110,8 +109,8 @@ pub fn java_expression_lambda_result_use(
         &support,
         ReceiverAnalysisBudget::default(),
         Some(cancellation),
-    )
-    .with_type_names(&crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled());
+    );
+    session.type_names.activate(analyzer);
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let file_for_lambda = file;
@@ -189,7 +188,9 @@ pub fn java_expression_lambda_result_use(
                     return None;
                 }
                 let receiver = invocation.child_by_field_name("object")?;
-                let ty = java_receiver_type_node(&session, file, source, root, receiver)?;
+                let ty = java_receiver_type_node(
+                    analyzer, token, &session, file, source, root, receiver,
+                )?;
                 let ResolvedFunctionalTarget::External(receiver) = resolve_type(file, source, ty)?
                 else {
                     return None;
@@ -418,6 +419,9 @@ pub fn java_expression_lambda_result_use(
             }
         }
     })();
+    // File-level source and selected JDK lookups share the session's name log.
+    // Decide before RQL caches the result, even when a Java SAM was unique.
+    let resolved = resolved.filter(|_| session.peer_downgrade(analyzer).is_none());
     match session.finish(resolved) {
         BoundedResolution::Complete { value, work } => {
             // Resolution rounds are iterations, not lambda lookup expansion, and
@@ -522,19 +526,19 @@ fn contextual_type<'a>(
                 if left.kind() != "identifier" {
                     return None;
                 }
-                let bindings =
-                    java_bindings_before_scoped(session, file, source, root, left.start_byte());
-                let JavaLocalType::Declared(declared) =
-                    first_precise(&bindings, java_node_text(left, source))?
-                else {
-                    return None;
-                };
-                if &declared.file != file {
-                    return None;
-                }
-                return session
-                    .smallest_named_node_covering(root, declared.start_byte, declared.end_byte)
-                    .map(LambdaTarget::Type);
+                return java_identifier_declared_type_node(
+                    analyzer,
+                    token,
+                    session,
+                    file,
+                    source,
+                    root,
+                    java_node_text(left, source),
+                    left.start_byte(),
+                )
+                .ok()
+                .flatten()
+                .map(LambdaTarget::Type);
             }
             "argument_list" => {
                 let invocation = parent.parent()?;

@@ -351,7 +351,7 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
     ) {
         let selection = self
-            .go_context_selection(context_id, role)
+            .go_context_selection(context_id, role, cancellation)
             .unwrap()
             .unwrap();
         let derive = |stage| {
@@ -946,7 +946,7 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(super::go_world::GoReadError::Cancelled);
         }
-        let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(source) = self.go_mount_for_path(caller_path, cancellation)? else {
             if cancellation.is_cancelled() {
                 return Err(super::go_world::GoReadError::Cancelled);
             }
@@ -956,11 +956,7 @@ impl SelectedResolutionOperation<'_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
-        let Some(version) = super::go_context::go_placement_file_version(
-            self.ready.inventory.connection(),
-            &record,
-        )?
-        else {
+        let Some(version) = self.ready.go_placement_version(&record, cancellation)? else {
             if cancellation.is_cancelled() {
                 return Err(super::go_world::GoReadError::Cancelled);
             }
@@ -1064,7 +1060,7 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(super::go_world::GoReadError::Cancelled);
         }
-        let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(source) = self.go_mount_for_path(caller_path, cancellation)? else {
             if cancellation.is_cancelled() {
                 return Err(super::go_world::GoReadError::Cancelled);
             }
@@ -1074,11 +1070,7 @@ impl SelectedResolutionOperation<'_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
-        let Some(version) = super::go_context::go_placement_file_version(
-            self.ready.inventory.connection(),
-            &record,
-        )?
-        else {
+        let Some(version) = self.ready.go_placement_version(&record, cancellation)? else {
             if cancellation.is_cancelled() {
                 return Err(super::go_world::GoReadError::Cancelled);
             }
@@ -1130,7 +1122,7 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Go import diagnostics cancelled"));
         }
-        let Some(source) = self.mount_table().mount_for_path("go", path)? else {
+        let Some(source) = go_read_or_error!(self.go_mount_for_path(path, cancellation)) else {
             return Ok(None);
         };
         let Some(role) = go_read_or_error!(self.go_source_role_for_mount_read(
@@ -1174,7 +1166,10 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
-        let Some(source) = self.mount_table().mount_for_path("go", path)? else {
+        let Some(source) = go_read_or!(
+            self.go_mount_for_path(path, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         let Some(source_role) = go_read_or!(
@@ -1201,7 +1196,6 @@ impl SelectedResolutionOperation<'_, '_> {
         }
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(super) fn go_source_role_for_mount_read(
         &self,
         context_id: i64,
@@ -1258,8 +1252,9 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
         assert_eq!(record.semantic_language(), Language::Go);
-        let connection = self.ready.inventory.connection();
-        let Some(version) = super::go_context::go_placement_file_version(connection, &record)?
+        let Some(version) = self
+            .ready
+            .go_placement_version(&record, &self.go_effective_cancellation(cancellation))?
         else {
             return Ok(None);
         };
@@ -1351,8 +1346,12 @@ impl SelectedResolutionOperation<'_, '_> {
         placement_context: Option<i64>,
         module_dir: Option<&std::path::Path>,
         module_path: Option<&str>,
+        cancellation: &CancellationToken,
     ) -> Result<super::graph_stage::GraphFileSkipReason> {
         use super::graph_stage::GraphFileSkipReason;
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        Self::check_graph_exclusion(cancellation)?;
         let Some(snapshot) = self.captured_input.snapshots().get("go") else {
             return Ok(GraphFileSkipReason::Unplaced);
         };
@@ -1381,8 +1380,10 @@ impl SelectedResolutionOperation<'_, '_> {
                 },
             )
             .optional()?;
+        Self::check_graph_exclusion(cancellation)?;
         if let Some((context_id, domain_dir, gowork_path, error)) = domain {
-            self.go_context_selection(context_id, "go")?;
+            go_read_or_error!(self.go_context_selection(context_id, "go", cancellation));
+            Self::check_graph_exclusion(cancellation)?;
             if let Some(message) = error {
                 return Ok(GraphFileSkipReason::DomainDiscoveryFailed {
                     domain_dir,
@@ -1390,12 +1391,12 @@ impl SelectedResolutionOperation<'_, '_> {
                     message,
                 });
             }
-            return self.go_graph_file_exclusion(context_id, path, module_path);
+            return self.go_graph_file_exclusion(context_id, path, module_path, cancellation);
         }
         // Source-only inventory intentionally has no named-domain rows.
         // Its recorded path still supplies placement/overlay evidence.
         if let Some(context_id) = placement_context {
-            return self.go_graph_file_exclusion(context_id, path, module_path);
+            return self.go_graph_file_exclusion(context_id, path, module_path, cancellation);
         }
         Ok(
             module_path.map_or(GraphFileSkipReason::Unplaced, |module_path| {
@@ -1406,6 +1407,13 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
+    fn check_graph_exclusion(cancellation: &CancellationToken) -> Result<()> {
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go graph exclusion cancelled"));
+        }
+        Ok(())
+    }
+
     /// Classify an absent selected placement using publication evidence only.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1414,22 +1422,24 @@ impl SelectedResolutionOperation<'_, '_> {
         context_id: i64,
         path: &str,
         module_path: Option<&str>,
+        cancellation: &CancellationToken,
     ) -> Result<super::graph_stage::GraphFileSkipReason> {
         use super::graph_stage::GraphFileSkipReason;
         let connection = self.ready.inventory.connection();
-        let version = if let Some(mount) = self.mount_table().mount_for_path("go", path)? {
-            let record = self
-                .ready
-                .inventory
-                .mount_record_by_ordinal(mount.ordinal())?;
-            super::go_context::go_placement_file_version(connection, &record)?
-        } else {
-            // Exclusion evidence does not require a resolution bundle. Bind an
-            // unmounted persisted source to this operation's exact revision;
-            // an overlay must prove its placement through the mounted branch.
-            connection
-                .prepare_cached(
-                    "SELECT file.file_version_id FROM main.workspace_file_versions file
+        let version =
+            if let Some(mount) = go_read_or_error!(self.go_mount_for_path(path, cancellation)) {
+                let record = self
+                    .ready
+                    .inventory
+                    .mount_record_by_ordinal(mount.ordinal())?;
+                go_read_or_error!(self.ready.go_placement_version(&record, cancellation))
+            } else {
+                // Exclusion evidence does not require a resolution bundle. Bind an
+                // unmounted persisted source to this operation's exact revision;
+                // an overlay must prove its placement through the mounted branch.
+                connection
+                    .prepare_cached(
+                        "SELECT file.file_version_id FROM main.workspace_file_versions file
                  JOIN temp.selected_workspace_revisions selected
                    ON selected.workspace_id=file.workspace_id AND selected.lang=file.lang
                   AND selected.generation=file.generation
@@ -1438,27 +1448,33 @@ impl SelectedResolutionOperation<'_, '_> {
                    AND (file.valid_until IS NULL OR selected.revision<file.valid_until)
                    AND NOT EXISTS(SELECT 1 FROM temp.selected_resolution_overlay_masks mask
                      WHERE mask.storage_language='go' AND mask.persisted_relative_path=?1)",
-                )?
-                .query_row([path], |row| row.get(0))
-                .optional()?
-        };
+                    )?
+                    .query_row([path], |row| row.get(0))
+                    .optional()?
+            };
+        #[cfg(test)]
+        super::go_world::cancel_at("graph");
+        Self::check_graph_exclusion(cancellation)?;
         let Some(version) = version else {
             return Ok(GraphFileSkipReason::Unplaced);
         };
         let ignored: bool = connection
             .prepare_cached(GO_INTERVAL_GO_GRAPH_FILE_EXCLUSION_0_SQL.as_str())?
             .query_row(rusqlite::params![context_id, version], |row| row.get(0))?;
+        Self::check_graph_exclusion(cancellation)?;
         if ignored {
             return Ok(GraphFileSkipReason::ExcludedBuildSelection);
         }
         let inventory: bool = connection
             .prepare_cached(GO_INTERVAL_GO_GRAPH_FILE_EXCLUSION_1_SQL.as_str())?
             .query_row([version], |row| row.get(0))?;
+        Self::check_graph_exclusion(cancellation)?;
         if let Some(module_path) = module_path.filter(|_| inventory) {
             let selected: bool = connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM main.go_package_instances
                  WHERE context_id=?1 AND provider_module_path=?2 AND provider_provenance='go_tool')")?.query_row(
                 rusqlite::params![context_id, module_path], |row| row.get(0),
             )?;
+            Self::check_graph_exclusion(cancellation)?;
             if !selected {
                 return Ok(GraphFileSkipReason::OutsideSelectedModules {
                     module_path: module_path.to_owned(),
@@ -1554,6 +1570,13 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(GoCallerAdmission::Unavailable);
         };
         if for_test.is_empty() && role == "ignored" {
+            // An excluded test file belongs to a test build (internal or
+            // external) that the production package alone cannot stand in
+            // for (#20492).
+            let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
+            if record.persisted_relative_path().ends_with("_test.go") {
+                return Ok(GoCallerAdmission::Unavailable);
+            }
             return Ok(GoCallerAdmission::IgnoredCaller { package_id });
         }
         if for_test.is_empty()
@@ -1614,7 +1637,6 @@ impl SelectedResolutionOperation<'_, '_> {
         }
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(super) fn go_package_stage_unit_for_path_read(
         &self,
         context_id: i64,
@@ -1624,7 +1646,7 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
             return Err(super::go_world::GoReadError::Cancelled);
         }
-        let Some(source) = self.mount_table().mount_for_path("go", path)? else {
+        let Some(source) = self.go_mount_for_path(path, cancellation)? else {
             return Ok(None);
         };
         let Some(source_role) =
@@ -1636,10 +1658,9 @@ impl SelectedResolutionOperation<'_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
-        let Some(version) = super::go_context::go_placement_file_version(
-            self.ready.inventory.connection(),
-            &record,
-        )?
+        let Some(version) = self
+            .ready
+            .go_placement_version(&record, &self.go_effective_cancellation(cancellation))?
         else {
             return Ok(None);
         };
@@ -1784,7 +1805,10 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
-        let Some(source) = self.mount_table().mount_for_path("go", path)? else {
+        let Some(source) = go_read_or!(
+            self.go_mount_for_path(path, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         assert_eq!(source.semantic_language(), Language::Go);
@@ -1792,11 +1816,10 @@ impl SelectedResolutionOperation<'_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
-        let version = match record.file_version_id() {
-            Some(version) => Some(version),
-            None => go_read_or!(self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(&source.ordinal().get(), cancellation), GoPreparedImportContextOutcome::Cancelled),
-        };
-        let Some(version) = version else {
+        let Some(version) = go_read_or!(
+            self.ready.go_placement_version(&record, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         let active = self
@@ -1874,8 +1897,14 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut outcome = GoPreparedImportContextOutcome::Unavailable;
         let mut inventory_recorded = false;
         let prepared = self.go_prepared_contexts.prepare(key, cancellation, || {
-            let Some(selection) = self.go_context_selection(context_id, source_role)? else {
-                return Ok(None);
+            let selection = match self.go_context_selection(context_id, source_role, cancellation) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => return Ok(None),
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    outcome = GoPreparedImportContextOutcome::Cancelled;
+                    return Ok(None);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
             };
             let (world, caller_package_id) =
                 match self.go_world_witness(context_id, source.ordinal(), cancellation) {
@@ -2014,26 +2043,28 @@ impl SelectedResolutionOperation<'_, '_> {
     /// operation. A request that prepares many Go files calls this once before
     /// its per-file loop; a single file is the one-element batch. Returns false
     /// when cancelled.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(crate) fn prefetch_go_import_inputs(
         &self,
         context_id: i64,
         files: &[(&str, &str)],
         cancellation: &CancellationToken,
     ) -> Result<bool> {
-        let connection = self.ready.inventory.connection();
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         let mut pending = Vec::new();
         for &(path, source_role) in files {
-            let Some(source) = self.mount_table().mount_for_path("go", path)? else {
+            let Some(source) = go_read_or!(self.go_mount_for_path(path, cancellation), false)
+            else {
                 continue;
             };
             let record = self
                 .ready
                 .inventory
                 .mount_record_by_ordinal(source.ordinal())?;
-            if let Some(version) =
-                super::go_context::go_placement_file_version(connection, &record)?
-            {
+            if let Some(version) = go_read_or!(
+                self.ready.go_placement_version(&record, cancellation),
+                false
+            ) {
                 let witness = match self.go_caller_admission(
                     context_id,
                     source.ordinal(),
@@ -2136,7 +2167,9 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
     ) -> Result<bool> {
         if files.is_empty() {
-            return Ok(true);
+            return Ok(
+                !cancellation.is_cancelled() && !self.ready.inventory.selected_read_cancelled()
+            );
         }
         let connection = self.ready.inventory.connection();
         let syntax_files: Vec<_> = files
@@ -2160,15 +2193,20 @@ impl SelectedResolutionOperation<'_, '_> {
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| StoreError::new(format!("Go mount request is not JSON: {error}")))?;
-        if !syntax_files.is_empty()
+        let stopped =
+            || cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled();
+        let staged = !syntax_files.is_empty()
             && !self.ready.inventory.stage_family_is_empty(
                 super::super::resolution_stage::StageFamily::GoPackageImports,
-            )?
-        {
+            )?;
+        if stopped() {
+            return Ok(false);
+        }
+        if staged {
             let mut statement = connection.prepare_cached(STAGED_IMPORT_BINDINGS)?;
             let mut rows = statement.query([&mounts])?;
             while let Some(row) = rows.next()? {
-                if cancellation.is_cancelled() {
+                if stopped() {
                     return Ok(false);
                 }
                 let fact = GoImportBindingRow::staged(row)?;
@@ -2188,11 +2226,14 @@ impl SelectedResolutionOperation<'_, '_> {
             drop(rows);
             drop(statement);
         }
+        if stopped() {
+            return Ok(false);
+        }
         if !syntax_files.is_empty() {
             let mut statement = connection.prepare_cached(ORDINARY_IMPORT_BINDINGS)?;
             let mut rows = statement.query([&mounts])?;
             while let Some(row) = rows.next()? {
-                if cancellation.is_cancelled() {
+                if stopped() {
                     return Ok(false);
                 }
                 let fact = GoImportBindingRow::ordinary(row)?;
@@ -2205,6 +2246,11 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             drop(rows);
             drop(statement);
+        }
+        #[cfg(test)]
+        super::go_world::cancel_at("imports");
+        if stopped() {
+            return Ok(false);
         }
         let mut selected: HashMap<_, _> = files
             .iter()
@@ -2240,7 +2286,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut statement = connection.prepare_cached(&GO_FILE_IMPORT_ROWS)?;
         let mut rows = statement.query(rusqlite::params![context_id, requested])?;
         while let Some(row) = rows.next()? {
-            if cancellation.is_cancelled() {
+            if stopped() {
                 return Ok(false);
             }
             let mount: u32 = row.get(0)?;
@@ -2348,11 +2394,14 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         drop(rows);
         drop(statement);
+        if stopped() {
+            return Ok(false);
+        }
         if !syntax_files.is_empty() {
             let mut statement = connection.prepare_cached(GO_DOT_IMPORT_MOUNTS)?;
             let mut rows = statement.query([&mounts])?;
             while let Some(row) = rows.next()? {
-                if cancellation.is_cancelled() {
+                if stopped() {
                     return Ok(false);
                 }
                 loaded
@@ -2362,6 +2411,9 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             drop(rows);
             drop(statement);
+        }
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(false);
         }
         let mut cache = self.go_import_inputs.borrow_mut();
         cache.mounts.extend(loaded);
@@ -2446,7 +2498,10 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
-        let Some(selection) = self.go_context_selection(context_id, source_role)? else {
+        let Some(selection) = go_read_or!(
+            self.go_context_selection(context_id, source_role, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         self.go_import_binding_context_for_selection(
@@ -2494,17 +2549,21 @@ impl SelectedResolutionOperation<'_, '_> {
                 return Ok(GoPreparedImportContextOutcome::Cancelled);
             }
         };
-        let source = self
-            .mount_table()
-            .mount_for_path("go", caller_path)?
-            .expect("package context validated its caller mount");
+        let source = go_read_or!(
+            self.go_mount_for_path(caller_path, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        )
+        .expect("package context validated its caller mount");
         let record = self
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
         let connection = self.ready.inventory.connection();
-        let version = super::go_context::go_placement_file_version(connection, &record)?
-            .expect("package context requires a selected placement");
+        let version = go_read_or!(
+            self.ready.go_placement_version(&record, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        )
+        .expect("package context requires a selected placement");
         let witness = go_read_or!(
             self.go_world_witness(context_id, source.ordinal(), cancellation),
             GoPreparedImportContextOutcome::Cancelled

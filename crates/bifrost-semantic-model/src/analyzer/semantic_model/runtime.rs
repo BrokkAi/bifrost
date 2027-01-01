@@ -2356,6 +2356,23 @@ pub fn strict_activation_match(
             ))
         })
         .collect::<std::collections::HashSet<_>>();
+    // Module-only rows (Go) carry no package, so their duplicates are matched
+    // by module name instead. Rows that name a package keep the package index.
+    let blocked_modules = evidence
+        .iter()
+        .filter_map(|row| {
+            if row.package.is_some() {
+                return None;
+            }
+            let module = row.module.as_ref()?;
+            row.authored_block.as_ref()?;
+            Some((
+                semantic_pack_language(&row.language),
+                row.ecosystem.as_str(),
+                module.name.as_str(),
+            ))
+        })
+        .collect::<std::collections::HashSet<_>>();
     let blocked = |selector: &ActivationSelector, row: &SemanticModelActivationEvidence| {
         if origin == crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated
             || (selector.package.is_none() && selector.module.is_none())
@@ -2371,6 +2388,10 @@ pub fn strict_activation_match(
             || row.package.as_ref().is_some_and(|package| {
                 blocked_packages.contains(&(language, ecosystem, package.name.as_str()))
             })
+            || (row.package.is_none()
+                && row.module.as_ref().is_some_and(|module| {
+                    blocked_modules.contains(&(language, ecosystem, module.name.as_str()))
+                }))
     };
     let scoped = |row: &&SemanticModelActivationEvidence| {
         strict_manifest_language_matches(manifest, row)
@@ -2802,31 +2823,48 @@ pub fn strict_activation_mismatch(
             {
                 continue;
             }
-            if let (
-                Some(package),
-                Some(AuthoredActivationBlock::AmbiguousLockedVersions { versions }),
-            ) = (&row.package, &row.authored_block)
-                && selectors.iter().any(|selector| {
-                    selector
-                        .package
-                        .as_ref()
-                        .is_some_and(|selected| selected.name == package.name)
-                        || (selector.module.is_some()
-                            && evidence.iter().any(|candidate| {
-                                semantic_pack_language(&candidate.language)
-                                    == semantic_pack_language(&row.language)
-                                    && candidate.ecosystem == row.ecosystem
-                                    && candidate
-                                        .package
-                                        .as_ref()
-                                        .is_some_and(|observed| observed.name == package.name)
-                                    && strict_selector_matches(selector, candidate)
-                            }))
-                })
-            {
+            let Some(AuthoredActivationBlock::AmbiguousLockedVersions { versions }) =
+                &row.authored_block
+            else {
+                continue;
+            };
+            let blocked = match (&row.package, &row.module) {
+                (Some(package), _) => selectors
+                    .iter()
+                    .any(|selector| {
+                        selector
+                            .package
+                            .as_ref()
+                            .is_some_and(|selected| selected.name == package.name)
+                            || (selector.module.is_some()
+                                && evidence.iter().any(|candidate| {
+                                    semantic_pack_language(&candidate.language)
+                                        == semantic_pack_language(&row.language)
+                                        && candidate.ecosystem == row.ecosystem
+                                        && candidate
+                                            .package
+                                            .as_ref()
+                                            .is_some_and(|observed| observed.name == package.name)
+                                        && strict_selector_matches(selector, candidate)
+                                }))
+                    })
+                    .then_some(package),
+                // Module-only rows (Go) are selected by module name.
+                (None, Some(module)) => selectors
+                    .iter()
+                    .any(|selector| {
+                        selector
+                            .module
+                            .as_ref()
+                            .is_some_and(|selected| selected.name == module.name)
+                    })
+                    .then_some(module),
+                (None, None) => None,
+            };
+            if let Some(blocked) = blocked {
                 let prefix = brokk_bifrost_semantic_api::analyzer::semantic_model::runtime::lockfile_diagnostic_prefix(semantic_pack_language(&row.language), &row.ecosystem);
                 return StrictActivationMismatchReason::AmbiguousLockedVersions {
-                    package: package.name.clone(),
+                    package: blocked.name.clone(),
                     versions: versions.clone(),
                     diagnostic: format!("{prefix}.lockfile.ambiguous_activation"),
                 };
@@ -4089,6 +4127,71 @@ mod raw_input_binding_tests {
             )
             .is_some()
         );
+        // Module-only Go rows: a blocked row also blocks an unblocked
+        // duplicate row for the same module, and the mismatch names the Go
+        // lockfile diagnostic.
+        let go_pack: AuthoredSemanticModelPack = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION,
+            "pack_id":"test.ambiguous-go", "version":"1.0.0", "producer":{"name":"test", "version":"1.0.0"},
+            "language":"go", "ecosystem":"go-module", "compatibility":{}, "provenance":{"source":"test"},
+            "license":"MIT", "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"declarations", "activation":[{"module":{"name":"example.com/zip"}}],
+                "payload":{"kind":"declaration_facts", "types":[{"id":"type.fixture","name":"fixture","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"fixture","symbol":"fixture"}}], "members":[]}}]
+        })).unwrap();
+        let go_compiled = crate::analyzer::semantic_model::compiler::compile_pack(
+            &go_pack,
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let go_selectors = &go_pack.shards[0].activation;
+        let mut go_blocked = row.clone();
+        go_blocked.language = "go".into();
+        go_blocked.ecosystem = "go-module".into();
+        go_blocked.package = None;
+        go_blocked.module = Some(CatalogCoordinate {
+            name: "example.com/zip".into(),
+            version: Some(Version::new(1, 0, 0)),
+        });
+        let mut go_duplicate = go_blocked.clone();
+        go_duplicate.authored_block = None;
+        assert!(
+            strict_activation_match(
+                &go_compiled.manifest,
+                go_selectors,
+                std::slice::from_ref(&go_duplicate),
+                &version,
+                SemanticPackOrigin::Authored
+            )
+            .is_some(),
+            "an unblocked module-only row alone must activate"
+        );
+        let go_rows = [go_blocked.clone(), go_duplicate];
+        assert!(
+            strict_activation_match(
+                &go_compiled.manifest,
+                go_selectors,
+                &go_rows,
+                &version,
+                SemanticPackOrigin::Authored
+            )
+            .is_none()
+        );
+        let StrictActivationMismatchReason::AmbiguousLockedVersions {
+            package,
+            versions,
+            diagnostic,
+        } = strict_activation_mismatch(
+            &go_compiled.manifest,
+            go_selectors,
+            &go_rows,
+            SemanticPackOrigin::Authored,
+        )
+        else {
+            panic!("module-only ambiguity must report AmbiguousLockedVersions");
+        };
+        assert_eq!(package, "example.com/zip");
+        assert_eq!(versions, ["1.0.0", "2.0.0"]);
+        assert_eq!(diagnostic, "go.lockfile.ambiguous_activation");
         row.package.as_mut().unwrap().name = "serde".into();
         row.authored_block = None;
         let mut serde_selector = selectors.clone();

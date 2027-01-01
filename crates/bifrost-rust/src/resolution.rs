@@ -556,6 +556,8 @@ pub(crate) struct RustResolutionBuilder<'source> {
     consumed_subtrees: HashSet<usize>,
     pending_glob_imports: Vec<ResolutionSiteId>,
     glob_shadow_scopes: HashSet<ResolutionScopeId>,
+    macro_shadow_scopes: HashSet<ResolutionScopeId>,
+    path_capable_patterns: HashSet<ResolutionSiteId>,
     conditional_imports: HashSet<ResolutionSiteId>,
     // Syntax primitive seeds are provisional until all hoisted binders and
     // imports in this blob have been collected. Literal seeds are never here.
@@ -777,6 +779,8 @@ impl<'source> RustResolutionBuilder<'source> {
             consumed_subtrees: HashSet::new(),
             pending_glob_imports: Vec::new(),
             glob_shadow_scopes: HashSet::new(),
+            macro_shadow_scopes: HashSet::new(),
+            path_capable_patterns: HashSet::new(),
             conditional_imports: HashSet::new(),
             pending_primitive_seeds: Vec::new(),
             pending_primitive_nominal_slots: Vec::new(),
@@ -895,12 +899,15 @@ impl<'source> RustResolutionBuilder<'source> {
             .iter()
             .map(|root| root.reference)
             .collect::<HashSet<_>>();
-        let fall_throughs = std::mem::take(&mut self.prelude_fall_throughs);
-        self.facts.root_references.extend(
-            fall_throughs
-                .into_iter()
-                .filter(|fall_through| !rooted.contains(&fall_through.reference)),
-        );
+        let fall_throughs = std::mem::take(&mut self.prelude_fall_throughs)
+            .into_iter()
+            .filter(|fall_through| !rooted.contains(&fall_through.reference))
+            .collect::<Vec<_>>();
+        let fall_through_sites = fall_throughs
+            .iter()
+            .map(|fall_through| fall_through.reference)
+            .collect::<HashSet<_>>();
+        self.facts.root_references.extend(fall_throughs);
         assert!(self.pending_macro_fragments.is_empty());
         assert!(!self.lowering_macro_fragments);
         assert!(!self.guessing_macro_references);
@@ -942,37 +949,46 @@ impl<'source> RustResolutionBuilder<'source> {
 
         // Items are hoisted, so compute after the walk has seen the entire
         // scope. Parent modules are never in a Rust bare-name lookup chain.
-        let mut lexically_shadowable = vec![false; self.facts.scopes.len()];
-        for scope in &self.facts.scopes {
-            let inherited = if matches!(
-                scope.kind,
-                ResolutionScopeKind::Package | ResolutionScopeKind::CompilationUnit
-            ) {
-                false
-            } else {
-                scope
-                    .parent
-                    .is_some_and(|parent| lexically_shadowable[parent.index()])
-            };
-            lexically_shadowable[scope.id.index()] =
-                inherited || self.glob_shadow_scopes.contains(&scope.id);
-        }
-        let names_by_site = self
+        let identifiers = self
             .facts
             .identifiers
             .iter()
-            .map(|identifier| (identifier.site, identifier.name))
+            .map(|identifier| (identifier.site, identifier))
             .collect::<HashMap<_, _>>();
-        let mut named_binders = self
+        // Owned members require qualification. Their spelling can still
+        // withhold prelude provenance, but cannot supply a bare name.
+        let members = self
             .facts
-            .binders
+            .member_owners
             .iter()
-            .filter_map(|binder| {
-                names_by_site
-                    .get(&binder.declaration)
-                    .map(|&name| (binder.scope, name))
-            })
+            .map(|row| row.member)
+            .chain(
+                self.facts
+                    .deferred_member_owners
+                    .iter()
+                    .map(|row| row.member),
+            )
             .collect::<HashSet<_>>();
+        #[derive(Default)]
+        struct Binders {
+            lexical: bool,
+            blocked: bool,
+        }
+        let mut binder_names = HashMap::<_, Binders>::new();
+        for binder in &self.facts.binders {
+            let Some(identifier) = identifiers.get(&binder.declaration) else {
+                continue;
+            };
+            let names = binder_names
+                .entry((binder.scope, identifier.name))
+                .or_default();
+            if members.contains(&binder.declaration) {
+                names.blocked = true;
+                continue;
+            }
+            names.lexical = true;
+            names.blocked |= self.path_capable_patterns.contains(&binder.declaration);
+        }
         let named_imports = self
             .facts
             .root_import_kinds
@@ -986,18 +1002,17 @@ impl<'source> RustResolutionBuilder<'source> {
             .iter()
             .map(|import| (import.site, import.root_scope))
             .collect::<HashMap<_, _>>();
-        named_binders.extend(
-            self.facts
-                .root_import_demands
-                .iter()
-                .filter(|demand| named_imports.contains(&demand.import_site))
-                .map(|demand| (import_scopes[&demand.import_site], demand.name)),
-        );
-        named_binders.extend(
-            self.extern_crate_bindings
-                .iter()
-                .map(|&(scope, name, _)| (scope, name)),
-        );
+        let mut imported_names = self
+            .extern_crate_bindings
+            .iter()
+            .map(|&(scope, name, _)| (scope, name))
+            .collect::<HashSet<_>>();
+        for demand in &self.facts.root_import_demands {
+            if named_imports.contains(&demand.import_site) {
+                let key = (import_scopes[&demand.import_site], demand.name);
+                imported_names.insert(key);
+            }
+        }
         let route_heads = self
             .facts
             .root_reference_segments
@@ -1008,35 +1023,55 @@ impl<'source> RustResolutionBuilder<'source> {
         self.facts.rust_root_lexical_shadows = self
             .facts
             .root_references
-            .iter()
+            .iter_mut()
             .map(|root| {
                 let site = self.facts.sites[root.reference.index()];
-                let own_name = names_by_site.get(&root.reference).copied();
+                let own_name = identifiers
+                    .get(&root.reference)
+                    .map(|identifier| identifier.name);
                 let route_head = route_heads.get(&root.reference).copied().or(own_name);
                 let mut scope = Some(site.scope);
-                let mut named_shadow = false;
+                let mut lexically_shadowable = own_name.is_none();
+                let mut lexical_candidate = false;
+                let mut blocked = false;
                 while let Some(current) = scope {
-                    named_shadow |=
-                        route_head.is_some_and(|name| named_binders.contains(&(current, name)));
-                    let current = self.facts.scopes[current.index()];
+                    let binders = route_head.and_then(|name| binder_names.get(&(current, name)));
+                    let import = self.glob_shadow_scopes.contains(&current)
+                        || route_head.is_some_and(|name| imported_names.contains(&(current, name)));
+                    lexically_shadowable |=
+                        binders.is_some() || import || self.macro_shadow_scopes.contains(&current);
+                    // A pattern can name an item instead of binding a
+                    // local. Keep root lookup intact for it and for members
+                    // that the lexical walk would rank above a module item.
+                    if let Some(names) = binders {
+                        lexical_candidate |= names.lexical;
+                        blocked |= names.blocked;
+                    }
+                    // Module imports already compete with the prelude on the
+                    // root choice. Only inner imports need the lexical walk.
+                    // A macro gap can withhold provenance but cannot by itself
+                    // supply a lexical candidate.
+                    let scope_fact = self.facts.scopes[current.index()];
                     if matches!(
-                        current.kind,
+                        scope_fact.kind,
                         ResolutionScopeKind::Package | ResolutionScopeKind::CompilationUnit
                     ) {
                         break;
                     }
-                    scope = current.parent;
+                    lexical_candidate |= import;
+                    scope = scope_fact.parent;
+                }
+                if fall_through_sites.contains(&root.reference) {
+                    root.owner_continued = lexical_candidate && !blocked;
                 }
                 brokk_bifrost_core::analyzer::resolution_facts::RustRootLexicalShadowFact {
                     reference: root.reference,
-                    lexically_shadowable: lexically_shadowable[site.scope.index()]
-                        || named_shadow
-                        || own_name.is_none(),
+                    lexically_shadowable,
                 }
             })
             .collect();
         self.resolve_primitive_seeds();
-        self.lower_glob_import_demands();
+        self.lower_glob_import_demands(&rooted);
         self.declare_open_member_surfaces();
         self.finish_deferred_self_unions();
 
@@ -1316,7 +1351,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         }))
             });
             if item_position {
-                self.glob_shadow_scopes.insert(self.item_scope());
+                self.macro_shadow_scopes.insert(self.item_scope());
             }
             assert!(
                 macro_source_position.is_some(),
@@ -2366,10 +2401,13 @@ impl<'source> RustResolutionBuilder<'source> {
     /// An unqualified type or value name that some edition's std or core
     /// prelude injects falls through every scope to that prelude when no
     /// scope binds it. The fall-through is a root reference at the file's
-    /// root scope with no route: it reaches the crate context only when the
-    /// lexical lookup found no binding, so a lexical binding wins as in
-    /// rustc, and the crate context decides from the crate's edition and
-    /// prelude kind whether the prelude supplies the name.
+    /// root scope with no route, and the crate context decides from the
+    /// crate's edition and prelude kind whether the prelude supplies the
+    /// name. A lexical binding wins as in rustc: when a scope of the chain
+    /// binds the name, finalization sets `owner_continued` so that the
+    /// reference's own lexical lookup stays published beside the root route,
+    /// and lowering ranks the route below every lexical candidate of that
+    /// reference (`root_fall_through_yields_to_lexical`).
     fn add_prelude_fall_through(
         &mut self,
         node: Node<'_>,
@@ -3982,24 +4020,15 @@ impl<'source> RustResolutionBuilder<'source> {
             // bridge and apply visibility at the terminal.
             self.add_module_root_export(declaration, namespace);
         } else if rust_item_requires_parser_unit(node.kind()) {
-            // Rust items are scope-wide lexical declarations even inside a
-            // block, and this one's binder is fully modelled: the scope, the
-            // name, the activation and the declaration site are all here. Its
-            // only shortfall is that selected navigation cannot project it
-            // through the module-owned parser-unit inventory, which is a
-            // property of this declaration and not of the scope it sits in.
-            //
-            // It used to say so with an `UnsupportedScopeOrBinder` gap. That
-            // kind means the binder structure itself is unknown, and lowering
-            // answers it with a wildcard forward candidate gap on the whole
-            // enclosing scope, so one `struct Adapter {}` in a function body
-            // turned every reference in that body incomplete, whatever it
-            // named (#2033). `record_declaration_site` above already bridged
-            // this resolution site to the item's canonical source declaration;
-            // marking that declaration lexical is the whole of the evidence a
-            // consumer can act on, and the point route already answers such a
-            // reference with a located lexical definition rather than a
-            // `CodeUnit`.
+            // Block-local items have exact scope-wide lexical binders. This
+            // gap records only that the item has no module-owned parser unit:
+            // the workspace graph and the native shadow comparator must stay
+            // incomplete for it, and point navigation answers with the located
+            // lexical declaration instead. It is the only
+            // `UnsupportedScopeOrBinder` this producer places on a nominal
+            // definition, so a member lookup may ignore it on an impl owner
+            // that cannot match the receiver (#23124). Local aliases have
+            // their own lexical projection and need no gap.
             if node.kind() != "type_item" {
                 self.facts.gaps.push(ResolutionGapFact::new(
                     declaration,
@@ -9687,7 +9716,7 @@ impl<'source> RustResolutionBuilder<'source> {
         }
     }
 
-    fn lower_glob_import_demands(&mut self) {
+    fn lower_glob_import_demands(&mut self, rooted_references: &HashSet<ResolutionSiteId>) {
         // Only syntactically Type-only unconditional `extern crate` bindings
         // are known at parse time to occupy Type without ever releasing it to a
         // same-scope glob. Ordinary `use` leaves emit speculative demands in
@@ -9700,12 +9729,8 @@ impl<'source> RustResolutionBuilder<'source> {
             .filter(|&&(_, _, unconditional)| unconditional)
             .map(|&(scope, name, _)| (scope, ResolutionNamespace::Type, name))
             .collect::<HashSet<_>>();
-        let rooted_references = self
-            .facts
-            .root_references
-            .iter()
-            .map(|reference| reference.reference)
-            .collect::<HashSet<_>>();
+        // Only explicit roots bypass imports. Implicit prelude routes
+        // must still compete with a glob in an enclosing lexical scope.
         let mut candidates = SameNameGlobDemands::default();
         for import_site in &self.pending_glob_imports {
             let import_scope = self.facts.sites[import_site.index()].scope;
@@ -11791,6 +11816,42 @@ impl<'source> RustResolutionBuilder<'source> {
                         && matches!(parent.kind(), "parameter" | "let_declaration")
                 })
                 .unwrap_or(pattern);
+            // A bare pattern can resolve through imports or globs. Only
+            // promote a prelude value to lexical lookup for a proven binding.
+            // A fragment tree lacks the surrounding item scopes.
+            let spelling = &self.facts.names[bound_name.index()].spelling;
+            let path_capable = if crate::prelude::rust_std_constructor_fact(spelling).is_some() {
+                true
+            } else if matches!(
+                spelling.as_str(),
+                "drop" | "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            ) {
+                self.lowering_macro_fragments || {
+                    let mut root = node;
+                    while let Some(parent) = root.parent() {
+                        root = parent;
+                    }
+                    let mut remaining = 16_384usize;
+                    let mut charge = |steps| {
+                        remaining = remaining.checked_sub(steps).ok_or(())?;
+                        Ok::<_, ()>(())
+                    };
+                    !matches!(
+                        crate::lexical_scope::rust_pattern_name_strict_bounded(
+                            root,
+                            self.source,
+                            node,
+                            &mut charge,
+                        ),
+                        Ok(crate::lexical_scope::RustPatternName::Binding)
+                    )
+                }
+            } else {
+                false
+            };
+            if path_capable {
+                self.path_capable_patterns.insert(declaration);
+            }
             let occurrence = self.source_collector.intern_node(owner);
             let name = self.site_occurrences[declaration.index()];
             let lexical_kind = match kind {

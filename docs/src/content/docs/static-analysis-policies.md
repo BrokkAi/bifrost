@@ -1747,6 +1747,16 @@ finding. The reason is required, nonblank, at most 512 UTF-8 bytes, and must
 be a single line without control or bidi characters. A group that satisfies
 the assertion adds no obligation. This syntax requires policy schema 8.
 
+For explicit optional rows, relational evaluation checks universal aggregate
+bounds and two concrete interpretations: `W_all` includes all optional source
+rows, while `W_none` includes none. A clean pass requires a proof for every
+allowed interpretation. Under `treat-may-as-finding`, a possible finding uses
+an established violation and representatives from the same interpretation.
+Some violations that exist only in an intermediate subset remain inconclusive
+with `may_proof_incomplete`. The model assumes each subset of optional source
+rows is admissible; a producer with mutually exclusive rows would require a
+different admissibility contract.
+
 A group that violates its assertion becomes one finding anchored at the exact
 source ranges of the rows that produced it. A binding the query engine had to
 truncate makes the run inconclusive, never clean; the run's diagnostics then
@@ -1845,6 +1855,12 @@ plan that joins a code binding to a `configuration-facts` binding fails at load
 time. Correlate them inside one selector with the registered `correlate`
 operator, which pairs a code row with a configuration fact only through a
 structural relation, or require both with `require-both`, which pairs nothing.
+From policy schema version 10, the `:code` input of `require-both` may be a
+`dependency-evidence` query. A rule can then state that a configuration fact
+exists and that some project in the workspace locks an affected version. That
+does not prove which project owns the configuration file, so such a rule should
+declare `:on-violation (inconclusive :reason "...")` instead of reporting a
+finding.
 A `cross_domain` binding produced by either operator may join a
 `configuration-facts` binding on `configuration_id`, which is that fact's own
 stable `id`. See [Code And Configuration
@@ -3727,7 +3743,12 @@ reach:
 | `treat-may-as-finding` | Explicit assertion may evidence is published as possible; coverage obligations remain inconclusive | As `abstain` if inconclusive; otherwise the findings determine the exit |
 
 `treat-may-as-finding` publishes explicit may evidence from assertion rows as
-findings with `certainty: possible`, retaining the reasons. Under `abstain`,
+findings with `certainty: possible`, retaining the reasons. Relational findings
+use a violating `W_all` or `W_none` interpretation and representatives from that
+same interpretation; universal bounds can also prove a pass across every
+allowed subset. A relational pass that
+depends on optional rows remains inconclusive with `may_proof_incomplete` when
+the available evidence cannot prove it for every allowed interpretation. Under `abstain`,
 `warn-unreliable`, and `fail-closed`, relational assertion verdicts backed only
 by explicit may evidence are withheld as unmet obligations rather than promoted
 to definite findings, making the run `inconclusive` with `capability_incomplete`

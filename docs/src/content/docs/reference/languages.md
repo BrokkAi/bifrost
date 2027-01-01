@@ -537,6 +537,16 @@ file, byte and row limits and cancellation bound each acquisition.
 - `vendor/modules.txt` supplies locked evidence only within a validated
   single-module snapshot. Unused replacement headers remain constraints.
   Workspace vendor selection remains partial and uses workspace ownership.
+  A module listing stays unvalidated when a `go.work` is in or above the
+  module's directory, because a build from the module then runs in
+  workspace mode and ignores module vendor directories, or when any
+  `go.work` `use`s the module, because a build from that workspace ignores
+  the listing.
+  A malformed or conflicting `go.work`, one with a `use` that names no
+  supplied `go.mod` exactly (an absolute path, a path outside the snapshot,
+  a missing member, or a spelling a case-insensitive filesystem may alias),
+  or an acquisition limit that may have left one unread, leaves every module
+  listing unvalidated.
 
 Facts retain exact build-file byte ranges and snapshot digests. Semantic import
 paths, pseudo-versions and replacement source identity are preserved. Root

@@ -237,6 +237,195 @@ pub fn go_tool_ignores_directory(directory: &std::path::Path) -> bool {
     })
 }
 
+/// The path syntax that Go's `path/filepath` follows on a host. The Windows
+/// rules are compiled on every host, so tests run them everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoPathSyntax {
+    Unix,
+    Windows,
+}
+
+impl GoPathSyntax {
+    const HOST: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Unix
+    };
+
+    fn is_separator(self, character: char) -> bool {
+        character == '/' || (self == Self::Windows && character == '\\')
+    }
+
+    /// Go's `filepath.IsAbs`. On Windows (`internal/filepathlite/path_windows.go`)
+    /// that is a drive letter followed by a separator, any path that starts
+    /// with two separators, and the NT form `\??\volume\rest`. Unlike
+    /// `Path::is_absolute` it accepts any byte before the colon and an
+    /// incomplete UNC prefix such as `\\host`.
+    fn is_absolute(self, written: &str) -> bool {
+        if self == Self::Unix {
+            return written.starts_with('/');
+        }
+        let separator = |byte: &u8| *byte == b'/' || *byte == b'\\';
+        match written.as_bytes() {
+            [_, b':', rest @ ..] => rest.first().is_some_and(separator),
+            [first, second, ..] if separator(first) && separator(second) => true,
+            [first, b'?', b'?', fourth, volume_and_rest @ ..]
+                if separator(first) && separator(fourth) =>
+            {
+                volume_and_rest.iter().any(separator)
+            }
+            _ => false,
+        }
+    }
+
+    /// The elements of `path` after Go's `filepath.Clean`: no empty or `.`
+    /// element, and each `..` cancels the element before it. A leading `..`
+    /// stays, to apply to the directory that a relative path joins.
+    fn elements(self, path: &str) -> Vec<&str> {
+        let mut cleaned: Vec<&str> = Vec::new();
+        for element in path.split(|character| self.is_separator(character)) {
+            match element {
+                "" | "." => {}
+                ".." if cleaned.last().is_some_and(|last| *last != "..") => {
+                    cleaned.pop();
+                }
+                _ => cleaned.push(element),
+            }
+        }
+        cleaned
+    }
+
+    /// The server of a UNC path given without its leading separators, and
+    /// what follows its share, when both server and share are present.
+    fn split_unc(self, unc: &str) -> Option<(&str, &str)> {
+        let (server, after) = unc.split_once(|character| self.is_separator(character))?;
+        let share = after
+            .find(|character| self.is_separator(character))
+            .unwrap_or(after.len());
+        (!server.is_empty() && share != 0).then(|| (server, &after[share..]))
+    }
+
+    /// How the go command reads a path written in a `go.mod` or `go.work`
+    /// file, in this syntax.
+    fn manifest_path(self, written: &str) -> GoManifestPath<'_> {
+        // On Windows an element with a `:` that survives cleaning names an
+        // alternate data stream, not a directory, and `Path` would read a
+        // leading one as a drive.
+        let names_stream = |elements: &[&str]| {
+            self == Self::Windows && elements.iter().any(|element| element.contains(':'))
+        };
+        if !self.is_absolute(written) {
+            let elements = self.elements(written);
+            return if names_stream(&elements) {
+                GoManifestPath::Unspellable
+            } else {
+                GoManifestPath::Relative(elements)
+            };
+        }
+        if self == Self::Unix {
+            return GoManifestPath::Absolute;
+        }
+        // The absolute forms that `Path` spells as Go reads them: a drive
+        // letter with a root, `\\server\share` with either separator, and a
+        // verbatim disk or UNC path that normalizing leaves unchanged.
+        // Windows reads a verbatim path literally, so a `/`, a `.` or `..`
+        // element, or an element ending in a dot or space (which Win32 trims
+        // from an ordinary path) would mean something else once `Path`
+        // normalizes it. Other device and NT namespace paths are not modeled.
+        use brokk_bifrost_core::path_utils::{has_drive_letter_prefix, is_windows_absolute_path};
+        let rest = if is_windows_absolute_path(written) {
+            &written[2..]
+        } else if let Some(verbatim) = written.strip_prefix(r"\\?\") {
+            let rest = if has_drive_letter_prefix(verbatim) && verbatim[2..].starts_with('\\') {
+                &verbatim[2..]
+            } else if let Some(unc) = verbatim.strip_prefix(r"UNC\")
+                && let Some((_, rest)) = self.split_unc(unc)
+            {
+                rest
+            } else {
+                return GoManifestPath::Unspellable;
+            };
+            if verbatim.contains('/') || rest.split('\\').any(|e| e.ends_with(['.', ' '])) {
+                return GoManifestPath::Unspellable;
+            }
+            rest
+        } else if let [first, second, ..] = written.as_bytes()
+            && matches!(first, b'/' | b'\\')
+            && matches!(second, b'/' | b'\\')
+            && let Some((server, rest)) = self.split_unc(&written[2..])
+            && !matches!(server, "?" | ".")
+        {
+            rest
+        } else {
+            return GoManifestPath::Unspellable;
+        };
+        if names_stream(&self.elements(rest)) {
+            GoManifestPath::Unspellable
+        } else {
+            GoManifestPath::Absolute
+        }
+    }
+}
+
+/// How the go command reads a path written in a `go.mod` or `go.work` file.
+#[derive(Debug, PartialEq, Eq)]
+enum GoManifestPath<'a> {
+    /// Go uses the path as written.
+    Absolute,
+    /// Go joins these cleaned elements, of which only leading ones can be
+    /// `..`, to the directory that holds the file.
+    Relative(Vec<&'a str>),
+    /// Go reads no module there, or `Path` cannot spell the directory Go
+    /// reads.
+    Unspellable,
+}
+
+/// Whether Go's `filepath.IsAbs` on this host accepts a path written in a
+/// `go.mod` or `go.work` file. The go command uses such a path as written and
+/// joins any other path to the directory that holds the file.
+pub fn go_path_is_absolute(written: &str) -> bool {
+    GoPathSyntax::HOST.is_absolute(written)
+}
+
+/// The directory the go command reads for a path written in a `go.mod` or
+/// `go.work` file in `directory`, lexically cleaned, or `None` when this
+/// host's paths cannot spell it.
+///
+/// Go joins a path that [`go_path_is_absolute`] rejects to the directory and
+/// cleans the result. On Windows that keeps `/local`, `\local` and `C:dir`
+/// below the directory, where `Path::join` would replace the directory or its
+/// root (#22631), so the elements are appended one by one. On Windows an
+/// element with a `:` names an alternate data stream, not a directory, so Go
+/// finds no module there; it is refused, which also keeps a later
+/// `strip_prefix` from leaving a remainder that `Path::join` would read as a
+/// drive. An absolute path that Go accepts but `Path` spells differently, such
+/// as `\\host` or `\??\C:\x`, is refused as well.
+pub fn go_manifest_target(directory: &std::path::Path, written: &str) -> Option<PathBuf> {
+    use brokk_bifrost_core::path_normalization::{NormalizePath, push_literal_component};
+    match GoPathSyntax::HOST.manifest_path(written) {
+        // The guard keeps a gap between the two models of Windows paths a
+        // refusal rather than a wrong directory.
+        GoManifestPath::Absolute => {
+            let target = std::path::Path::new(written);
+            target
+                .is_absolute()
+                .then(|| target.to_path_buf().normalize())
+        }
+        GoManifestPath::Relative(elements) => {
+            let mut target = directory.to_path_buf().normalize();
+            for element in elements {
+                if element == ".." {
+                    target.pop();
+                } else {
+                    push_literal_component(&mut target, std::ffi::OsStr::new(element));
+                }
+            }
+            Some(target)
+        }
+        GoManifestPath::Unspellable => None,
+    }
+}
+
 /// Derive invocation domains from exact selected configuration snapshots.
 pub fn go_discovery_domains(
     root: &std::path::Path,
@@ -266,16 +455,21 @@ pub fn go_discovery_domains(
                     document.issues
                 ));
             }
-            let members = document
-                .entries
-                .into_iter()
-                .filter_map(|entry| match entry.directive {
-                    GoDirective::Use(member) => {
-                        Some(root.join(directory).join(member.value).normalize())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
+            let mut members = Vec::new();
+            for entry in document.entries {
+                if let GoDirective::Use(member) = entry.directive {
+                    members.push(
+                        go_manifest_target(&root.join(directory), &member.value).ok_or_else(
+                            || {
+                                format!(
+                                    "Go workspace {path:?} uses {:?}, which this host cannot spell as a directory",
+                                    member.value
+                                )
+                            },
+                        )?,
+                    );
+                }
+            }
             workfiles.insert(directory.to_path_buf(), (path.clone(), members));
         }
     }
@@ -398,11 +592,10 @@ pub fn go_file_local_path_directives(
     source: &str,
 ) -> Result<Vec<GoLocalPathDirective>, String> {
     use crate::build_files::{BuildFileLimits, GoDirective, parse_go_local_paths};
-    use brokk_bifrost_core::path_normalization::NormalizePath;
     let entries = parse_go_local_paths(source, &BuildFileLimits::default(), || false)
         .map_err(|issues| format!("invalid Go build file {file:?}: {issues:?}"))?;
     let base = root.join(file.parent().expect("a configuration file has a parent"));
-    Ok(entries
+    entries
         .iter()
         .filter_map(|entry| {
             let (directive, written) = match &entry.directive {
@@ -414,14 +607,19 @@ pub fn go_file_local_path_directives(
                 GoDirective::Use(member) => ("use", &member.value),
                 _ => return None,
             };
-            Some(GoLocalPathDirective {
+            let target = go_manifest_target(&base, written).ok_or_else(|| {
+                format!(
+                    "{directive} {written:?} in {file:?} names a path this host cannot spell as a directory"
+                )
+            });
+            Some(target.map(|target| GoLocalPathDirective {
                 directive,
                 file: file.to_path_buf(),
                 written: written.clone(),
-                target: base.join(written).normalize(),
-            })
+                target,
+            }))
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -473,5 +671,215 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert!(go_domain_local_path_directives(root, "", "go.work", &without_nested).is_ok());
+    }
+
+    /// Go's `filepath.IsAbs`, with Go's own Windows table (`path_test.go`
+    /// `winisabstests`) and the spellings where `Path::is_absolute` differs.
+    #[test]
+    fn absolute_paths_follow_go_in_each_syntax() {
+        use GoPathSyntax::{Unix, Windows};
+        let cases = [
+            (
+                Windows,
+                true,
+                &[
+                    r"C:\",
+                    r"c:\a\b",
+                    "c:/a/b",
+                    r"1:\x",
+                    r"\\host\share",
+                    r"\\host\share\",
+                    r"\\host\share\foo",
+                    "//host/share/foo/bar",
+                    r"\\?\a\b\c",
+                    r"\??\a\b\c",
+                    r"\\host",
+                    r"\\",
+                    r"/\x",
+                    r"\??\C:\",
+                    "/??/C:/x",
+                ][..],
+            ),
+            (
+                Windows,
+                false,
+                &[
+                    "",
+                    r"c\",
+                    "c::",
+                    "c:",
+                    "/",
+                    r"\",
+                    r"\Windows",
+                    r"c:a\b",
+                    "C:dir",
+                    "./a",
+                    "../a",
+                    r"\??\vol",
+                    r"\??\",
+                    r"\??x\y",
+                    "a/b",
+                ][..],
+            ),
+            (Unix, true, &["/", "/a/../b", "//host/share"][..]),
+            (
+                Unix,
+                false,
+                &["", "a", "./a", r"\a", r"C:\a", r"\\host\share"][..],
+            ),
+        ];
+        for (syntax, absolute, paths) in cases {
+            for path in paths {
+                assert_eq!(syntax.is_absolute(path), absolute, "{syntax:?} {path:?}");
+            }
+        }
+    }
+
+    /// The directory Go reads for each spelling, in both syntaxes, so the
+    /// Windows rules run on every host.
+    #[test]
+    #[hardwon(
+        "#22631: Path::join resolved Windows go.work `use /a` and go.mod `replace => /a` to the drive root, not below the file"
+    )]
+    fn manifest_paths_follow_go_in_each_syntax() {
+        use GoManifestPath::{Absolute, Relative, Unspellable};
+        use GoPathSyntax::{Unix, Windows};
+        let cases = [
+            (Windows, "/local", Relative(vec!["local"])),
+            (Windows, r"\local", Relative(vec!["local"])),
+            (Windows, r"./local//x/.", Relative(vec!["local", "x"])),
+            (Windows, "", Relative(vec![])),
+            (Windows, "../sibling", Relative(vec!["..", "sibling"])),
+            (
+                Windows,
+                r"..\sibling/x",
+                Relative(vec!["..", "sibling", "x"]),
+            ),
+            (Windows, "./a:b/../member", Relative(vec!["member"])),
+            (Windows, "a/../../b/./c/..", Relative(vec!["..", "b"])),
+            (Windows, "C:dir", Unspellable),
+            (Windows, "C:", Unspellable),
+            (Windows, r"a\..\C:", Unspellable),
+            (Windows, r"C:\abs", Absolute),
+            (Windows, "C:/abs/./x", Absolute),
+            (Windows, r"C:\abs\b:c", Unspellable),
+            (Windows, r"C:\abs\b:c\..\d", Absolute),
+            (Windows, r"\\host\share", Absolute),
+            (Windows, r"\\host\share/dir", Absolute),
+            (Windows, r"\\host\share\b:c", Unspellable),
+            (Windows, r"\\host", Unspellable),
+            (Windows, r"\\host\", Unspellable),
+            (Windows, "//host/share", Absolute),
+            (Windows, r"/\host/share\m", Absolute),
+            (Windows, r"\\?\C:\x", Absolute),
+            (Windows, r"\\?\C:\repo\module", Absolute),
+            (Windows, r"\\?\UNC\host\share\m", Absolute),
+            (Windows, r"\\?\C:\repo/module", Unspellable),
+            (Windows, r"\\?\C:\a\..\b", Unspellable),
+            (Windows, r"\\?\C:\a.\b", Unspellable),
+            (Windows, r"\\?\UNC\host", Unspellable),
+            (Windows, r"\\?\Volume{0}\m", Unspellable),
+            (Windows, "//?/C:/x", Unspellable),
+            (Windows, r"\\.\pipe\x", Unspellable),
+            (Windows, r"\??\C:\x", Unspellable),
+            (Windows, r"1:\x", Unspellable),
+            (Unix, "/local", Absolute),
+            (Unix, r"\local", Relative(vec![r"\local"])),
+            (Unix, "C:dir", Relative(vec!["C:dir"])),
+            (Unix, r"C:\abs", Relative(vec![r"C:\abs"])),
+            (Unix, r"\\host\share", Relative(vec![r"\\host\share"])),
+            (
+                Unix,
+                "../sibling/b:c",
+                Relative(vec!["..", "sibling", "b:c"]),
+            ),
+        ];
+        for (syntax, written, expected) in cases {
+            assert_eq!(
+                syntax.manifest_path(written),
+                expected,
+                "{syntax:?} {written:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_targets_are_cleaned_below_the_file_directory() {
+        let directory = std::path::Path::new("/ws/app");
+        for (written, target) in [
+            ("../x", "/ws/x"),
+            ("./a/../b", "/ws/app/b"),
+            ("/abs/./y/../z", "/abs/z"),
+            (r"\local", r"/ws/app/\local"),
+            ("C:dir", "/ws/app/C:dir"),
+            ("../../../..", "/"),
+        ] {
+            assert_eq!(
+                go_manifest_target(directory, written),
+                Some(PathBuf::from(target)),
+                "{written:?}"
+            );
+        }
+    }
+
+    /// On Windows Go's `filepath.Join` keeps a `use` or `replace` path that
+    /// lacks a drive or a root below the workfile's directory, where
+    /// `Path::join` replaces the directory or its root.
+    #[cfg(windows)]
+    #[test]
+    #[hardwon(
+        "#22631: Path::join resolved go.work `use /a` on Windows to the drive root, so the member left the workspace domain"
+    )]
+    fn windows_paths_without_a_drive_and_root_stay_below_the_workfile() {
+        let input = |path: &str, source: &str| (PathBuf::from(path), source.to_owned());
+        let workfile = concat!(
+            "go 1.23\n\nuse (\n\t/a\n\t\\b\n\tC:\\elsewhere\n)\n\n",
+            "replace example.com/ext => /ext\n",
+        );
+        let inputs = vec![
+            input("go.work", workfile),
+            input("a/go.mod", "module example.com/a\n\ngo 1.23\n"),
+            input("b/go.mod", "module example.com/b\n\ngo 1.23\n"),
+        ];
+        for root in [r"C:\repo", r"\\?\C:\repo"] {
+            let root = std::path::Path::new(root);
+            let domains = go_discovery_domains(root, &inputs).unwrap();
+            assert_eq!(
+                domains,
+                [GoDiscoveryDomain {
+                    directory: String::new(),
+                    gowork_path: "go.work".into(),
+                    modules: vec![
+                        ("a".into(), "example.com/a".into()),
+                        ("b".into(), "example.com/b".into()),
+                    ],
+                }],
+            );
+            let targets =
+                go_file_local_path_directives(root, std::path::Path::new("go.work"), workfile)
+                    .unwrap()
+                    .into_iter()
+                    .map(|directive| directive.target)
+                    .collect::<Vec<_>>();
+            assert_eq!(
+                targets,
+                [r"C:\repo\a", r"C:\repo\b", r"C:\elsewhere", r"C:\repo\ext"].map(PathBuf::from),
+            );
+            // Go finds no module under an element with a colon, and `Path`
+            // cannot spell an absolute path that only Go accepts.
+            for unspellable in ["C:c", r"a\..\C:", r"\??\C:\x", r"1:\x"] {
+                let workfile = format!("go 1.23\n\nuse {unspellable}\n");
+                assert!(
+                    go_discovery_domains(root, &[input("go.work", &workfile)]).is_err(),
+                    "{unspellable:?}"
+                );
+                assert!(
+                    go_file_local_path_directives(root, std::path::Path::new("go.work"), &workfile)
+                        .is_err(),
+                    "{unspellable:?}"
+                );
+            }
+        }
     }
 }

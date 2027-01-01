@@ -34,6 +34,13 @@ verifies each manifest and each policy's authored hash. An empty value, an
 empty or unreadable directory, or a root that is a symlink is an error, and
 Bifrost does not fall back to the embedded catalog.
 
+<!-- Owner decision #22668 (dec_a8de649b73c636187658c2b4a2602534): native open by name. -->
+Bifrost opens `manifest.json`, `policy-bundle.json` and their files by name
+using filesystem case rules, without listing siblings. Match case for portability.
+For manifests, policy sources, typo tables, bundle indexes and indexed files,
+Bifrost opens regular files relative to directory handles without following
+symbolic links. All content, digest and size checks still apply.
+
 Bifrost loads each entry of the directory on its own. An entry that fails is
 rejected, the other packs still load, and the catalog lists the rejection in
 `rejected_packs`. A subdirectory without `manifest.json` is not a pack, so it
@@ -276,7 +283,7 @@ Every row is category `effects`, severity `error`, analysis `assertion`, activat
 
 ## RQLP vocabulary
 
-RQLP supports document schema versions `1` through `9`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, version `5` adds the `resolved-value` access option, version `6` adds code-row `path` fields, version `7` adds `file-target-ownership-of`, version `8` adds `:on-violation`, and version `9` adds `:assume-operand`. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
+RQLP supports document schema versions `1` through `10`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, version `5` adds the `resolved-value` access option, version `6` adds code-row `path` fields, version `7` adds `file-target-ownership-of`, version `8` adds `:on-violation`, version `9` adds `:assume-operand`, and version `10` lets `require-both` take `dependency-evidence` as its `:code` input. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
 
 An assertion can join a call to its build owner on the source path, then join
 that owner's `build_project_id` to dependency evidence's `declared_by`:
@@ -1421,6 +1428,14 @@ The named binding must come earlier and use an inline `rql` query or a
 
 Join two named row relations by registered equal-typed fields. Legal in: policy, `assertion`.
 
+For optional rows, relational assertions use universal aggregate bounds and
+check two concrete interpretations: `W_all` includes all optional source rows
+and `W_none` includes none. A possible finding uses a violation and
+representatives from the same interpretation. A violation that exists only in
+an intermediate subset may remain inconclusive with `may_proof_incomplete`.
+This model assumes every subset of optional source rows is admissible; a
+producer with mutually exclusive rows needs a different admissibility contract.
+
 | Field | Required | Value | Meaning |
 | --- | --- | --- | --- |
 | `:left` | required | a bounded row binding, group, or aggregate name | `:left NAME`. Name the left row binding. |
@@ -2171,7 +2186,13 @@ Used by `(on-unknown :verdict ...)`.
 | `abstain` | Keep the findings and publish the inconclusive completion; `--on-inconclusive` decides the exit status. The default. |
 | `warn-unreliable` | Keep the findings and the inconclusive completion, mark them unreliable, and exit on the findings alone. |
 | `fail-closed` | Treat the blocked verdict as a gate failure at the policy severity, and name the unknown that caused it. |
-| `treat-may-as-finding` | Publish explicit assertion may evidence as possible findings with its reasons; unmet coverage obligations still make the run inconclusive. Under `abstain`, `warn-unreliable`, and `fail-closed`, relational assertion verdicts backed only by explicit may evidence are withheld as unmet obligations and make the run inconclusive with `capability_incomplete` (with the diagnostic noting withheld `may` evidence). Flow and taint already retain possible findings under every verdict. |
+| `treat-may-as-finding` | Publish explicit assertion may evidence as possible findings with its reasons; a relational pass that depends on optional rows remains inconclusive with `may_proof_incomplete` when the available evidence cannot prove it for every allowed interpretation, and unmet coverage obligations still make the run inconclusive. Under `abstain`, `warn-unreliable`, and `fail-closed`, relational assertion verdicts backed only by explicit may evidence are withheld as unmet obligations and make the run inconclusive with `capability_incomplete` (with the diagnostic noting withheld `may` evidence). Flow and taint already retain possible findings under every verdict. |
+
+For relational assertions, `treat-may-as-finding` uses a witnessed violation
+in `W_all` or `W_none`, with representatives from that same interpretation.
+Universal bounds can prove a pass for all admissible subsets. A violation
+confined to an intermediate subset may instead remain inconclusive. This
+assumes optional source rows admit every subset.
 
 #### Trust boundary
 
@@ -2628,7 +2649,7 @@ retention, is `run`.
 `report_retention_budget`, `cvss_variant_budget`,
 `projection_scenario_membership_budget`,
 `organizational_risk_overlay_budget`, `rule_deadline_exceeded`,
-`stale_workspace_membership`, `declared_inconclusive`.
+`stale_workspace_membership`, `declared_inconclusive`, `may_proof_incomplete`.
 
 Until causal attribution is implemented for Match and Assertion (#10189),
 Typestate (#10198), and composed Taint and Flow (#10212),
@@ -2670,6 +2691,11 @@ violation is not published as a finding; each violating group remains an unmet
 obligation carrying the authored reason and the certainty of the replaced
 violation.
 
+`may_proof_incomplete` means a relational assertion verdict depended on
+optional (`may`) evidence that could not be established for every allowed
+interpretation, or a possible verdict's reasons could not be represented. The
+run stays `inconclusive` and no finding or pass is published for that group.
+
 An empty endpoint role with selector gaps reports `inconclusive` with
 `partial_discovery` and gap sites. The `endpoint_role_unresolved` failure reason
 is retained only to read older reports; current runs do not emit it.
@@ -2691,7 +2717,7 @@ is retained only to read older reports; current runs do not emit it.
 ## Canonical JSON report
 
 `--format json` prints the canonical policy report. MCP `run_policy` returns
-the same document. Its `schema_version` is `35`. The human and SARIF renderers
+the same document. Its `schema_version` is `36`. The human and SARIF renderers
 read the same document, so the three formats agree on finding IDs, hashes,
 locations, severity, certainty, completion, evidence, and classifications.
 
@@ -2739,7 +2765,7 @@ they do not apply.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `schema_version` | integer | Always `35`. |
+| `schema_version` | integer | Always `36`. |
 | `evaluation` | object | The evaluation date and the review file sources. See below. |
 | `execution` | object | Timing and progress metadata. See below. |
 | `rules` | array | One rule descriptor per loaded policy. |
@@ -2814,7 +2840,7 @@ Each `rules[]` entry describes one loaded policy.
 | `diagnostics_truncated` | True when run diagnostics were folded or dropped. A fold keeps one entry per family (`family`, `code`, `severity`, `impact`) with the exact `family_count` and the least `primary` location of the family's diagnostics; the number of families does not grow with repository size. Every fold records the `report_retention_budget` cause with `detail_retention` in `diagnostic_causes`. |
 | `worst_omitted_diagnostic_severity` | Always present: null when no diagnostic was omitted, otherwise the maximum omitted severity (`note`, `warning`, `error`). Missing older metadata is unknown, never proof that no Error was lost. |
 | `diagnostic_causes` | Always-present deduplicated `{code, impact, execution_cause}` entries captured before diagnostic detail retention. Empty proves no causes; missing in older reports is unknown. |
-| `obligations` | Unmet negative-proof obligations of an assertion policy. Each names the `assertion`, the `kind` (`absence_requires_exhaustive_coverage`, `verdict_requires_witnessed_rows`, or `declared_inconclusive`), the `group`, and the `group_key`. A `declared_inconclusive` obligation also carries `declared_reason` and `certainty` (`definite` or `possible`). |
+| `obligations` | Unmet negative-proof obligations of an assertion policy. Each names the `assertion`, the `kind` (`absence_requires_exhaustive_coverage`, `verdict_requires_witnessed_rows`, `declared_inconclusive`, or `may_proof_incomplete`), the `group`, the `group_key`, and its blocking `reasons`. A `declared_inconclusive` obligation also carries `declared_reason` and `certainty` (`definite` or `possible`). A `may_proof_incomplete` obligation uses the coverage payload and records `may_proof_incomplete` among its reasons. |
 | `obligations_truncated`, `omitted_obligations_lower_bound` | Obligation truncation. |
 | `work` | Work counters: `scanned_files`, `scanned_source_bytes`, `fact_nodes`, `pipeline_rows`, `examined_references`, `retained_findings`, `omitted_findings_lower_bound`, `retained_report_bytes`, and `metrics`. `--policy-timings` adds elapsed time to `metrics`. |
 | `authored_arm_closures` | When present, evidence that an authored model closed a dispatch arm. |

@@ -3164,12 +3164,20 @@ fn python_instance_method_receiver_name(node: Node<'_>, source: &str) -> Option<
     python_first_parameter_name(node, source)
 }
 
+/// Whether Python makes a method of this name static without a decorator:
+/// `__new__` receives the class as a written argument, so `Fac.__new__(Other)`
+/// binds its first parameter to `Other` (#22976).
+pub fn python_method_name_is_implicitly_static(name: &str) -> bool {
+    nfkc_normalize(name) == "__new__"
+}
+
 /// Whether Python binds a method of this name to the class without a decorator.
 pub(crate) fn python_method_name_receives_class(name: &str) -> bool {
-    matches!(
-        nfkc_normalize(name).as_ref(),
-        "__new__" | "__init_subclass__" | "__class_getitem__"
-    )
+    python_method_name_is_implicitly_static(name)
+        || matches!(
+            nfkc_normalize(name).as_ref(),
+            "__init_subclass__" | "__class_getitem__"
+        )
 }
 
 /// Whether a method's first parameter can hold an instance of its class. A

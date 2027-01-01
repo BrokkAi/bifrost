@@ -8,6 +8,7 @@
 
 use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelNamespace;
 use brokk_bifrost_core::analyzer::Language;
+use brokk_bifrost_rust::syntax::inert_expression_payload;
 
 use brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalBindingResolution;
 
@@ -1999,10 +2000,18 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
 
         let rust = resolve_analyzer::<RustAnalyzer>(context.analyzer)
             .expect("Rust conversion requires a Rust analyzer");
-        let scope = brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(
-            rust.inner.adapter().lexical_caches(),
-            context.source,
-        );
+        let caches = rust.inner.adapter().lexical_caches();
+        let scope = if let Some(owner) = parsed.prepared_macro_source()
+            && (std::ptr::eq(owner.prepared.source(), context.source)
+                || owner.prepared.source() == context.source)
+        {
+            brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_for_prepared_with(
+                caches,
+                &owner.prepared,
+            )
+        } else {
+            brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(caches, context.source)
+        };
         let imports = brokk_bifrost_rust::lexical_scope::visible_import_binder_in_tree_with(
             rust.inner.adapter().lexical_caches(),
             context.root,
@@ -3725,7 +3734,11 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
     /// The deref-relevant shape of an expression's type, read from written
     /// type syntax. Lifetimes and lifetime parameters do not change it.
     fn expression_shape(&self, mut node: Node<'tree>, depth: usize) -> DerefShape {
-        while node.kind() == "parenthesized_expression" {
+        loop {
+            node = inert_expression_payload(node, self.source);
+            if node.kind() != "parenthesized_expression" {
+                break;
+            }
             let Some(inner) = node.named_child(0) else {
                 return DerefShape::UNKNOWN;
             };
@@ -3917,7 +3930,8 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
     /// bases stay unknown.
     fn field_shape(&self, node: Node<'tree>, depth: usize) -> DerefShape {
         let (Some(base), Some(field)) = (
-            node.child_by_field_name("value"),
+            node.child_by_field_name("value")
+                .map(|base| inert_expression_payload(base, self.source)),
             node.child_by_field_name("field"),
         ) else {
             return DerefShape::UNKNOWN;
@@ -3991,7 +4005,11 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         mut node: Node<'tree>,
         depth: usize,
     ) -> Option<ResolvedDeclaration> {
-        while node.kind() == "parenthesized_expression" {
+        loop {
+            node = inert_expression_payload(node, self.source);
+            if node.kind() != "parenthesized_expression" {
+                break;
+            }
             node = node.named_child(0)?;
         }
         if depth >= MAX_TYPE_DEPTH || node.has_error() || node.is_missing() {
@@ -4243,7 +4261,12 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         depth: usize,
     ) -> Result<bool, ConversionUnknown> {
         let cancellation = self.analyzer.active_query_cancellation();
-        let evaluated = |node| (node, RustEvaluationSyntax::Evaluated);
+        let evaluated = |node| {
+            (
+                inert_expression_payload(node, self.source),
+                RustEvaluationSyntax::Evaluated,
+            )
+        };
         let pattern = |node| (node, RustEvaluationSyntax::Pattern);
         let mut pending = vec![evaluated(root)];
         while let Some((node, syntax)) = pending.pop() {
@@ -4310,6 +4333,7 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                     "field_expression" => {
                         let base = node
                             .child_by_field_name("value")
+                            .map(|base| inert_expression_payload(base, self.source))
                             .ok_or(ConversionUnknown::UnsupportedExpression)?;
                         let direct_write = node.parent().is_some_and(|parent| {
                             parent.kind() == "assignment_expression"
@@ -4678,7 +4702,11 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         if node.has_error() || node.is_missing() {
             return Err(ConversionUnknown::UnsupportedExpression);
         }
-        while node.kind() == "parenthesized_expression" {
+        loop {
+            node = inert_expression_payload(node, self.source);
+            if node.kind() != "parenthesized_expression" {
+                break;
+            }
             node = node
                 .named_child(0)
                 .ok_or(ConversionUnknown::UnsupportedExpression)?;

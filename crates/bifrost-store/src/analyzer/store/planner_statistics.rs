@@ -2735,7 +2735,7 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_interval_resolution_operation_go_context_dot_import_target_mounts",
-            super::super::resolution_operation::go_context::DOT_IMPORT_TARGET_MOUNTS.as_str(),
+            super::super::resolution_operation::go_context::DOT_IMPORT_TARGET_MOUNTS,
             vec![integer(1), integer(1), integer(1), integer(1)],
         ));
         queries.push(pin(
@@ -2916,7 +2916,7 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_domain_deferred_member_participation",
-            super::super::resolution_typed::go_members::SOURCE_PARTICIPATION.as_str(),
+            super::super::resolution_typed::go_members::SOURCE_PARTICIPATION,
             vec![text("[0]"), integer(1), integer(1)],
         ));
         queries.push(pin(
@@ -3068,9 +3068,14 @@ pub mod pinned_plans {
             }),
             pin("python_owner_member_operations", super::super::python_member_rows::OWNER_OPERATIONS_SQL, vec![integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT),text("missing"),integer(1)]),
             pin("python_direct_member_writes", super::super::python_member_rows::DIRECT_MEMBER_WRITES_SQL, vec![integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT),text("missing"),integer(1),integer(super::super::resolution_prepare::resolution_rows::code(brokk_bifrost_core::analyzer::resolution_facts::ALL_BINDING_PROJECTION_KINDS,brokk_bifrost_core::analyzer::resolution_facts::BindingProjectionKind::TargetCallableResultType))]),
-            pin("python_builtin_namespace_closed", super::super::python_member_rows::BUILTIN_NAMESPACE_CLOSED_SQL, vec![integer(1),integer(1),integer(2),integer(-1)]),
+            pin("python_class_namespace_closed", super::super::python_member_rows::CLASS_NAMESPACE_CLOSED_SQL, vec![integer(1),integer(1),integer(-1)]),
+            pin("python_builtin_namespace_gap", super::super::python_binding_rows::BUILTIN_NAMESPACE_GAP_SQL, vec![integer(1),integer(2)]),
             pin("python_universe_reference_name", super::super::python_member_rows::UNIVERSE_REFERENCE_NAME_SQL, vec![integer(1),integer(1)]),
             pin("python_late_member_operations", super::super::python_member_rows::LATE_OPERATIONS_SQL, vec![integer(super::super::python_binding_rows::NATIVE_SOURCE_FORMAT),text("missing"),integer(1)]),
+            pin("python_reference_site", super::super::resolution_operation::python_demand::REFERENCE_SITE_SQL, vec![integer(1),integer(1),integer(1)]),
+            pin("python_source_import_site", super::super::resolution_operation::python_demand::SOURCE_IMPORT_SITE_SQL, vec![integer(1),integer(1),integer(1)]),
+            pin("python_module_rebinding_candidate", super::super::python_binding_rows::MODULE_REBINDING_CANDIDATE_SQL, vec![integer(1),integer(1)]),
+            pin("python_decorator_qualifier_prefix", super::super::python_member_rows::DECORATOR_QUALIFIER_PREFIX_SQL, vec![integer(1),integer(1)]),
             pin("python_patch_target_literal", super::super::python_member_rows::PATCH_TARGET_LITERAL_SQL, vec![integer(1),integer(1)]),
             pin("python_member_operations_inventory", "SELECT id FROM python_member_operations WHERE blob_id=?1 AND name_kind=?2 AND effect=?3 ORDER BY site", vec![integer(1),integer(0),integer(1)]),
             pin("python_member_operation_names_lookup", "SELECT operation FROM python_member_operation_names WHERE spelling=?1", vec![text("known42")]),
@@ -3212,6 +3217,16 @@ pub mod pinned_plans {
             super::super::selected_read::queries::go_world_reverse::GO_REVERSE_TARGET_PACKAGES_SQL,
             vec![integer(1), integer(1), integer(32)],
         ));
+        queries.push(pin(
+            "go_linkname_target",
+            super::super::selected_read::queries::go_linkname::TARGET_SQL,
+            vec![text("run")],
+        ));
+        queries.push(pin(
+            "go_linkname_local",
+            super::super::selected_read::queries::go_linkname::LOCAL_SQL,
+            vec![text("free")],
+        ));
         queries.push(pin("go_reverse_own_test_packages", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_OWN_TEST_PACKAGES_SQL, vec![integer(1), text("p"), integer(32)]));
         queries.push(pin("go_reverse_package_importers", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_PACKAGE_IMPORTERS_SQL, vec![integer(1), integer(1), integer(32)]));
         queries.push(pin("go_reverse_packages_have_unattested_tests", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_PACKAGES_HAVE_UNATTESTED_TESTS_SQL, vec![integer(1), text("[1]"), text("[\"test\",\"xtest\"]")]));
@@ -3224,8 +3239,8 @@ pub mod pinned_plans {
             vec![text("[1]")],
         ));
         queries.push(pin(
-            "go_reverse_incomplete_workspace_package",
-            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL,
+            "go_reverse_unsearched_compiled_package_source",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_UNSEARCHED_COMPILED_PACKAGE_SOURCE_SQL,
             vec![integer(1), integer(1)],
         ));
         queries.push(pin(
@@ -3253,6 +3268,11 @@ pub mod pinned_plans {
             ],
         ));
         queries.push(pin(
+            "prefix_scope_spelling",
+            super::super::resolution_lexical::PREFIX_SCOPE_SPELLING_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
             "reference_local_path_evidence",
             super::super::resolution_lexical::REFERENCE_LOCAL_PATH_EVIDENCE_SQL,
             vec![integer(1), integer(1)],
@@ -3276,6 +3296,35 @@ pub mod pinned_plans {
                 integer(1),
             ],
         ));
+        // The rename pin checks an unexported old name; the usage fixture's
+        // mounts lie outside p/ and need an exported one.
+        for (name, destination_ids, destination, rename, old_exported) in [
+            ("go_rename_outside_build_mentions", "[2]", "Next", 1, 0),
+            ("go_usage_outside_build_mentions", "[]", "", 0, 1),
+        ] {
+            queries.push(pin(
+                name,
+                super::super::resolution_operation::go_outside_build::GO_OUTSIDE_BUILD_MENTIONS_SQL,
+                vec![
+                    text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    integer(1),
+                    integer(1),
+                    digest(1),
+                    digest(2),
+                    text("[1]"),
+                    text(destination_ids),
+                    text(destination),
+                    integer(0),
+                    integer(rename),
+                    text("p/"),
+                    text("p/plain.go"),
+                    integer(1),
+                    digest(3),
+                    integer(rename),
+                    integer(old_exported),
+                ],
+            ));
+        }
         queries.push(pin(
             "go_point_binding_receiver_anchor",
             super::super::resolution_operation::go_receiver_anchor::GO_POINT_BINDING_RECEIVER_ANCHOR,
@@ -3349,18 +3398,68 @@ pub mod pinned_plans {
         ));
         queries.push(pin(
             "go_rename_local_name_conflict",
-            super::super::resolution_operation::go_reverse_rows::GO_RENAME_LOCAL_NAME_CONFLICT_SQL,
-            vec![text("[[1,1,10]]"), text("[1]")],
+            super::super::resolution_lexical::RENAME_LOCAL_BINDINGS_SQL,
+            vec![integer(1), text("[1,2]"), text("[1]")],
         ));
         queries.push(pin(
-            "go_rename_edit_site_scope_keys",
-            super::super::resolution_operation::go_reverse_rows::GO_RENAME_EDIT_SITE_SCOPE_KEYS_SQL,
-            vec![text("[[1,1]]")],
+            "go_rename_exact_dots",
+            super::super::resolution_operation::go_reverse_rows::go_reverse_dot_export_rows_sql(),
+            vec![
+                Value::Null,
+                integer(1),
+                text("[[1,\"type\"]]"),
+                text("workspace"),
+                integer(1),
+                integer(1),
+                text("go-epoch"),
+                integer(3),
+                digest(1),
+                text("[[1,1]]"),
+                integer(1),
+                integer(1),
+                text("go"),
+                integer(1),
+            ],
         ));
         queries.push(pin(
-            "go_rename_import_name_conflict",
-            super::super::resolution_operation::go_reverse_rows::GO_RENAME_IMPORT_NAME_CONFLICT_SQL,
-            vec![text("[[1,1]]"), text("[1]")],
+            "go_rename_twin",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_TWIN_SQL,
+            vec![integer(1), text("q/q.go"), integer(2)],
+        ));
+        queries.push(pin(
+            "go_rename_recompiled_provider",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_RECOMPILED_PROVIDER_SQL,
+            vec![integer(1), digest(1)],
+        ));
+        queries.push(pin(
+            "go_rename_provider_test",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_PROVIDER_TEST_SQL,
+            vec![integer(1), digest(1), text("q/q.go")],
+        ));
+        queries.push(pin(
+            "go_rename_dot_importers",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_DOT_IMPORTERS_SQL,
+            vec![text("[1,2]"), integer(1)],
+        ));
+        queries.push(pin(
+            "go_rename_import_files",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_IMPORT_FILES_SQL,
+            vec![text("[1,2]"), text(r#"[[3,"q/q.go"]]"#)],
+        ));
+        queries.push(pin(
+            "go_rename_declarations",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_DECLARATIONS_SQL,
+            vec![text("[1,2,3]"), text("[1,2,3,4,5]")],
+        ));
+        queries.push(pin(
+            "go_rename_named_imports",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_NAMED_IMPORTS_SQL,
+            vec![integer(1), integer(2), integer(0), integer(1), text("foo")],
+        ));
+        queries.push(pin(
+            "go_rename_import_path",
+            super::super::resolution_operation::go_reverse_rows::GO_RENAME_IMPORT_PATH_SQL,
+            vec![integer(1); 2],
         ));
         queries.push(pin(
             "go_rename_package_name_conflict",
@@ -3382,6 +3481,11 @@ pub mod pinned_plans {
         queries.push(pin(
             "jvm_native_import_target_mounts",
             super::super::resolution_operation::jvm_context::JAVA_IMPORT_TARGET_MOUNTS,
+            vec![text("dep")],
+        ));
+        queries.push(pin(
+            "jvm_import_target_mounts",
+            super::super::resolution_operation::jvm_context::JVM_IMPORT_TARGET_MOUNTS,
             vec![text("dep")],
         ));
         use super::super::resolution_operation::jvm_context;
@@ -3429,6 +3533,11 @@ pub mod pinned_plans {
                 params,
             ));
         }
+        queries.push(pin(
+            "scala_package_member_owners",
+            super::super::selected_read::queries::jvm::SCALA_PACKAGE_MEMBER_OWNERS_SQL,
+            vec![integer(1)],
+        ));
         queries.push(pin(
             "jvm_package_presence",
             jvm_context::jvm_package_presence_sql(),
@@ -3775,7 +3884,7 @@ pub mod pinned_plans {
                         ("typed_callee", pair)
                     } else if sql.starts_with("SELECT local_key FROM resolution_semantic_catalog") {
                         ("python_demand_token", pair)
-                    } else if sql.starts_with("SELECT semantic.semantic_key,") {
+                    } else if sql.starts_with("WITH matched(semantic_key)") {
                         (
                             "python_member_reference",
                             vec![integer(1), integer(1), digest],
@@ -4018,6 +4127,10 @@ pub mod pinned_plans {
                         "rust_declaration_named_mounts" | "rust_declaration_named_gaps"
                     ) {
                         vec![text(r#"[[1,"crate"],[1,"crate::foo"]]"#)]
+                    } else if name == "rust_point_external_type_identity" {
+                        vec![integer(1), integer(7), integer(3)]
+                    } else if name == "rust_point_scopes" {
+                        vec![integer(1), integer(10)]
                     } else {
                         vec![Value::Null; parameters]
                     };
@@ -4845,6 +4958,16 @@ pub mod pinned_plans {
             vec![integer(1), integer(1)],
         ));
         queries.push(pin(
+            "go_has_local_alias",
+            crate::analyzer::store::selected_read::queries::go::GO_HAS_LOCAL_ALIAS_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "go_has_non_file_type",
+            crate::analyzer::store::selected_read::queries::go::GO_HAS_NON_FILE_TYPE_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
             "go_blob_aliases_page",
             crate::analyzer::store::selected_read::queries::go::GO_BLOB_ALIASES_PAGE_SQL,
             vec![integer(1), integer(-1), integer(64)],
@@ -5081,7 +5204,7 @@ pub mod pinned_plans {
 
         queries.push(pin(
             "go_dot_import_target_mounts",
-            super::super::resolution_operation::go_context::DOT_IMPORT_TARGET_MOUNTS.as_str(),
+            super::super::resolution_operation::go_context::DOT_IMPORT_TARGET_MOUNTS,
             vec![
                 integer(1),
                 integer(1),
@@ -8426,6 +8549,76 @@ pub mod tests {
     #[cfg(test)]
     #[test]
     fn go_world_reverse_plans_are_bounded_and_indexed() {
+        fn check_unmounted_postings(conn: &rusqlite::Connection) {
+            use rusqlite::types::Value;
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(conn);
+            let query = pinned("go_usage_outside_build_mentions");
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO temp.selected_resolution_mounts
+                   (mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
+                   VALUES (401,4000,'go','go','a.go'),(402,4000,'go','go','b.go'),
+                          (403,8000,'go','go','c.go');
+                 INSERT INTO resolution_reference_lookup_identities(blob_id,semantic_key,identity_id)
+                   VALUES (4000,1,1),(8000,1,1);
+                 INSERT INTO resolution_semantic_catalog(blob_id,local_key,shared_identity)
+                   VALUES (4000,1,1),(8000,1,1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO go_context_selections(selection_id,workspace_id,lang,generation,
+                   base_profile_digest,domain_dir,gowork_path,profile_digest,derivation_identity)
+                 VALUES(1,?1,'go',1,?4,'','',?4,?5)",
+                rusqlite::params_from_iter(&query.params[..5]),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO go_context_publications(selection_id,workspace_id,lang,generation,
+                   valid_from,input_digest,publication_digest,complete,gaps)
+                 VALUES(1,?1,'go',1,1,?4,?4,1,jsonb('[]'))",
+                rusqlite::params_from_iter(&query.params[..4]),
+            )
+            .unwrap();
+            let measure = || {
+                let mut stmt = conn.prepare(&query.sql).unwrap();
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(&query.params), |row| {
+                        Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<[Value; 4]>>>()
+                    .unwrap();
+                let path = |name: &str| {
+                    [
+                        name.to_owned().into(),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]
+                };
+                assert_eq!(
+                    rows,
+                    [
+                        [Value::Null, 1.into(), 1.into(), vec![1_u8; 32].into()],
+                        path("a.go"),
+                        path("b.go"),
+                        path("c.go"),
+                    ]
+                );
+                stmt.get_status(rusqlite::StatementStatus::VmStep)
+            };
+            let baseline = measure();
+            // Unmounted history before, between and after the two selected blobs.
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000),
+                   offsets(k) AS (VALUES(500),(4000),(8000))
+                 INSERT INTO resolution_semantic_catalog(blob_id,local_key,shared_identity)
+                 SELECT i+k,1,1 FROM n,offsets",
+            )
+            .unwrap();
+            let extra = measure() - baseline;
+            assert!(extra <= 9000 * 8, "extra VM steps: {extra}");
+        }
         for state in PlannerStatisticsState::BOTH {
             let store = AnalyzerStore::open_ephemeral().expect("open store");
             let conn = store.conn.lock().expect("store mutex");
@@ -8435,6 +8628,8 @@ pub mod tests {
             for name in [
                 "go_reverse_world_interfaces",
                 "go_reverse_target_packages",
+                "go_linkname_target",
+                "go_linkname_local",
                 "go_reverse_own_test_packages",
                 "go_reverse_package_importers",
                 "go_reverse_packages_have_unattested_tests",
@@ -8442,7 +8637,7 @@ pub mod tests {
                 "go_reverse_admitted_candidate_sites",
                 "go_reverse_every_package_candidate_sites",
                 "go_reverse_files_to_check",
-                "go_reverse_incomplete_workspace_package",
+                "go_reverse_unsearched_compiled_package_source",
                 "go_reverse_method_packages",
                 "go_reverse_context_coverage_production",
                 "go_reverse_context_coverage_tests",
@@ -8455,6 +8650,8 @@ pub mod tests {
                 "go_interval_resolution_operation_go_reverse_rows_go_reverse_candidate_sites_sql",
                 "go_interval_resolution_operation_go_reverse_rows_go_interval_go_reverse_candidate_sites_0_sql",
                 "go_rename_target_units",
+                "go_rename_outside_build_mentions",
+                "go_usage_outside_build_mentions",
             ] {
                 let plan = explain_pin(&conn, &pinned(name));
                 assert!(
@@ -8467,6 +8664,51 @@ pub mod tests {
                     "{state} {name}: {plan:?}"
                 );
                 let contains = |needle: &str| plan.iter().any(|line| line.contains(needle));
+                if name == "go_rename_outside_build_mentions" {
+                    assert!(
+                        contains("SEARCH dot USING PRIMARY KEY (blob_id=?)")
+                            && plan.iter().any(|line| line
+                                .contains("SEARCH main.source_import_segments USING")
+                                && line.contains("(blob_id=? AND import_id=?)"))
+                            && contains("idx_go_package_imports_target (target_package_id=?)")
+                            && contains("MATERIALIZE dot_importers")
+                            && !contains("group_concat(ORDER BY)")
+                            && plan.iter().all(|line| !line.contains("TEMP B-TREE")
+                                || matches!(
+                                    line.as_str(),
+                                    "USE TEMP B-TREE FOR ORDER BY"
+                                        | "USE TEMP B-TREE FOR RIGHT PART OF ORDER BY"
+                                        | "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+                                        | "USE TEMP B-TREE FOR DISTINCT"
+                                )),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_usage_outside_build_mentions" {
+                    assert!(
+                        contains(
+                            "SEARCH cat USING COVERING INDEX resolution_semantic_catalog_shared_identity (shared_identity=?)"
+                        ) && contains(
+                            "SEARCH selected EXISTS USING INDEX selected_resolution_mounts_blob_ordinal (blob_id=?)"
+                        ) && contains(
+                            "SEARCH m USING INDEX selected_resolution_mounts_blob_ordinal (blob_id=?)"
+                        ),
+                        "{state} {name}: {plan:?}"
+                    );
+                    check_unmounted_postings(&conn);
+                }
+                if let Some(side) = name.strip_prefix("go_linkname_") {
+                    assert!(
+                        contains("SEARCH l USING")
+                            && contains(&format!(
+                                "source_go_linknames_{side}_name ({side}_name=?)"
+                            ))
+                            && contains(
+                                "SEARCH m USING INDEX selected_resolution_mounts_blob_ordinal"
+                            ),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
                 if ["go_reverse_target_packages", "go_reverse_world_interfaces", "go_reverse_method_packages", "go_interval_resolution_operation_go_reverse_rows_go_interval_go_reverse_candidate_sites_0_sql"].contains(&name) {
                     let versions = plan.iter().position(|line| line.contains("SEARCH versions USING INTEGER PRIMARY KEY")).expect("version point seek");
                     let source = plan.iter().position(|line| line.contains("idx_go_package_files_file_role")).expect("source file index");
@@ -12516,6 +12758,30 @@ pub mod tests {
             SELECT blob_id,blob_id,0,blob_id*4294967296+1001,CAST(printf('%032d',blob_id) AS BLOB) FROM selected_resolution_mounts;").unwrap();
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
+            let query = pinned_queries()
+                .into_iter()
+                .find(|q| q.name == "scala_package_member_owners")
+                .unwrap();
+            let plan = explain_pin(&conn, &query);
+            for (alias, keys) in [
+                ("manifest", "blob_id=?"),
+                ("member", "blob_id=?"),
+                ("bridge", "blob_id=? AND source_site=?"),
+                ("decl", "blob_id=? AND declaration_id=?"),
+                ("prefix", "blob_id=? AND declaration_id=?"),
+            ] {
+                let seek = format!("SEARCH {alias} USING PRIMARY KEY ({keys})");
+                assert!(
+                    plan.iter().any(|step| step.contains(&seek)),
+                    "{state}: {plan:?}"
+                );
+            }
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")
+                    && !step.contains("SCAN ")
+                    && !step.contains("AUTOMATIC")),
+                "{state}: {plan:?}"
+            );
             for query in pinned_queries()
                 .into_iter()
                 .filter(|query| query.name.starts_with("jvm_named_package_member_presence_"))
@@ -12556,6 +12822,7 @@ pub mod tests {
                     query.name
                 );
                 for seek in [
+                    "SEARCH owner USING PRIMARY KEY (blob_id=?)",
                     "idx_workspace_file_package_rows_name (package_name=?)",
                     "file_version_id=?)",
                     "resolution_package_members_lookup (blob_id=? AND lookup_key=?)",
@@ -12624,6 +12891,39 @@ pub mod tests {
                         "{state} {name}: {forbidden}: {plan:?}"
                     );
                 }
+            }
+            // #22150: every persisted JVM host arm checks the owner metadata
+            // with one primary-key seek per mount, never a metadata scan.
+            let mut owner_checked = Vec::new();
+            for query in pinned_queries()
+                .into_iter()
+                .filter(|query| query.sql.contains("main.blob_meta AS owner"))
+            {
+                let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("SEARCH owner USING PRIMARY KEY (blob_id=?)")),
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
+                assert!(
+                    plan.iter().all(|step| !step.contains("SCAN owner")),
+                    "{state} {}: {plan:?}",
+                    query.name
+                );
+                owner_checked.push(query.name);
+            }
+            for arm in [
+                "jvm_import_target_mounts",
+                "jvm_eligible_import_targets_",
+                "jvm_package_member_uncertainty_",
+                "jvm_named_package_member_targets_",
+                "jvm_native_import_target_mounts",
+            ] {
+                assert!(
+                    owner_checked.iter().any(|name| name.starts_with(arm)),
+                    "{state}: {arm} lacks an owner seek pin: {owner_checked:?}"
+                );
             }
             // #6291: eligible alias hosts retain indexed package membership and
             // transient metadata access before full mount records are decoded.
@@ -15932,6 +16232,13 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                 .expect("workspace selection views");
             prepare_pin_context(&conn);
             state.install(&conn);
+            let spelling = explain_pin(&conn, &pinned("prefix_scope_spelling"));
+            assert!(
+                spelling.iter().any(|detail| {
+                    detail.contains("SEARCH main.resolution_identities USING INTEGER PRIMARY KEY")
+                }),
+                "{state} prefix spelling must seek by identity: {spelling:?}"
+            );
             let plan = explain_pin(&conn, &pinned("reference_local_path_evidence"));
             assert!(
                 plan.iter().any(|detail| {
@@ -16026,39 +16333,59 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                 }),
                 "{state} local rename collision must not scan a blob's semantic catalog: {local:?}"
             );
-            let scopes = explain_pin(&conn, &pinned("go_rename_edit_site_scope_keys"));
             assert!(
-                scopes.iter().any(|detail| {
+                local.iter().any(|detail| {
                     detail.contains("resolution_paths_forward")
                         && detail.contains("blob_id=?")
                         && detail.contains("start_node=?")
                 }),
-                "{state} edited-site scope lookup must seek saved paths: {scopes:?}"
-            );
-            let import = explain_pin(&conn, &pinned("go_rename_import_name_conflict"));
-            assert!(
-                import
-                    .iter()
-                    .any(|detail| detail.contains("resolution_go_package_imports_choice")),
-                "{state} import rename collision must seek spelling-choice binders: {import:?}"
+                "{state} edited-site scope lookup must seek saved paths: {local:?}"
             );
             assert!(
-                import.iter().any(|detail| {
-                    detail.contains("SEARCH semantic USING")
-                        && detail.contains("blob_id=? AND shared_identity=?")
+                !local.iter().any(|detail| {
+                    detail.starts_with("SCAN ")
+                        && ["path", "endpoint", "semantic", "bridge", "declaration"]
+                            .iter()
+                            .any(|table| detail.starts_with(&format!("SCAN {table}")))
                 }),
-                "{state} import rename collision must seek semantic identities: {import:?}"
+                "{state} batched rename scope walk must only seek stored rows: {local:?}"
             );
-            assert!(
-                import.iter().any(|detail| {
-                    detail.contains("SEARCH source_import USING")
-                        && detail.contains("source_imports_declaration_range")
-                        && detail.contains(
-                            "blob_id=? AND declaration_start_byte=? AND declaration_end_byte=?",
-                        )
-                }),
-                "{state} import rename collision must seek the import declaration range: {import:?}"
-            );
+            for name in [
+                "go_rename_target_units",
+                "go_rename_exact_dots",
+                "go_rename_twin",
+                "go_rename_recompiled_provider",
+                "go_rename_provider_test",
+                "go_rename_dot_importers",
+                "go_rename_import_files",
+                "go_rename_declarations",
+                "go_rename_named_imports",
+                "go_rename_import_path",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                if name == "go_rename_recompiled_provider" {
+                    assert!(
+                        plan.iter()
+                            .any(|line| line.contains("SEARCH provider USING")
+                                && line.contains("go_package_instances_unit_key")
+                                && line.contains("context_id=? AND unit_key=?")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_rename_twin" {
+                    assert!(
+                        plan.iter().any(|line| line.contains("SEARCH member USING")
+                            && line.contains("idx_go_package_files_file_role")
+                            && line.contains("rel_path=?")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                assert!(
+                    plan.iter()
+                        .all(|line| !line.contains("AUTOMATIC") && !line.contains("TEMP B-TREE")),
+                    "{state} {name}: {plan:?}"
+                );
+            }
             let package = explain_pin(&conn, &pinned("go_rename_package_name_conflict"));
             assert!(
                 package.iter().any(|detail| {
@@ -16725,6 +17052,30 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
     }
 
     #[test]
+    fn go_local_type_witnesses_seek_the_selected_blob_under_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for name in ["go_has_local_alias", "go_has_non_file_type"] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert!(
+                    plan.iter().any(|step| step.contains("SEARCH declaration")
+                        && step.contains("PRIMARY KEY (blob_id=?)")),
+                    "{state:?} {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step.starts_with("SCAN declaration")
+                        || step.contains("AUTOMATIC")
+                        || step.contains("USE TEMP B-TREE")),
+                    "{state:?} {name}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn go_package_member_sources_seek_selected_variants() {
         let store = AnalyzerStore::open_ephemeral().expect("Go member planner store");
         let conn = store.conn.lock().expect("store mutex");
@@ -17198,6 +17549,254 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                 );
             }
         }
+    }
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#22647: Rust import and external type probes scanned the entire blob")]
+    fn rust_import_probes_seek_within_the_blob() {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+
+        fn seed(conn: &Connection) {
+            prepare_pin_context(conn);
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id) VALUES(1,1);
+                 INSERT INTO resolution_identities
+                   (id,identity_digest,semantic_language,namespace,spelling)
+                 VALUES(1,zeroblob(32),1,3,'T');
+                 INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,source_scope)
+                 VALUES(1,1,randomblob(32),10),(1,2,randomblob(32),20),(1,3,randomblob(32),NULL);
+                 INSERT INTO resolution_semantic_catalog
+                   (blob_id,local_key,identity_digest,import_source_site,
+                    import_start_byte,import_end_byte,import_route_kind)
+                 VALUES(1,7,randomblob(32),1,1,5,'named'),(1,8,randomblob(32),2,20,25,'star'),
+                       (1,9,randomblob(32),3,40,45,'named'),(1,10,randomblob(32),4,6,8,'named');
+                 WITH routes(id,node,token,tail) AS (
+                   VALUES(1,1,7,1),(2,2,8,1),(3,3,9,NULL),(4,-1,10,1)
+                 )
+                 INSERT INTO resolution_paths
+                   (blob_id,path,start_node,start_lead_scoped,end_node,end_lead_scoped,
+                    root_terminal,body,end_fixed_key,end_open_tail)
+                 SELECT 1,id,node,0,-1,0,1,
+                   jsonb_array(0,0,0,0,jsonb_array(token,0),tail,0,0,jsonb('[0,0,[0,0,42]]')),
+                   json_array(json_array(token),json_array(0)),tail IS NOT NULL FROM routes;
+
+                 INSERT INTO source_fact_manifests
+                   (blob_id,facts_version,source_bytes,occurrence_count,declaration_count,
+                    declaration_unit_count,node_count,role_count,occurrence_role_count,
+                    logical_rows,payload_bytes,publication_state)
+                 VALUES(1,1,100,0,0,0,0,0,0,1,0,'building');
+                 INSERT INTO source_rust_module_scopes
+                   (blob_id,ordinal,parent_ordinal,declaration_id,module_name,
+                    imports_macros,resolution_scope)
+                 VALUES(1,0,NULL,NULL,'',0,10),(1,1,0,1,'a',0,20),(1,2,0,2,'b',0,30);
+                 INSERT INTO source_rust_module_declarations
+                   (blob_id,declaration_id,module_name,body_occurrence_id,body_provenance,
+                    macro_use,test_gated,body_start_byte,body_end_byte)
+                 VALUES(1,1,'a',1,0,0,0,20,40),(1,2,'b',2,0,0,0,40,60);
+                 INSERT INTO source_rust_import_contexts
+                   (blob_id,declaration_occurrence_id,owner_module,visibility,cfg_condition,
+                    native_scope,declaration_start_byte,declaration_end_byte)
+                 VALUES(1,1,'','private','unix',10,1,5),(1,2,'','private','always',20,20,25),
+                       (1,3,'','private','always',30,40,45),(1,4,'','private','windows',10,6,8),
+                       (1,5,'','private','unix',NULL,9,10);
+                 INSERT INTO source_imports
+                   (blob_id,import_id,statement,is_wildcard,is_global,declaration_occurrence_id,
+                    declaration_start_byte,declaration_end_byte)
+                 SELECT blob_id,declaration_occurrence_id,'use',0,0,declaration_occurrence_id,
+                        declaration_start_byte,declaration_end_byte
+                 FROM source_rust_import_contexts;
+                 INSERT INTO rust_import_targets
+                   (blob_id,lang,ordinal,module_path,source_import_id,source_context_occurrence_id,
+                    is_glob,leading_absolute,is_extern_crate,is_macro_use,cfg_condition)
+                 SELECT blob_id,'rust',import_id,'m',import_id,import_id,NULL,NULL,NULL,NULL,NULL
+                 FROM source_imports UNION ALL SELECT 1,'rust',6,'n',2,2,NULL,NULL,NULL,NULL,NULL;
+                 INSERT INTO rust_import_targets
+                   (blob_id,lang,ordinal,module_path,source_import_id,owner_module,owner_start,
+                    owner_end,visibility,is_glob,leading_absolute,is_extern_crate,is_macro_use)
+                 VALUES(1,'rust',7,'legacy',1,'',0,100,'private',NULL,NULL,NULL,NULL);",
+            )
+            .unwrap();
+        }
+
+        fn check(conn: &Connection, state: &str) {
+            let previous = conn.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap();
+            for qpsg in [false, true] {
+                conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, qpsg)
+                    .unwrap();
+                let label = format!("{state} qpsg={qpsg}");
+                let routes = pinned("rust_import_provenance_routes");
+                let external = pinned("rust_point_external_type_identity");
+                let scopes = pinned("rust_point_scopes");
+                let seek = |plan: &[String], alias: &str, index: &str, terms: &str| {
+                    let search = format!("SEARCH {alias} USING ");
+                    let scan = format!("SCAN {alias}");
+                    assert!(
+                        plan.iter().any(|step| step.starts_with(&search)
+                            && step.contains(index)
+                            && step.contains(terms))
+                            && !plan.iter().any(|step| {
+                                step.starts_with(&scan)
+                                    || step.starts_with(&search)
+                                        && step.contains("PRIMARY KEY (blob_id=?)")
+                                    || step.contains("AUTOMATIC")
+                                    || step.contains("CO-ROUTINE")
+                            }),
+                        "{label} {alias} {terms}: {plan:#?}"
+                    );
+                };
+                let plan = explain_pin(conn, &routes);
+                seek(&plan, "scope", "INDEX", "(blob_id=? AND source_scope=?)");
+                seek(
+                    &plan,
+                    "route",
+                    "resolution_paths_forward",
+                    "(blob_id=? AND start_node=?)",
+                );
+                seek(&plan, "token", "PRIMARY KEY", "(blob_id=? AND local_key=?)");
+                assert!(
+                    !plan.iter().any(|s| s.contains("BLOOM")),
+                    "{label}: {plan:?}"
+                );
+                seek(
+                    &explain_pin(conn, &external),
+                    "binding",
+                    "resolution_paths_reverse",
+                    "(blob_id=? AND end_node=?)",
+                );
+                let mut nested_scopes = pinned("rust_point_scopes");
+                nested_scopes.params = vec![
+                    rusqlite::types::Value::Integer(1),
+                    rusqlite::types::Value::Integer(20),
+                ];
+                for query in [&scopes, &nested_scopes] {
+                    let plan = explain_pin(conn, query);
+                    seek(
+                        &plan,
+                        "import_declaration",
+                        "COVERING INDEX source_imports_declaration_range",
+                        "(blob_id=? AND declaration_start_byte>? AND declaration_start_byte<?)",
+                    );
+                    seek(
+                        &plan,
+                        "target",
+                        "idx_rust_import_targets_source_import",
+                        "(blob_id=? AND source_import_id=?)",
+                    );
+                    seek(
+                        &plan,
+                        "context",
+                        "PRIMARY KEY",
+                        "(blob_id=? AND declaration_occurrence_id=?)",
+                    );
+                }
+
+                // The two conditional contexts for scope 10 contribute only one route.
+                let rows = conn
+                    .prepare(&routes.sql)
+                    .unwrap()
+                    .query_map([1], |row| {
+                        Ok([
+                            row.get::<_, i64>(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows, [[10, 7, 1, 5, 42]], "{label}");
+
+                // Named open binding, star, closed tail, root start, missing, wrong namespace.
+                let mut stmt = conn.prepare(&external.sql).unwrap();
+                for (key, ns, hit) in [
+                    (7, 3, true),
+                    (8, 3, false),
+                    (9, 3, false),
+                    (10, 3, false),
+                    (11, 3, false),
+                    (7, 4, false),
+                ] {
+                    assert_eq!(
+                        stmt.exists([1, key, ns]).unwrap(),
+                        hit,
+                        "{label} key={key} ns={ns}"
+                    );
+                }
+                let mut stmt = conn.prepare(&scopes.sql).unwrap();
+                for scope in [10, 20, 30] {
+                    let rows = stmt
+                        .query_map([1, scope], |r| r.get::<_, i32>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert_eq!(rows, [scope], "{label} scope={scope}");
+                }
+            }
+            conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, previous)
+                .unwrap();
+        }
+
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            seed(&conn);
+            state.install(&conn);
+            check(&conn, &state.to_string());
+        }
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        seed(&conn);
+        PlannerStatisticsState::Representative.install(&conn);
+        let scope_index: String = conn
+            .query_row(
+                "SELECT idx.name FROM pragma_index_list('resolution_node_catalog') idx
+                 WHERE idx.\"unique\"=1 AND (SELECT group_concat(name,',' ORDER BY seqno)
+                   FROM pragma_index_info(idx.name))='blob_id,source_scope'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Replace fixture samples and estimates for just these tables with the observed
+        // searchtools_service skew. STAT4 would otherwise override the STAT1 estimates.
+        conn.execute_batch(
+            "DELETE FROM sqlite_stat4 WHERE tbl IN
+             ('resolution_node_catalog','resolution_paths','source_imports','rust_import_targets');
+             DELETE FROM sqlite_stat1 WHERE tbl IN
+             ('resolution_node_catalog','resolution_paths','source_imports','rust_import_targets');
+             INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+               ('resolution_node_catalog','resolution_node_catalog','191131 1001 1'),
+               ('resolution_paths','resolution_paths','119410 1001 1'),
+               ('resolution_paths','resolution_paths_forward','119410 1001 1001 1 1 1 1'),
+               ('resolution_paths','resolution_paths_reverse','119410 1001 1001 1001 1 1 1'),
+               ('source_imports','source_imports','507 507 1'),
+               ('source_imports','source_imports_declaration_range','507 507 3 3'),
+               ('source_imports','idx_source_imports_declaration','507 507 3'),
+               ('source_imports','idx_source_imports_dynamic_include_blob','0 0 0'),
+               ('source_imports','idx_source_imports_identifier','485 2 2 1'),
+               ('rust_import_targets','rust_import_targets','507 507 1'),
+               ('rust_import_targets','idx_rust_import_targets_bound','507 2'),
+               ('rust_import_targets','idx_rust_import_targets_imported_name','0 0 0 0'),
+               ('rust_import_targets','idx_rust_import_targets_module','507 7'),
+               ('rust_import_targets','idx_rust_import_targets_source_import','507 507 1 1'),
+               ('rust_import_targets','idx_rust_import_targets_unresolved_legacy_alias','0 0 0'),
+               ('rust_import_targets','idx_rust_import_targets_unresolved_source_alias',
+                '485 485 1 1');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sqlite_stat1(tbl,idx,stat)
+             VALUES('resolution_node_catalog',?1,'191131 1001 1001')",
+            [scope_index],
+        )
+        .unwrap();
+        conn.execute_batch("ANALYZE sqlite_schema").unwrap();
+        check(&conn, "searchtools_service");
     }
 
     #[cfg(test)]

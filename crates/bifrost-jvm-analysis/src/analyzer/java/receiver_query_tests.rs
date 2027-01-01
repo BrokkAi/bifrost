@@ -275,6 +275,63 @@ void caller() {
     }
 
     #[test]
+    #[hardwon("#23688: a Java member miss charged the same hierarchy again during coverage")]
+    fn java_member_miss_charges_each_owner_once() {
+        use crate::analyzer::JavaAnalyzer;
+        use crate::inline_project::InlineTestProject;
+
+        let source = "class Base {} class Use extends Base { void f() { missing(); } }";
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Use.java", source)
+            .build();
+        let file = project.file("Use.java");
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let definitions = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let tree = parse_tree_for_language(&file, Language::Java, source).unwrap();
+        let start = source.find("missing").unwrap();
+        let node =
+            smallest_named_node_covering(tree.root_node(), start, start + "missing".len()).unwrap();
+        let input = JavaReceiverResolutionInput {
+            source,
+            tree: &tree,
+            line_starts: &compute_line_starts(source),
+        };
+        let resolve = |max_summary_expansions| {
+            java_definition_at(
+                &java,
+                &definitions,
+                &file,
+                input,
+                node,
+                ReceiverAnalysisBudget {
+                    max_summary_expansions,
+                    ..ReceiverAnalysisBudget::default()
+                },
+                None,
+            )
+        };
+        // Six other summary steps plus Use and Base. The coverage and
+        // shadowing walks revisit both owners after member lookup.
+        let result = resolve(8);
+        assert!(
+            matches!(
+                &result,
+                BoundedResolution::Complete { value, work }
+                    if value.status == DefinitionLookupStatus::NoDefinition
+                        && work.summary_expansions == 8
+            ),
+            "{result:?}"
+        );
+        assert!(matches!(
+            resolve(7),
+            BoundedResolution::Exceeded {
+                limit: ReceiverBudgetLimit::SummaryExpansions,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn java_compatibility_resolution_bounds_deep_hierarchy_and_precancellation() {
         let mut source = String::from("class Root { void target() {} }\n");
         for level in 1..=12 {

@@ -8,6 +8,14 @@ use crate::resolution::go_static_members::{
     GoStaticTypeMember, go_member_membership,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GoReceiverEligibility {
+    NotApplicable,
+    Eligible,
+    Rejected,
+    Unknown,
+}
+
 // Fixed-point re-entry may ask for the same package membership before a
 // receiver slot closes. Retain only immutable input rows, with both identity
 // and total-row caps, and drop them with this selected operation's read session.
@@ -223,30 +231,67 @@ impl FactReadSession<'_> {
         Ok(true)
     }
 
-    pub(super) fn go_receiver_eligible(
+    pub(super) fn go_receiver_eligibility(
         &self,
         target: SemanticId,
         value: ResolutionSlotValue,
-    ) -> bool {
+    ) -> GoReceiverEligibility {
+        use super::super::fact_source::GoMemberDeclaration;
+        use GoReceiverEligibility::*;
+
         // The method set of *I is empty when I is an interface, even for
         // addressable runtime operands. No implicit dereference applies here.
         if matches!(
             self.go_member_declarations.get(&value.ty().identity()),
             Some(Some(declaration)) if matches!(declaration.kind, GoMemberDeclarationKind::Interface { .. })
         ) {
-            return value.ty().indirection() == 0;
+            return if value.ty().indirection() == 0 {
+                Eligible
+            } else {
+                Rejected
+            };
         }
-        // Addressable values permit the implicit address operation. A pointer
-        // value already has the receiver required by the method, including
-        // when reached through an embedded pointer in a non-addressable root.
-        // Unknown metadata retains the existing applicability incompleteness.
-        self.go_method_receiver(target) != Some(true)
-            || match value {
-                ResolutionSlotValue::TypeObject(ty, _) => ty.indirection() == 1,
+        let Some(Some(GoMemberDeclaration {
+            kind: GoMemberDeclarationKind::Method { pointer_receiver },
+            ..
+        })) = self.go_member_declarations.get(&target)
+        else {
+            return NotApplicable;
+        };
+        match pointer_receiver {
+            None => Unknown,
+            Some(false) => Eligible,
+            // Addressable runtime values permit implicit address-taking.
+            // Embedded pointers already have the required receiver.
+            Some(true) => match value {
+                ResolutionSlotValue::TypeObject(ty, _) if ty.indirection() == 1 => Eligible,
                 ResolutionSlotValue::Runtime {
                     ty, addressable, ..
-                } => ty.indirection() == 1 || addressable,
+                } if ty.indirection() == 1 || addressable => Eligible,
+                _ => Rejected,
+            },
+        }
+    }
+
+    pub(super) fn go_receiver_lookup_gap(
+        &self,
+        target: SemanticId,
+        value: ResolutionSlotValue,
+    ) -> Option<brokk_bifrost_store_api::resolution::FrozenLabel> {
+        use brokk_bifrost_store_api::resolution::FrozenLabel;
+        match self.go_receiver_eligibility(target, value) {
+            GoReceiverEligibility::Rejected => {
+                Some(FrozenLabel::GoPointerMethodRequiresAddressableReceiver)
             }
+            // Model lookup already reports unavailable receiver metadata and
+            // retains the candidate for navigation.
+            GoReceiverEligibility::Unknown if !self.go_model_members.contains_key(&target) => {
+                Some(FrozenLabel::GoUnresolvedCallableReceiverType)
+            }
+            GoReceiverEligibility::Eligible
+            | GoReceiverEligibility::NotApplicable
+            | GoReceiverEligibility::Unknown => None,
+        }
     }
 
     pub(super) fn go_method_receiver(&self, target: SemanticId) -> Option<bool> {
@@ -515,7 +560,10 @@ impl FactEvaluation<'_, '_> {
                     && receiver.values.iter().all(|&value| {
                         self.session
                             .receiver_indirection_supported(candidate, value)
-                            && self.session.go_receiver_eligible(candidate, value)
+                            && matches!(
+                                self.session.go_receiver_eligibility(candidate, value),
+                                GoReceiverEligibility::Eligible
+                            )
                     })
             });
             if !proven {
@@ -576,7 +624,10 @@ impl FactEvaluation<'_, '_> {
                 && values.iter().all(|&value| {
                     self.session
                         .receiver_indirection_supported(candidate, value)
-                        && self.session.go_receiver_eligible(candidate, value)
+                        && matches!(
+                            self.session.go_receiver_eligibility(candidate, value),
+                            GoReceiverEligibility::Eligible
+                        )
                 })
             {
                 return Ok(Some(ResolutionCompletion::Complete));
@@ -1706,7 +1757,36 @@ impl FactEvaluation<'_, '_> {
                 selected.retain(|member| answer.targets().contains(&member.target));
                 completion = answer.completion().clone();
             }
-            for member in &selected {
+            // A collision can exclude a method only if every witness has
+            // known receiver semantics at the first matching depth.
+            let methods = selected
+                .iter()
+                .filter(|member| member.kind == ResolutionMemberKind::Method)
+                .map(|member| member.target)
+                .collect::<Vec<_>>();
+            if !self.session.ensure_go_member_declarations(&methods)? {
+                self.cancellation_observed = true;
+                return Ok(GoMemberSearchPreparation::Missing);
+            }
+            for member in &mut selected {
+                if member.kind == ResolutionMemberKind::Method
+                    && self
+                        .session
+                        .go_receiver_eligibility(member.target, member.value)
+                        == GoReceiverEligibility::Unknown
+                    && !self.session.go_model_members.contains_key(&member.target)
+                {
+                    let gap = incomplete(canonical_service_reason(
+                        self.session,
+                        &*self.hierarchy,
+                        brokk_bifrost_store_api::resolution::FrozenLabel::GoUnresolvedCallableReceiverType,
+                        &[
+                            CanonicalIdentityPart::identity(reference),
+                            CanonicalIdentityPart::identity(member.target),
+                        ],
+                    )?);
+                    member.completion = member.completion.combine(&gap);
+                }
                 completion = completion.combine(&member.completion);
             }
             if selected.len() > 1 {
@@ -1736,14 +1816,6 @@ impl FactEvaluation<'_, '_> {
                 }));
             }
             if let Some(member) = selected.pop() {
-                if member.kind == ResolutionMemberKind::Method
-                    && !self
-                        .session
-                        .ensure_go_member_declarations(&[member.target])?
-                {
-                    self.cancellation_observed = true;
-                    return Ok(GoMemberSearchPreparation::Missing);
-                }
                 // A field still shadows deeper methods, but selecting a field
                 // on a type does not form a Go method expression.
                 if matches!(receiver, ResolutionSlotValue::TypeObject(_, _))
@@ -1783,17 +1855,31 @@ impl FactEvaluation<'_, '_> {
                         completion,
                     }));
                 }
-                if member.kind == ResolutionMemberKind::Method
-                    && !self
-                        .session
-                        .go_receiver_eligible(member.target, member.value)
-                {
-                    // Static membership distinguishes a language exclusion from
-                    // an open promotion frontier. Keep inherited gaps separate;
-                    // ordinary selector consumers retain completion unchanged.
-                    let search_completion = completion.clone();
-                    completion = completion.combine(&ResolutionCompletion::incomplete([
-                        ResolutionIncompleteReason::UnsupportedSemantic(canonical_service_reason(
+                let eligibility = if member.kind == ResolutionMemberKind::Method {
+                    self.session
+                        .go_receiver_eligibility(member.target, member.value)
+                } else {
+                    GoReceiverEligibility::NotApplicable
+                };
+                let members = match eligibility {
+                    GoReceiverEligibility::Unknown => {
+                        // Keep only modeled navigation candidates. An unknown
+                        // source method still shadows any deeper declaration.
+                        if self.session.go_model_members.contains_key(&member.target) {
+                            vec![member]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    GoReceiverEligibility::Eligible | GoReceiverEligibility::NotApplicable => {
+                        vec![member]
+                    }
+                    GoReceiverEligibility::Rejected => {
+                        // Static membership distinguishes a language exclusion from
+                        // an open promotion frontier. Keep inherited gaps separate;
+                        // ordinary selector consumers retain completion unchanged.
+                        let search_completion = completion.clone();
+                        completion = completion.combine(&incomplete(canonical_service_reason(
                             self.session,
                             &*self.hierarchy,
                             brokk_bifrost_store_api::resolution::FrozenLabel::GoPointerMethodRequiresAddressableReceiver,
@@ -1801,24 +1887,24 @@ impl FactEvaluation<'_, '_> {
                                 CanonicalIdentityPart::identity(reference),
                                 CanonicalIdentityPart::identity(member.target),
                             ],
-                        )?),
-                    ]));
-                    return Ok(GoMemberSearchPreparation::Ready(GoMemberSearch {
-                        members: Vec::new(),
-                        search_completion,
-                        receiver_is_interface,
-                        certified_collision: false,
-                        rejected: vec![GoRejectedMember {
-                            cause: GoMemberRejectionCause::ReceiverNotAddressable,
-                            target: member.target,
-                            kind: member.kind,
-                            owners: member.owners,
-                        }],
-                        completion,
-                    }));
-                }
+                        )?));
+                        return Ok(GoMemberSearchPreparation::Ready(GoMemberSearch {
+                            members: Vec::new(),
+                            search_completion,
+                            receiver_is_interface,
+                            certified_collision: false,
+                            rejected: vec![GoRejectedMember {
+                                cause: GoMemberRejectionCause::ReceiverNotAddressable,
+                                target: member.target,
+                                kind: member.kind,
+                                owners: member.owners,
+                            }],
+                            completion,
+                        }));
+                    }
+                };
                 return Ok(GoMemberSearchPreparation::Ready(GoMemberSearch {
-                    members: vec![member],
+                    members,
                     rejected: Vec::new(),
                     search_completion: completion.clone(),
                     receiver_is_interface,

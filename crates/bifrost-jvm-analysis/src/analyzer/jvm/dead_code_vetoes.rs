@@ -33,6 +33,7 @@ use brokk_bifrost_jvm::java::declarations::{
     callable_arity_for_parameters, extract_raw_supertypes, java_record_components,
 };
 use brokk_bifrost_jvm::java::graph::extractor::{admit_selected_source, java_usage_terminal};
+use brokk_bifrost_jvm::java::graph::resolver::is_declaration_name;
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, parse_import_info};
 use brokk_bifrost_jvm::kotlin::declarations::kotlin_has_modifier;
 use brokk_bifrost_jvm::kotlin::imports::kotlin_import_info_from_node;
@@ -132,6 +133,23 @@ fn workspace_budget(analyzer: &dyn IAnalyzer) -> Option<&RetentionBudget> {
                 .map(|a| a.tree_sitter_analyzer().analyzer_store())
         })
         .map(|store| store.retention_budget())
+}
+
+// The Java scanner rejects a variable's own name as a field read. Its
+// generic name-field check also matches calls and annotation names, and
+// method declarations can be override hits. Exclude only these two binding
+// positions, never the initializer or a parameter (including varargs).
+fn java_variable_binding(node: tree_sitter::Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "variable_declarator"
+            && is_declaration_name(node)
+            && parent.parent().is_some_and(|declaration| {
+                matches!(
+                    declaration.kind(),
+                    "field_declaration" | "local_variable_declaration"
+                )
+            })
+    })
 }
 
 fn demand_digest<'a>(
@@ -407,6 +425,7 @@ pub(crate) fn coverage(
                     |node, names| {
                         if let Some(name) = java_usage_terminal(node, source)
                             && wanted_reach.contains_key(name)
+                            && !java_variable_binding(node)
                             && local.insert(name)
                         {
                             names.push((name.to_owned(), node.start_position().row + 1));
@@ -2934,6 +2953,68 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#23463: unrelated Java field and local declarations exhausted name reach")]
+    fn declaration_noise_does_not_spend_the_file_cap() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "api/Api.java",
+                "package api; public class Api { public int count; }",
+            )
+            .file("a/A.java", "package a; class A { int count; }")
+            .file(
+                "b/B.java",
+                "package b; class B { void f() { int count = 0; } }",
+            )
+            .file("c/C.java", "package c; class C { int count, other; }")
+            .file(
+                "d/D.java",
+                "package d; class D { int count = new api.Api().count; }",
+            )
+            .file(
+                "e/E.java",
+                "package e; public class E { public int count() { return 1; } }",
+            )
+            .file("f/F.java", "package f; record F(int count) {}")
+            .file(
+                "g/G.java",
+                "package g; class G extends e.E { @Override public int count() { return 2; } }",
+            )
+            .file(
+                "h/H.java",
+                "package h; class H extends e.E { void f() { count(); } }",
+            )
+            .file(
+                "i/I.java",
+                "package i; @Ann(count = 1) class I {} @interface Ann { int count(); }",
+            )
+            .file("j/J.java", "package j; class J { J(int count) {} }")
+            // Even an invalid self-reference has a value token distinct from the binding.
+            .file("k/K.java", "package k; class K { int count = count; }")
+            .file(
+                "l/L.java",
+                "package l; class L extends api.Api { int other = count; }",
+            )
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let api = [candidate(
+            base.analyzer(),
+            &project.file("api/Api.java"),
+            "count",
+        )];
+        let id = api[0].declaration_id();
+        let expected = [
+            "d/D.java", "e/E.java", "f/F.java", "g/G.java", "h/H.java", "i/I.java", "j/J.java",
+            "k/K.java", "l/L.java",
+        ]
+        .map(|path| project.file(path));
+        let full = scan(base.analyzer(), &api, expected.len());
+        assert_eq!(*full.name_reach[&id], expected.into_iter().collect());
+        let capped = scan(base.analyzer(), &api, 2);
+        assert_eq!(capped.name_reach[&id].len(), 3);
+        assert_eq!(PARSES.get(), 0);
+    }
+
     fn candidate(analyzer: &dyn IAnalyzer, file: &ProjectFile, name: &str) -> CodeUnit {
         analyzer
             .declarations(file)
@@ -3067,7 +3148,8 @@ mod tests {
         let value = api[1].declaration_id();
         for cap in [0, 1, 2, 0] {
             let result = scan(base.analyzer(), &api, cap);
-            assert_eq!(result.name_reach[&value].len(), cap + 1);
+            // Only the two annotation uses count, even when the cap admits both.
+            assert_eq!(result.name_reach[&value].len(), (cap + 1).min(2));
             assert!(result.vetoes[&target].contains("a/A.java:1"));
             if cap == 2 {
                 assert!(result.name_reach[&value].contains(&project.file("b/B.java")));

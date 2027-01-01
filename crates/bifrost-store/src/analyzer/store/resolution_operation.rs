@@ -91,6 +91,8 @@ pub(crate) mod declaration_access;
 #[doc(hidden)]
 pub mod go_method_family;
 #[doc(hidden)]
+pub mod go_outside_build;
+#[doc(hidden)]
 pub mod go_receiver_anchor;
 #[doc(hidden)]
 pub mod go_reverse_rows;
@@ -1543,7 +1545,7 @@ pub fn rust_reference_context_sources(
     let mut modules = Vec::new();
     for context in &source_facts.rust_items.contexts {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Rust reference context projection cancelled",
             ));
         }
@@ -1630,7 +1632,7 @@ pub fn rust_reference_context_sources(
     let mut containing_modules = Vec::<ModuleRange>::new();
     for (site_index, source_occurrence) in sites {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Rust reference context projection cancelled",
             ));
         }
@@ -1759,7 +1761,7 @@ pub(crate) fn rust_declaration_context_sources(
     let mut declaring_contexts = HashMap::default();
     for context in &source_facts.rust_items.contexts {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Rust declaration context projection cancelled",
             ));
         }
@@ -1790,7 +1792,7 @@ pub(crate) fn rust_declaration_context_sources(
         )
     {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Rust declaration context projection cancelled",
             ));
         }
@@ -1805,7 +1807,7 @@ pub(crate) fn rust_declaration_context_sources(
     let mut projected = Vec::with_capacity(bridges.len());
     for &(source_site, declaration) in bridges {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Rust declaration context projection cancelled",
             ));
         }
@@ -1861,7 +1863,7 @@ pub(crate) fn rust_declaration_context_sources(
         let mut traversed = HashSet::default();
         let module = loop {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new(
+                return Err(StoreError::cancelled(
                     "Rust declaration context projection cancelled",
                 ));
             }
@@ -1895,7 +1897,7 @@ pub(crate) fn rust_declaration_context_sources(
         };
         for context in traversed {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new(
+                return Err(StoreError::cancelled(
                     "Rust declaration context projection cancelled",
                 ));
             }
@@ -2447,6 +2449,24 @@ impl SelectedResolutionOperation<'_, '_> {
     /// Unavailable selection/installation is explicit, never an empty answer.
     #[doc(hidden)]
     pub fn selected_normalized_direct_parents(
+        &self,
+        target: &CodeUnit,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+    ) -> Result<
+        BoundedResolution<
+            SelectedResolutionOperationOutcome<
+                crate::analyzer::resolution::NormalizedDirectParents,
+            >,
+        >,
+    > {
+        // A refused crosswalk step also reports cancellation when the session
+        // stopped for a store failure. Keep that failure outside legacy fallback.
+        let outcome = self.normalized_direct_parents_in_session(target, cancellation, session)?;
+        Ok(finish_bounded_operation(session, outcome))
+    }
+
+    fn normalized_direct_parents_in_session(
         &self,
         target: &CodeUnit,
         cancellation: &CancellationToken,
@@ -4454,6 +4474,7 @@ struct SelectedExternalProviderState {
 pub struct ReadySelectedResolution<'store: 'input, 'input> {
     jvm_inventory_generation: std::cell::RefCell<super::jvm_external_publication::PublicationClock>,
     includes_jvm_language: bool,
+    pub(super) includes_scala_language: bool,
     store: &'store AnalyzerStore,
     #[doc(hidden)]
     pub inventory: Rc<SelectedResolutionMountInventory<'store>>,
@@ -6784,6 +6805,8 @@ pub struct SelectedResolutionOperation<'store: 'input, 'input> {
     /// The selected Go publication per (context, source role), read once per
     /// operation because it scans the publication's gap list.
     go_context_selections: RefCell<HashMap<(i64, String), Option<go_context::GoContextSelection>>>,
+    /// Selected package provenance and participation of its source mounts.
+    go_candidate_builds: RefCell<go_context::GoCandidateBuilds>,
     /// Import bindings and selected import rows of the Go files this operation
     /// prepares, read one statement per batch of files and dropped with it.
     #[doc(hidden)]
@@ -6793,9 +6816,8 @@ pub struct SelectedResolutionOperation<'store: 'input, 'input> {
     go_prepared_contexts: go_named::GoPreparedContextMemo,
     /// Provider cell deltas shared by Go preparation, closure and nested evaluation.
     go_context_registrations: RefCell<go_demand::GoContextRegistrationMemo>,
-    /// Python module initialization orders, shared by the forward operations
-    /// of this one operation.
-    python_initializations: python_demand::PythonInitializationMemo,
+    /// Python modules whose initialization walk the retention budget refused.
+    refused_python_initializations: python_demand::RefusedPythonInitializations,
     /// Declared receiver types demanded by this selected query. Keys include
     /// the exact anchor and staged selection; member names do not affect it.
     go_receiver_anchor_types_memo: RefCell<go_receiver_anchor::GoReceiverAnchorTypesMemo>,
@@ -7199,6 +7221,7 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
     /// capture and are independent of this request's discarded state.
     #[doc(hidden)]
     pub fn discard_go_request_derived_state(&mut self) {
+        *self.go_candidate_builds.get_mut() = Default::default();
         *self.go_context_selections.get_mut() = Default::default();
         *self.go_import_inputs.get_mut() = Default::default();
         self.go_prepared_contexts.clear();
@@ -7239,6 +7262,7 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
             && self.go_receiver_anchor_types_memo.borrow().is_empty()
             && self.go_point_receiver_anchor_memo.borrow().is_empty()
             && self.go_point_receiver_anchor_stats.borrow().is_none()
+            && self.go_candidate_builds.borrow().is_empty()
             && self.go_source_roles.borrow().is_empty()
             && self.ready.go_publications.borrow().is_empty()
             && self.ready.go_publication_rechecks.borrow().is_empty()
@@ -16965,12 +16989,12 @@ impl AnalyzerStore {
                             has_inactive_rust_placements: OnceCell::new(),
                             rust_overlay_root_routes: OnceCell::new(),
                             rust_rename_root_routes: OnceCell::new(),
+                            go_candidate_builds: RefCell::default(),
                             go_context_selections: RefCell::default(),
                             go_import_inputs: RefCell::default(),
                             go_prepared_contexts: go_named::GoPreparedContextMemo::default(),
                             go_context_registrations: RefCell::default(),
-                            python_initializations:
-                                python_demand::PythonInitializationMemo::default(),
+                            refused_python_initializations: RefCell::default(),
                             go_receiver_anchor_types_memo: RefCell::default(),
                             go_point_receiver_anchor_memo: RefCell::default(),
                             go_point_receiver_anchor_stats: RefCell::new(
@@ -17182,9 +17206,14 @@ impl AnalyzerStore {
                 Language::Java | Language::Kotlin | Language::Scala
             )
         });
+        let includes_scala_language = input
+            .languages
+            .iter()
+            .any(|language| language.semantic_language() == Language::Scala);
         Ok(PreparedSelectedResolution::Ready(Box::new(
             ReadySelectedResolution {
                 includes_jvm_language,
+                includes_scala_language,
                 store: self,
                 inventory: Rc::from(inventory),
                 query_preparation: Some(query_preparation),
@@ -17630,6 +17659,14 @@ impl SelectedResolutionOperation<'_, '_> {
                                     &mut resolution_metrics,
                                 )?,
                             };
+                            // A request cancelled or a session stopped while
+                            // resolving discards this answer; skip the reads that
+                            // would only finish and project it, so none runs
+                            // after the stop and none of their errors can
+                            // displace the session's terminal condition.
+                            if cancellation.is_cancelled() || session.is_stopped() {
+                                return Ok(std::ops::ControlFlow::Break(cancelled_completion()));
+                            }
                             operation.finish_java_qualified_super(reference, &mut answer)?;
                             if let Some(coverage) = &python_coverage {
                                 answer.combine_binding_completion(coverage);
@@ -17651,13 +17688,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 completion,
                             )))
                         };
-                    let resolve_plain = |outcome| match outcome {
-                        std::ops::ControlFlow::Continue(answer) => answer,
-                        std::ops::ControlFlow::Break(_) => {
-                            unreachable!("plain resolution has no demand cancellation")
-                        }
-                    };
-                    if family.is_some() {
+                    let resolved = if family.is_some() {
                         self.with_jvm_forward_operation(
                             locator.storage_language(),
                             blueprint,
@@ -17684,7 +17715,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 )? {
                                     operation.set_selected_receiver_slot_override(override_);
                                 }
-                                resolve_with_provider(operation, None, None).map(resolve_plain)
+                                resolve_with_provider(operation, None, None)
                             },
                         )?
                     } else if matches!(language_demand, NativeLanguageDemand::Go { .. }) {
@@ -17705,9 +17736,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 session,
                             },
                             artifacts.take(),
-                            |operation| {
-                                resolve_with_provider(operation, None, None).map(resolve_plain)
-                            },
+                            |operation| resolve_with_provider(operation, None, None),
                         )? {
                             std::ops::ControlFlow::Continue(answer) => answer,
                             std::ops::ControlFlow::Break(go_demand::GoForwardStop::Cancelled(
@@ -17727,7 +17756,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         }
                     } else if let NativeLanguageDemand::Python { environment } = language_demand {
                         assert_eq!(locator.storage_language(), "python");
-                        let result = match artifacts.take() {
+                        match artifacts.take() {
                             Some(artifacts) => self.with_python_forward_operation_using_artifacts(
                                 environment.summary,
                                 environment.python_version,
@@ -17753,15 +17782,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     resolve_with_provider(operation, Some(provider), None)
                                 },
                             ),
-                        }?;
-                        match result {
-                            std::ops::ControlFlow::Continue(answer) => answer,
-                            std::ops::ControlFlow::Break(completion) => {
-                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                                    completion,
-                                ));
-                            }
-                        }
+                        }?
                     } else if let Some((language, installer)) =
                         match native_demand_installer_for_reference(locator, reference) {
                             Ok(installer) => installer,
@@ -17792,7 +17813,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 ));
                             }
                         };
-                        match installer.run_point(
+                        installer.run_point(
                             prepared.as_ref(),
                             NativeDemandPointRequest {
                                 ready,
@@ -17822,14 +17843,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     )),
                                 )
                             },
-                        )? {
-                            std::ops::ControlFlow::Continue(answer) => answer,
-                            std::ops::ControlFlow::Break(completion) => {
-                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                                    completion,
-                                ));
-                            }
-                        }
+                        )?
                     } else if let Some(artifacts) = artifacts.take() {
                         blueprint.with_forward_operation_in_session_using_artifacts(
                             &observed_lexical,
@@ -17842,7 +17856,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 artifacts,
                             },
                             |operation| {
-                                resolve_with_provider(operation, None, None).map(resolve_plain)
+                                resolve_with_provider(operation, None, None)
                             },
                         )?
                     } else {
@@ -17854,9 +17868,15 @@ impl SelectedResolutionOperation<'_, '_> {
                             cancellation,
                             session,
                             |operation| {
-                                resolve_with_provider(operation, None, None).map(resolve_plain)
+                                resolve_with_provider(operation, None, None)
                             },
                         )?
+                    };
+                    match resolved {
+                        std::ops::ControlFlow::Continue(answer) => answer,
+                        std::ops::ControlFlow::Break(completion) => {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(completion));
+                        }
                     }
                 }
                 LocatedSemantic::Missing => {

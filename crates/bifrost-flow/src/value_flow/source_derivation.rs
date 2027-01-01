@@ -478,6 +478,15 @@ pub fn derive_source_normal_result(
                 .push(SourceDerivationFrontier::SolverCancelled);
             return Ok(result);
         }
+        Ok(crate::analyzer::ResolutionEnsureOutcome::NotPrepared {
+            cause,
+            missing_count,
+        }) => {
+            return Err(SourceDerivationError::Analyzer(format!(
+                "isolated source resolution was not ready: {}",
+                cause.files_message(missing_count)
+            )));
+        }
         Ok(other) => {
             return Err(SourceDerivationError::Analyzer(format!(
                 "isolated source resolution was not ready: {other:?}"

@@ -1428,10 +1428,11 @@ impl RustCargoConfiguration {
     /// flags must become a topology input again. This weaker fact never
     /// establishes the standard-root certificate itself.
     pub fn reaching_closure_flags_only_unclassified(&self, directory: &Path) -> bool {
-        let Some(view) = &self.recorded else {
-            return false;
-        };
-        if !view.complete || view.owner(directory).is_none() {
+        if let Some(view) = &self.recorded {
+            if !view.complete || view.owner(directory).is_none() {
+                return false;
+            }
+        } else if !self.acquisition_complete || self.unclassified_inputs {
             return false;
         }
         self.levels(directory).iter().all(|(_, document)| {
@@ -1545,24 +1546,6 @@ impl RustCargoConfiguration {
             .collect()
     }
 
-    /// An explicit extern flag leaves primitive certification open. Include all layers
-    /// and target tables, including undecided target predicates, conservatively.
-    pub fn has_extern_rustflags(&self, directory: &Path) -> bool {
-        if let Some(view) = &self.recorded {
-            return !self.acquisition_is_complete(directory)
-                || view
-                    .owner(directory)
-                    .is_none_or(|owner| owner.has_extern_flags);
-        }
-        self.levels(directory).iter().any(|(_, file)| {
-            file.build("rustflags")
-                .into_iter()
-                .chain(file.target_rustflags().map(|(_, flags)| flags))
-                .flat_map(|flags| rustflags(Some(flags.clone())))
-                .any(|flag| flag == "--extern" || flag.starts_with("--extern="))
-        })
-    }
-
     /// Collect parsed configuration files by their project-relative paths.
     /// Where one `.cargo` directory holds both files, Cargo reads the legacy
     /// `config` and ignores `config.toml`.
@@ -1655,6 +1638,21 @@ impl RustCargoConfiguration {
                     || document.value.contains_key("replace")
                     || document.value.contains_key("source")
                     || document.patch().is_some()
+            })
+    }
+
+    /// Whether a build in `directory` may take a dependency from a package that no
+    /// manifest names by path. An external layer keeps only that it may do so.
+    /// Unlike [`Self::may_override_feature_sources`], unclassified rustflags such
+    /// as `--extern` itself do not count, but any other unclassified setting does.
+    pub(crate) fn may_redirect_dependencies(&self, directory: &Path) -> bool {
+        !self.reaching_closure_flags_only_unclassified(directory)
+            || self.unresolved_external_patch_sources(directory)
+            || self.levels(directory).iter().any(|(_, document)| {
+                !document.includes_resolved
+                    || ["paths", "source", "patch", "replace"]
+                        .iter()
+                        .any(|key| document.value.contains_key(*key))
             })
     }
 

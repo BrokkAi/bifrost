@@ -105,6 +105,55 @@ fn alternatives_whitespace_and_case_apply_to_file_and_line_search() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13361: a malformed file_path glob silently searched every workspace file"
+)]
+fn search_distinguishes_invalid_globs_from_blank_filters() {
+    use brokk_bifrost_analysis::{AnalyzerConfig, inline_project::InlineTestProject};
+
+    let project = InlineTestProject::new()
+        .file("src/a.py", "needle")
+        .file("other/a.py", "needle")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let run = |path: &str| {
+        search_file_contents(
+            workspace.analyzer(),
+            SearchFileContentsParams {
+                patterns: vec!["needle".into()],
+                file_path: Some(path.into()),
+                context_lines: 0,
+                case_insensitive: false,
+            },
+        )
+    };
+    for path in ["", "   "] {
+        let result = run(path);
+        assert_eq!(result.matches.len(), 2, "{result:?}");
+        assert!(result.unmatched_paths.is_empty());
+    }
+    for path in ["src/*.py", "src/a.py"] {
+        let result = run(path);
+        assert_eq!(result.matches.len(), 1, "{result:?}");
+        assert_eq!(result.matches[0].path, "src/a.py");
+    }
+    let ambiguous = run("a.py");
+    assert!(ambiguous.matches.is_empty(), "{ambiguous:?}");
+    assert_eq!(ambiguous.ambiguous_paths[0].matches.len(), 2);
+    let missing = run("missing/*.py");
+    assert!(missing.matches.is_empty(), "{missing:?}");
+
+    let result = run("src/[x");
+    assert!(
+        result.matches.is_empty(),
+        "invalid: {result:?}, unmatched valid glob: {missing:?}"
+    );
+    assert_eq!(result.unmatched_paths, ["src/[x"]);
+    assert!(result.incomplete_reasons.is_empty());
+    assert!(!result.truncated);
+}
+
+#[test]
 fn context_limit_preserves_twenty_preceding_lines() {
     let text = (1..=20)
         .map(|n| format!("line {n}"))

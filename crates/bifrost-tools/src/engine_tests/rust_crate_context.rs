@@ -6709,6 +6709,27 @@ mod tests {
         caret_file: &str,
         path: &str,
     ) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome {
+        let source = files
+            .iter()
+            .find(|(name, _)| *name == caret_file)
+            .map(|(_, contents)| *contents)
+            .expect("caret file");
+        let member = path
+            .rsplit(['.', ':'])
+            .next()
+            .expect("a qualified path has a member");
+        let at = source.find(path).expect("the fixture spells the path")
+            + path.rfind(member).expect("member position");
+        outcome_at_bytes(files, caret_file, at, at + member.len())
+    }
+
+    /// The point answer for the identifier at `start..end` of `caret_file`.
+    fn outcome_at_bytes(
+        files: &[(&str, &str)],
+        caret_file: &str,
+        start: usize,
+        end: usize,
+    ) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome {
         use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
 
         use brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_batch_with_source;
@@ -6724,12 +6745,6 @@ mod tests {
             .find(|(name, _)| *name == caret_file)
             .map(|(_, contents)| *contents)
             .expect("caret file");
-        let member = path
-            .rsplit(['.', ':'])
-            .next()
-            .expect("a qualified path has a member");
-        let at = source.find(path).expect("the fixture spells the path")
-            + path.rfind(member).expect("member position");
         let file = project.file(caret_file);
         resolve_definition_batch_with_source(
             workspace.analyzer(),
@@ -6737,8 +6752,8 @@ mod tests {
                 file: file.clone(),
                 line: None,
                 column: None,
-                start_byte: Some(at),
-                end_byte: Some(at + member.len()),
+                start_byte: Some(start),
+                end_byte: Some(end),
             }],
             file,
             std::sync::Arc::<str>::from(source),
@@ -7977,6 +7992,14 @@ mod tests {
                     ],
                     "rust_point_block_local_trait_scope" => vec![int(0), int(0), int(0), int(0)],
                     "rust_point_other_block_local_trait_method" => vec![int(0), int(0), int(0)],
+                    "rust_point_implemented_traits_declaring" => vec![
+                        int(target_blob),
+                        int(target_site),
+                        text("method"),
+                        Value::Blob(rust_unit_summary_derivation_identity().to_vec()),
+                        text("src/inner.rs"),
+                    ],
+                    "rust_point_undecided_import_in_scope" => vec![int(0), int(0)],
                     "rust_point_trait_impl_member_at" => vec![
                         int(0),
                         int(0),
@@ -8071,6 +8094,24 @@ mod tests {
                         );
                     }
                     eprintln!("{state:?} {}: {plan:?}", pin.name);
+                    if matches!(
+                        pin.name.as_str(),
+                        "rust_point_implemented_traits_declaring"
+                            | "rust_point_undecided_import_in_scope"
+                    ) {
+                        // The recursive set of trait names is read whole, and
+                        // its answers are made distinct.
+                        assert!(
+                            plan.iter().all(|step| {
+                                !step.contains("AUTOMATIC")
+                                    && (!step.starts_with("SCAN ") || step == "SCAN names")
+                                    && (!step.contains("TEMP B-TREE")
+                                        || pin.name == "rust_point_implemented_traits_declaring")
+                            }),
+                            "{state:?}: {} must seek every stored table: {plan:?}",
+                            pin.name
+                        );
+                    }
                     if pin.name == "rust_point_external_binding" {
                         assert!(
                             plan.iter().any(|step| {
@@ -8111,6 +8152,22 @@ mod tests {
                         );
                     }
                     if pin.name == "rust_point_imported_macro_definition" {
+                        let count = |seek: &str| plan.iter().filter(|s| s.contains(seek)).count();
+                        assert_eq!(
+                            count("SEARCH target USING PRIMARY KEY (blob_id=? AND ordinal=?)"),
+                            4,
+                            "{state:?} glob arms must seek scoped ordinals: {plan:?}"
+                        );
+                        assert_eq!(
+                            count("SEARCH target USING PRIMARY KEY (blob_id=?)"),
+                            1,
+                            "{state:?} only eligibility should walk all imports: {plan:?}"
+                        );
+                        assert_eq!(
+                            count("USE TEMP B-TREE FOR ORDER BY"),
+                            3,
+                            "{state:?} two named-gap arms and one combined answer sort: {plan:?}"
+                        );
                         assert!(
                             plan.iter().any(|step| {
                                 step.contains("resolution_unit_summary_members_path (rel_path=?)")
@@ -8958,6 +9015,247 @@ mod tests {
         );
         conn.execute_batch("ROLLBACK TO ambiguous_scope; RELEASE ambiguous_scope")
             .unwrap();
+    }
+
+    #[test]
+    fn imported_macro_scoped_seeks_preserve_ordered_answers() {
+        use brokk_bifrost_store::analyzer::store::{
+            ensure_revisioned_workspace_views, fill_selected_rust_units,
+            planner_statistics::pinned_plans::prepare_pin_context,
+            resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL,
+            rust_crates::register_point_export_functions, sealed_families::Fixture,
+        };
+
+        let _statistics = crate::engine_tests::StatisticsDisabled::new();
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='routes'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "mod shared;")
+            .file("src/main.rs", "mod shared; fn main() {}")
+            .file(
+                "src/shared.rs",
+                r#"
+                mod a { macro_rules! foo { () => { 1 } } pub(crate) use foo; }
+                mod b { macro_rules! foo { () => { 2 } } pub(crate) use foo; }
+                use a::foo;
+                fn named() { foo!(); }
+                mod private { use super::*; fn probe() { foo!(); } }
+                mod competing { use super::a::*; use super::b::*; fn probe() { foo!(); } }
+                mod sibling { use super::b::*; fn probe() { foo!(); } }
+                mod nested {
+                    use super::a::*;
+                    fn probe() {
+                        foo!();
+                        { use super::b::foo; foo!(); }
+                        foo!();
+                    }
+                }
+            "#,
+            )
+            .build();
+        let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
+        let conn = store.conn.lock().unwrap();
+        ensure_revisioned_workspace_views(&conn).unwrap();
+        prepare_pin_context(&conn);
+        register_point_export_functions(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO selected_workspace_revisions
+             SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'",
+        )
+        .unwrap();
+        fill_selected_rust_units(&conn).unwrap();
+        let path = "src/shared.rs";
+        let (blob, placements): (i64, i64) = conn
+            .query_row(
+                "SELECT blob_id,count(DISTINCT crate_key) FROM selected_rust_placement_sources
+             WHERE rel_path=?1 GROUP BY blob_id",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(placements >= 2);
+        conn.execute(
+            "INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,
+             semantic_language,persisted_relative_path) VALUES(0,?1,'rust','rust',?2)",
+            rusqlite::params![blob, path],
+        )
+        .unwrap();
+        conn.execute_batch(SELECTED_MODULE_PLACEMENTS_FILL_SQL)
+            .unwrap();
+        let starts = conn
+            .prepare(
+                "SELECT start_byte FROM source_rust_macro_invocations
+             WHERE blob_id=?1 AND macro_name='foo' ORDER BY start_byte",
+            )
+            .unwrap()
+            .query_map([blob], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(starts.len(), 7);
+
+        // Differential control: enumerate unfiltered targets and test membership by EXISTS,
+        // retaining the original compound ORDER BY. Share the unchanged binding proofs.
+        let sql = SELECT_IMPORTED_MACRO_DEFINITION;
+        let control = sql
+            .lines()
+            .filter(|line| !line.contains("CROSS JOIN scoped_imports AS scoped"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                "eligible AS source ON +source",
+                "source_rust_import_targets AS source ON source",
+            )
+            .replace(
+                "source.ordinal=+scoped.ordinal",
+                "EXISTS(SELECT 1 FROM scoped_imports AS scoped
+                      WHERE +scoped.blob_id=source.blob_id AND +scoped.ordinal=source.ordinal)",
+            )
+            .replace("), answers AS MATERIALIZED (", ")")
+            .replace(")\nSELECT * FROM answers\nORDER BY", "ORDER BY");
+        let compare = |position| {
+            let run = |query: &str| {
+                let mut stmt = conn.prepare(query).unwrap();
+                let rows = stmt
+                    .query_map(rusqlite::params![path, position, "foo"], |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                (rows, stmt.get_status(rusqlite::StatementStatus::Sort))
+            };
+            let (rows, sorts) = run(sql);
+            let (expected, prior_sorts) = run(&control);
+            assert_eq!(rows, expected, "position {position}");
+            assert!(
+                sorts <= 5 && sorts < prior_sorts,
+                "{sorts} vs {prior_sorts}"
+            );
+            rows
+        };
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let rows = starts.iter().copied().map(compare).collect::<Vec<_>>();
+            assert!(
+                rows[0].iter().any(|r| r.1.is_some() && r.3 == 0),
+                "{state}: {rows:?}"
+            );
+            assert!(
+                rows[1].iter().any(|r| r.1.is_some() && r.3 == 1),
+                "{state}: {rows:?}"
+            );
+            assert!(!rows[2].is_empty(), "{state}: {rows:?}");
+            assert_ne!(rows[3], rows[4], "{state}: {rows:?}");
+            assert_eq!(rows[4], rows[6], "{state}: {rows:?}");
+            assert_ne!(rows[4], rows[5], "{state}: {rows:?}");
+        }
+
+        let _fixture = Fixture::new(&conn);
+        // A local named import applies exactly at its start and ceases at its end.
+        let local = starts[5];
+        for (start, end) in [(local, local + 1), (local - 1, local)] {
+            conn.execute_batch("SAVEPOINT endpoints").unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE source_rust_import_contexts
+                     SET local_scope_start_byte=?2, local_scope_end_byte=?3
+                     WHERE blob_id=?1 AND local_scope_start_byte<=?4 AND ?4<local_scope_end_byte",
+                    rusqlite::params![blob, start, end, local],
+                )
+                .unwrap(),
+                1
+            );
+            let rows = compare(local);
+            assert_eq!(
+                rows.iter().any(|row| row.2 == 1 && row.3 == 0),
+                local == start,
+                "{rows:?}"
+            );
+            conn.execute_batch("ROLLBACK TO endpoints; RELEASE endpoints")
+                .unwrap();
+        }
+
+        // Lose both joined facts on a named import. The NULL/NULL row can block any rank.
+        conn.execute_batch("SAVEPOINT missing").unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE rust_import_targets SET bound_name=NULL,
+             source_import_id=999999,source_context_occurrence_id=999999
+             WHERE blob_id=?1 AND ordinal=(SELECT min(ordinal) FROM source_rust_import_targets
+              WHERE blob_id=?1 AND bound_name='foo' AND owner_module='')",
+                [blob],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(compare(starts[0]).first(), Some(&(None, None, 0, 0)));
+        conn.execute_batch("ROLLBACK TO missing; RELEASE missing")
+            .unwrap();
+    }
+
+    #[test]
+    fn placement_terminal_node_seeks_digest_with_skewed_statistics() {
+        use brokk_bifrost_store::analyzer::store::{AnalyzerStore, sealed_families::Fixture};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = Fixture::new(&conn);
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest)
+             VALUES(1,7,zeroblob(32)),(2,8,zeroblob(32))",
+        )
+        .unwrap();
+        let digest = "00".repeat(32);
+        let batch =
+            format!(r#"[[2,1,2,"{digest}"],[4,3,1,"01"],[2,1,1,"{digest}"],[2,1,2,"{digest}"]]"#);
+        let mut pin = pinned("rust_point_placement_terminal_node");
+        pin.params = vec![Value::Text(batch.clone())];
+        let verify = |label: &str| {
+            let plan = explain_pin(&conn, &pin);
+            assert!(
+                plan.iter().any(|s| s.contains("SEARCH node USING")
+                    && s.contains("(blob_id=? AND identity_digest=?)")),
+                "{label}: {plan:?}"
+            );
+            let keys = conn
+                .prepare(&pin.sql)
+                .unwrap()
+                .query_map([&batch], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(keys, [(2, 1, 8), (2, 1, 7), (2, 1, 8)], "{label}");
+        };
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            verify(&state.to_string());
+        }
+        conn.execute_batch(
+            "DELETE FROM sqlite_stat1 WHERE tbl='resolution_node_catalog';
+             INSERT INTO sqlite_stat1 SELECT 'resolution_node_catalog',name,'633359 1001 1001'
+             FROM pragma_index_list('resolution_node_catalog') WHERE origin='u';
+             ANALYZE sqlite_schema",
+        )
+        .unwrap();
+        verify("skewed");
     }
 
     #[test]
@@ -9826,6 +10124,427 @@ mod tests {
         )
     }
 
+    /// The crate-edition-2021 point answer for the identifier that follows the
+    /// `@` marker of `marked`; the marker is not part of the source.
+    fn marked_prelude_outcome(
+        marked: &str,
+    ) -> brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome {
+        let (lib, start, end) = marked_identifier(marked);
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        outcome_at_bytes(
+            &[("Cargo.toml", manifest), ("src/lib.rs", lib.as_str())],
+            "src/lib.rs",
+            start,
+            end,
+        )
+    }
+
+    fn marked_identifier(marked: &str) -> (String, usize, usize) {
+        let start = marked.find('@').expect("the fixture marks its identifier");
+        let lib = marked.replacen('@', "", 1);
+        let end = start
+            + lib[start..]
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .expect("an identifier ends before the end of the file");
+        (lib, start, end)
+    }
+
+    /// Whether the resolver proved that the name reaches the std prelude: every
+    /// incomplete reason is a boundary with `StdPrelude` provenance.
+    fn reaches_std_prelude(
+        outcome: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome,
+    ) -> bool {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason, RustOpenBoundaryKind,
+        };
+        outcome
+            .incomplete_evidence
+            .as_ref()
+            .is_some_and(|evidence| {
+                matches!(&evidence.completion, ResolutionCompletion::Incomplete(reasons)
+                if !reasons.is_empty() && reasons.iter().all(|reason| matches!(
+                    reason,
+                    ResolutionIncompleteReason::OpenBoundary {
+                        provenance: Some(provenance), ..
+                    } if provenance.kind == RustOpenBoundaryKind::StdPrelude
+                )))
+            })
+    }
+
+    fn has_prelude_diagnostic(
+        outcome: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome,
+    ) -> bool {
+        outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "rust_prelude_item")
+    }
+
+    #[test]
+    #[hardwon("#22607: bare names resolved to trait members instead of imports or the prelude")]
+    fn trait_members_do_not_bind_bare_names() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::{
+            NoDefinition, UnresolvableImportBoundary,
+        };
+        for (marked, expected, prelude) in [
+            (
+                "use std::future::Future; pub trait Service { type Future: @Future<Output = ()>; }",
+                UnresolvableImportBoundary,
+                false,
+            ),
+            // Future enters the prelude in edition 2024, after this fixture's edition.
+            (
+                "pub trait Service { type Future: @Future<Output = ()>; }",
+                NoDefinition,
+                false,
+            ),
+            (
+                "pub trait Msg { type Result; fn run(&self) -> @Result<Self::Result, ()>; }",
+                UnresolvableImportBoundary,
+                true,
+            ),
+            (
+                "pub trait R { fn drop(&self); fn close(&self, v: Vec<u8>) { @drop(v) } }",
+                UnresolvableImportBoundary,
+                true,
+            ),
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            assert_eq!(outcome.status, expected, "{marked}: {outcome:?}");
+            assert!(outcome.definitions.is_empty(), "{outcome:?}");
+            assert!(outcome.lexical_definition.is_none(), "{outcome:?}");
+            assert_eq!(has_prelude_diagnostic(&outcome), prelude, "{outcome:?}");
+        }
+    }
+
+    /// A binding that is nearer than the prelude wins, in its own namespace:
+    /// a parameter, a `let`, a local item, a generic parameter, a block-local
+    /// binding of an outer block, and a module's unit or tuple struct. The
+    /// prelude then contributes neither a boundary nor a diagnostic.
+    #[test]
+    #[hardwon("#22607: a local binding named like a prelude item answered with the prelude item")]
+    fn a_nearer_binding_shadows_the_prelude() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Resolved;
+        for (marked, lexical, definition) in [
+            (
+                "pub fn f(drop: fn(i32)) { @drop(1); }\n",
+                Some("Parameter"),
+                None,
+            ),
+            (
+                "pub fn f() { let drop = |_x: i32| {}; @drop(1); }\n",
+                Some("LocalVariable"),
+                None,
+            ),
+            (
+                "pub fn f() { let drop = 1; { @drop; } }\n",
+                Some("LocalVariable"),
+                None,
+            ),
+            (
+                "pub fn f() { fn drop(_x: i32) {} @drop(1); }\n",
+                Some("BlockLocalItem"),
+                None,
+            ),
+            ("pub fn f<Vec>(v: @Vec) {}\n", Some("TypeParameter"), None),
+            (
+                "struct Vec;\npub fn f(v: @Vec) {}\n",
+                None,
+                Some("demo.Vec"),
+            ),
+            (
+                "struct Some(u8);\npub fn f() { @Some(1); }\n",
+                None,
+                Some("demo.Some"),
+            ),
+            (
+                "mod m { pub fn drop(_: i32) {} } fn f() { use m::drop; @drop(1); }\n",
+                None,
+                Some("demo.m.drop"),
+            ),
+            (
+                "mod m { pub fn drop(_: i32) {} } fn f() { use m::*; @drop(1); }\n",
+                None,
+                Some("demo.m.drop"),
+            ),
+            (
+                "mod m { pub struct Vec; } fn f() { use m::Vec; let _: @Vec; }\n",
+                None,
+                Some("demo.m.Vec"),
+            ),
+            (
+                "mod m { pub struct Vec; } fn f() { use m::*; let _: @Vec; }\n",
+                None,
+                Some("demo.m.Vec"),
+            ),
+            (
+                "mod m { pub fn Some(_: i32) {} } fn f() { use m::Some; @Some(1); }\n",
+                None,
+                Some("demo.m.Some"),
+            ),
+            (
+                "mod m { pub fn Some(_: i32) {} } fn f() { use m::*; @Some(1); }\n",
+                None,
+                Some("demo.m.Some"),
+            ),
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            assert_eq!(outcome.status, Resolved, "{marked}: {outcome:?}");
+            assert!(!has_prelude_diagnostic(&outcome), "{marked}: {outcome:?}");
+            assert_eq!(
+                outcome
+                    .lexical_definition
+                    .as_ref()
+                    .map(|lexical| format!("{:?}", lexical.kind)),
+                lexical.map(str::to_owned),
+                "{marked}: {outcome:?}"
+            );
+            assert_eq!(
+                outcome
+                    .definitions
+                    .iter()
+                    .map(|unit| unit.fq_name())
+                    .collect::<Vec<_>>(),
+                definition
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{marked}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22607: the prelude hid a match arm binding named drop")]
+    fn a_match_arm_binding_is_a_candidate_for_its_body() {
+        for marked in [
+            "fn f(a: fn(i32)) { match a { drop => @drop(1) } }\n",
+            "fn f(a: fn(i32)) { match a { drop => { @drop(1) } } }\n",
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            let lexical = outcome
+                .lexical_definition
+                .as_ref()
+                .expect("match arm binder");
+            assert_eq!(
+                lexical.kind,
+                brokk_bifrost_core::analyzer::model::DeclarationKind::PatternVariable,
+                "{marked}: {outcome:?}"
+            );
+            assert!(!reaches_std_prelude(&outcome), "{marked}: {outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_path_keeps_its_imported_variant_in_the_body() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::Resolved;
+        let outcome = marked_prelude_outcome(
+            "enum E { None } use E::None; fn f(x: E) -> E { match x { None => @None } }\n",
+        );
+        assert_eq!(outcome.status, Resolved, "{outcome:?}");
+        assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.definitions[0].fq_name(), "demo.E.None");
+    }
+
+    /// A binding the name does not reach leaves the prelude in force: another
+    /// namespace (`let Vec` is a value and `Vec<u8>` a type, a brace struct has
+    /// no value constructor), or a `let` that follows the use. The answer still
+    /// names the prelude item, and only the proof that nothing nearer exists is
+    /// withheld where the producer cannot tell the cases apart.
+    #[test]
+    fn a_binding_that_does_not_reach_the_name_leaves_the_prelude() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::UnresolvableImportBoundary;
+        for (marked, proven) in [
+            ("pub fn f() { @drop(1); }\n", true),
+            ("pub fn f() { let _ = @Some(1); }\n", true),
+            // No scope binds the name, so the generated-item gap of the
+            // external derive never enters the lookup.
+            (
+                "#[derive(serde::Serialize)] pub struct S;\npub fn f() { @drop(1); }\n",
+                true,
+            ),
+            (
+                "pub fn f() { let Vec = 1; let _: @Vec<u8> = Vec::new(); }\n",
+                false,
+            ),
+            ("struct Some {}\npub fn f() { let _ = @Some(1); }\n", false),
+            ("pub fn f() { @drop(1); let drop = 1; }\n", false),
+            (
+                "fn f(x: Option<Option<u8>>) -> Option<u8> { match x { Some(None) => @None, _ => None } }\n",
+                false,
+            ),
+            (
+                "fn f(x: (Option<u8>,Option<u8>)) -> Option<u8> { match x { (None,None) => @None, _ => None } }\n",
+                false,
+            ),
+            (
+                "fn f(x: Result<Option<u8>,()>) -> Option<u8> { match x { Ok(None) => @None, _ => None } }\n",
+                false,
+            ),
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            assert_eq!(
+                outcome.status, UnresolvableImportBoundary,
+                "{marked}: {outcome:?}"
+            );
+            assert!(has_prelude_diagnostic(&outcome), "{marked}: {outcome:?}");
+            assert_eq!(
+                reaches_std_prelude(&outcome),
+                proven,
+                "{marked}: {outcome:?}"
+            );
+        }
+    }
+
+    /// The std `drop` proof that guards the inert-drop analysis must not accept a
+    /// call that a nearer binding of the name answers: a user function of that
+    /// name would then be treated as `core::mem::drop` and its findings hidden.
+    #[test]
+    #[hardwon("#22607: a parameter named like a prelude function was treated as the std item")]
+    fn a_nearer_binding_is_not_the_standard_drop() {
+        for (marked, standard_drop) in [
+            ("pub fn f() { @drop(1); }\n", true),
+            // No scope binds the name, so the generated-item gap of the
+            // external derive never enters the lookup.
+            (
+                "#[derive(serde::Serialize)] pub struct S;\npub fn f() { @drop(1); }\n",
+                true,
+            ),
+            ("pub fn f(drop: fn(i32)) { @drop(1); }\n", false),
+            ("pub fn f() { let drop = |_: i32| (); @drop(1); }\n", false),
+            ("pub fn f() { fn drop(_: i32) {} @drop(1); }\n", false),
+        ] {
+            let (lib, start, end) = marked_identifier(marked);
+            assert_eq!(
+                standard_drop_call(&lib, start, end),
+                standard_drop,
+                "{marked}: {:?}",
+                marked_prelude_outcome(marked)
+            );
+        }
+    }
+
+    /// The consumer proof that a call at `start..end` (an identifier followed
+    /// by its argument list) is the std `drop`.
+    fn standard_drop_call(lib: &str, start: usize, end: usize) -> bool {
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let project = InlineTestProject::new()
+            .file("Cargo.toml", manifest)
+            .file("src/lib.rs", lib)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        let call_end = end
+            + lib[end..]
+                .find(')')
+                .expect("the fixture calls the marked name")
+            + 1;
+        let (proven, cause) = brokk_bifrost_rust_analysis::rust_call_is_standard_drop(
+            workspace.analyzer(),
+            &project.file("src/lib.rs"),
+            lib,
+            brokk_bifrost_core::analyzer::Range {
+                start_byte: start,
+                end_byte: call_end,
+                start_line: 0,
+                end_line: 0,
+            },
+        );
+        assert_eq!(cause, None);
+        proven
+    }
+
+    #[test]
+    #[hardwon("#22607: a parameter pattern shadowed an imported unit variant in the body")]
+    fn bare_names_keep_visible_paths_despite_patterns_or_members() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::{
+            Resolved, UnresolvableImportBoundary,
+        };
+        for (marked, target) in [
+            (
+                "fn None() {} fn f() { @None(); let None = 1; }",
+                "demo.None",
+            ),
+            (
+                "fn drop(_: u8) {} pub trait R { fn drop(&self); fn close(&self) { @drop(1) } }",
+                "demo.drop",
+            ),
+            (
+                "mod m { pub struct Unit; } use m::Unit as drop; fn f(drop: drop) -> drop { @drop }",
+                "demo.m.Unit",
+            ),
+            (
+                "mod m { pub const drop: i32 = 1; } use m::drop; fn f(x: Option<i32>) -> i32 { match x { Some(drop) => @drop, _ => 0 } }",
+                "demo.m.drop",
+            ),
+            (
+                "mod m { pub const drop: i32 = 1; } use m::*; fn f(x: Option<i32>) -> i32 { match x { Some(drop) => @drop, _ => 0 } }",
+                "demo.m.drop",
+            ),
+            (
+                "pub enum E { None } use E::None; pub fn f(x: E) -> E { type None = i32; match x { None => @None } }",
+                "demo.E.None",
+            ),
+            (
+                "enum E { None } use E::None; trait T { const None: i32 = 0; fn f() -> E { @None } }",
+                "demo.E.None",
+            ),
+            (
+                "pub enum E { None } use E::None; pub fn f(None: E) -> E { @None }",
+                "demo.E.None",
+            ),
+            (
+                "struct None; fn f(None: None) -> None { @None }",
+                "demo.None",
+            ),
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            assert_eq!(outcome.status, Resolved, "{outcome:?}");
+            assert!(outcome.lexical_definition.is_none(), "{outcome:?}");
+            assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
+            assert_eq!(outcome.definitions[0].fq_name(), target);
+        }
+        let parameter = marked_prelude_outcome("pub fn f(drop: fn(i32)) { println!(); @drop(1); }");
+        assert_eq!(parameter.status, Resolved, "{parameter:?}");
+        assert!(parameter.definitions.is_empty() && !has_prelude_diagnostic(&parameter));
+        assert_eq!(
+            format!(
+                "{:?}",
+                parameter.lexical_definition.expect("parameter").kind
+            ),
+            "Parameter"
+        );
+        let constant = marked_prelude_outcome(
+            "const None: i32 = 42; fn f(x: Option<i32>) -> i32 { match x { Some(None) => @None, _ => 0 } }",
+        );
+        assert_eq!(constant.status, Resolved, "{constant:?}");
+        assert_eq!(constant.definitions[0].fq_name(), "demo._module_.None");
+        let variant = marked_prelude_outcome(
+            "fn f(x: Option<Option<u8>>) -> Option<u8> { match x { Some(None) => @None, _ => None } }",
+        );
+        assert_eq!(variant.status, UnresolvableImportBoundary, "{variant:?}");
+        assert!(variant.lexical_definition.is_none() && has_prelude_diagnostic(&variant));
+        // A later pattern does not invalidate an earlier prelude answer.
+        // The two local unit structs still lack selected pattern lookup.
+        for marked in [
+            "mod m {} fn f() { use m::*; let _: Option<u8> = @None; let None = None::<u8> else { return }; }",
+            "pub enum E { None } pub fn f(x: E) -> E { struct None; match x { None => @None } }",
+            "fn g() { struct None; let None = None; @None }",
+        ] {
+            let outcome = marked_prelude_outcome(marked);
+            assert_eq!(
+                outcome.status, UnresolvableImportBoundary,
+                "{marked}: {outcome:?}"
+            );
+            assert!(
+                outcome.definitions.is_empty() && has_prelude_diagnostic(&outcome),
+                "{outcome:?}"
+            );
+            assert!(!reaches_std_prelude(&outcome), "{outcome:?}");
+            assert!(outcome.lexical_definition.is_none(), "{outcome:?}");
+        }
+    }
+
     /// An unqualified type or value name that no scope binds falls through to
     /// the crate's implicit std prelude, which Bifrost does not index: an open
     /// boundary, never a proved absence, in type, bound and value positions
@@ -9951,6 +10670,81 @@ mod tests {
         ] {
             let outcome = prelude_outcome(edition, lib, path);
             assert_eq!(outcome.status, expected, "{edition} {lib}: {outcome:?}");
+        }
+    }
+
+    /// Under `#![no_implicit_prelude]` a pattern spelled like a prelude
+    /// constructor binds a fresh variable, and rustc resolves the body's
+    /// `None` to it, also in a child file whose crate root disables the
+    /// prelude. Bifrost keeps such a pattern off the lexical route, so the
+    /// body reference is unknown, never a proved absence. An imported `None`
+    /// keeps its boundary, and a name nothing binds, which rustc rejects with
+    /// E0425, stays a complete absence.
+    #[test]
+    #[hardwon(
+        "#23125: a prelude-spelled binder under no_implicit_prelude answered a complete absence"
+    )]
+    fn a_disabled_prelude_name_a_binder_may_shadow_is_not_a_proved_absence() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::{
+            Incomplete, NoDefinition, UnresolvableImportBoundary,
+        };
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        for (lib, child, path, expected) in [
+            (
+                "#![no_implicit_prelude]\npub struct S { pub None: i32 }\npub struct T { pub v: i32 }\npub fn f(S { None }: S) -> T { T { v:None } }\n",
+                None,
+                "v:None",
+                Incomplete,
+            ),
+            (
+                "#![no_implicit_prelude]\npub mod m;\n",
+                Some("pub struct T { pub v: i32 }\npub fn f(None: i32) -> T { T { v:None } }\n"),
+                "v:None",
+                Incomplete,
+            ),
+            (
+                "#![no_implicit_prelude]\nuse ::core::option::Option::None;\npub struct T { pub v: ::core::option::Option<i32> }\npub fn f() -> T { T { v:None } }\n",
+                None,
+                "v:None",
+                UnresolvableImportBoundary,
+            ),
+            (
+                "#![no_implicit_prelude]\npub struct T { pub v: i32 }\npub fn f() -> T { T { v:None } }\n",
+                None,
+                "v:None",
+                NoDefinition,
+            ),
+            (
+                "#![no_implicit_prelude]\nmod a {}\nuse a::*;\npub struct T { pub v: i32 }\npub fn f() -> T { T { v:missing } }\n",
+                None,
+                "v:missing",
+                NoDefinition,
+            ),
+        ] {
+            let mut files = vec![("Cargo.toml", manifest), ("src/lib.rs", lib)];
+            let (caret_file, source) = match child {
+                Some(child) => {
+                    files.push(("src/m.rs", child));
+                    ("src/m.rs", child)
+                }
+                None => ("src/lib.rs", lib),
+            };
+            let outcome = qualified_member_outcome(&files, caret_file, path);
+            let member = &path[2..];
+            let reference = outcome
+                .reference
+                .as_ref()
+                .expect("the caret names a reference");
+            assert_eq!(
+                (reference.text.as_str(), reference.focus_start_byte),
+                (
+                    member,
+                    source.rfind(member).expect("the body spells the name")
+                ),
+                "{lib}: {outcome:?}"
+            );
+            assert!(outcome.definitions.is_empty(), "{lib}: {outcome:?}");
+            assert_eq!(outcome.status, expected, "{lib}: {outcome:?}");
         }
     }
 

@@ -1,5 +1,5 @@
 //! The analyzer-owned half of Rust's graph support: retained bounded indexes
-//! and the forwards `bifrost-lsp` and the SPI block reach through.
+//! and the forwards the analyzer SPI and callers reach through.
 //!
 //! Everything these methods call lives in [`brokk_bifrost_rust::graph_support`];
 //! The analyzer type and its caches are analysis-owned, while reference
@@ -182,8 +182,8 @@ impl RustAnalyzer {
         rust_usage_candidate_files(self, export_names, target)
     }
 
-    /// Reached from `bifrost-lsp`'s goto-type-definition handler, which holds a
-    /// downcast analyzer rather than this module's source trait.
+    /// Navigation helper for trait-member implementations, called through the
+    /// analyzer SPI rather than `brokk_bifrost_rust`'s source trait directly.
     pub fn rust_trait_member_implementations(
         &self,
         trait_member: &CodeUnit,
@@ -323,8 +323,8 @@ impl RustAnalyzer {
         }
     }
 
-    /// Reached from `bifrost-lsp`; see
-    /// [`Self::rust_trait_member_implementations`].
+    /// Convenience forward for
+    /// [`brokk_bifrost_rust::graph_support::is_rust_trait_declaration`].
     pub fn is_rust_trait_declaration(
         &self,
         code_unit: &CodeUnit,

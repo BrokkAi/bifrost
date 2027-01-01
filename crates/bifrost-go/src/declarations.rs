@@ -4,8 +4,9 @@ use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interne
 use brokk_bifrost_core::analyzer::go_facts::GoCallableFact;
 use brokk_bifrost_core::analyzer::model::StructuredTypeIdentityBuilder;
 use brokk_bifrost_core::analyzer::model::{
-    CodeUnitType, DispatchExtensibility, ImportInfo, ParameterMetadata, SignatureMetadata,
-    StructuredImportPath, StructuredImportPathKind, StructuredTypeIdentity, StructuredTypeName,
+    CallableArity, CodeUnitType, DispatchExtensibility, ImportInfo, ParameterMetadata,
+    SignatureMetadata, StructuredImportPath, StructuredImportPathKind, StructuredTypeIdentity,
+    StructuredTypeName,
 };
 use brokk_bifrost_core::analyzer::parsed_file::{ParsedFile, ParsedSourceFacts, SourceImportFact};
 use brokk_bifrost_core::analyzer::rust_facts::RustItemSourceFacts;
@@ -529,6 +530,22 @@ pub fn go_signature_metadata_with_identities(
         .filter(|result| result.kind() != "parameter_list");
     let receiver_type = go_method_receiver_type_node(node);
     let enrich = |metadata: SignatureMetadata| {
+        // The grammar reuses parameter lists for results, but Go does not
+        // permit variadic results. An empty result list is a valid zero.
+        let arity = go_callable_syntax_arity(node, || true).filter(|_| {
+            let GoCallableResultSyntax::Parameters(results) = go_callable_result_syntax(node)
+            else {
+                return true;
+            };
+            let mut cursor = results.walk();
+            results
+                .named_children(&mut cursor)
+                .all(|result| result.is_extra() || result.kind() == "parameter_declaration")
+        });
+        let metadata = match arity {
+            Some(arity) => metadata.with_callable_arity(arity),
+            None => metadata,
+        };
         metadata
             // Go has no static member modifier, and it states receiver binding
             // in the declaration's own shape instead: a `method_declaration`
@@ -599,48 +616,55 @@ pub fn go_signature_metadata_with_identities(
     )
 }
 
-/// One structured identity per declared result of a multi-result callable.
-///
-/// `func f() T` states its result as a bare type node and is already described
-/// by the single `return_type_identity`. `func f() (T, error)` states a
-/// `parameter_list` instead, which that single field cannot represent, so a
-/// caller asking what `b` is bound to in `b, _ := f()` previously got nothing
-/// at all. Go also spells a named or parenthesized single result this way.
-///
-/// A declaration that names several results of one type, `(a, b T)`, declares
-/// one identity per name, so the ordinals stay aligned with the call's
-/// results. A result whose type does not resolve to a structured identity
-/// stops the list rather than shifting every later ordinal onto the wrong
-/// type.
-fn go_declared_result_type_identities(node: Node<'_>, source: &str) -> Vec<StructuredTypeIdentity> {
-    let Some(result) = node
-        .child_by_field_name("result")
-        .filter(|result| result.kind() == "parameter_list")
-    else {
+/// Count value parameters only. Receivers and type parameters are separate fields.
+pub fn go_callable_syntax_arity(
+    callable: Node<'_>,
+    mut scope_step: impl FnMut() -> bool,
+) -> Option<CallableArity> {
+    if callable.has_error() || callable.is_missing() {
+        return None;
+    }
+    let parameters = callable.child_by_field_name("parameters")?;
+    let mut total = 0;
+    let mut repeated = false;
+    for parameter in go_parameter_syntax(parameters) {
+        if !scope_step() || repeated {
+            return None;
+        }
+        total += parameter.name_nodes.len().max(1);
+        repeated = parameter.variadic;
+    }
+    Some(CallableArity::new(
+        total - usize::from(repeated),
+        total,
+        repeated,
+    ))
+}
+
+/// Preserve every result slot even if its type is unknown. A bare result
+/// already has its own return text and optional identity.
+fn go_declared_result_type_identities(
+    node: Node<'_>,
+    source: &str,
+) -> Vec<Option<StructuredTypeIdentity>> {
+    let GoCallableResultSyntax::Parameters(results) = go_callable_result_syntax(node) else {
         return Vec::new();
     };
-    let mut cursor = result.walk();
+    if results.has_error() || results.is_missing() {
+        return Vec::new();
+    }
     let mut identities = Vec::new();
-    for declaration in result.named_children(&mut cursor) {
-        if !matches!(
-            declaration.kind(),
-            "parameter_declaration" | "variadic_parameter_declaration"
-        ) {
-            continue;
-        }
-        let Some(identity) = declaration
-            .child_by_field_name("type")
-            .and_then(|kind| go_structured_type_identity(kind, source))
-        else {
+    for declaration in go_parameter_syntax(results) {
+        if declaration.variadic {
             return Vec::new();
-        };
-        let mut names = declaration.walk();
-        let named = declaration
-            .named_children(&mut names)
-            .filter(|child| child.kind() == "identifier")
-            .count()
-            .max(1);
-        identities.extend(std::iter::repeat_n(identity, named));
+        }
+        let identity = declaration
+            .type_node
+            .and_then(|kind| go_structured_type_identity(kind, source));
+        identities.extend(std::iter::repeat_n(
+            identity,
+            declaration.name_nodes.len().max(1),
+        ));
     }
     identities
 }
@@ -1418,6 +1442,9 @@ where
         );
         self.native.capture_source_node(node);
         match node.kind() {
+            "comment" => self
+                .native
+                .capture_linkname(go_node_text(node, self.source)),
             "identifier" | "type_identifier" | "field_identifier" | "package_identifier" => {
                 let text = go_node_text(node, self.source).trim();
                 if !text.is_empty() {
@@ -3298,7 +3325,7 @@ mod tests {
                     vec![],
                     vec!["int", "int", "string"],
                     vec![],
-                    vec![],
+                    vec!["chan int", "string"],
                     vec!["map[string]int", "error"],
                 ])
                 .map(|((a, b), c)| (a, b, c))
@@ -3312,6 +3339,13 @@ mod tests {
                 None,
                 None,
             );
+            let arity = metadata.callable_arity().unwrap();
+            let expected_arity =
+                match go_node_text(node.child_by_field_name("name").unwrap(), source) {
+                    "Grouped" => CallableArity::new(2, 3, true),
+                    _ => CallableArity::exact(expected_parameters.len()),
+                };
+            assert_eq!(arity, expected_arity);
             let identities = metadata.parameter_type_identities();
             assert_eq!(identities.len(), expected_parameters.len());
             for (identity, expected) in identities.iter().zip(expected_parameters) {
@@ -3341,7 +3375,7 @@ mod tests {
                             )
                             .unwrap();
                         let map = builder.map(key, value).unwrap();
-                        builder.finish(map).unwrap()
+                        builder.finish(map)
                     } else {
                         go_structured_type_identity(
                             syntax_nodes(&tree, "var_spec")[0]
@@ -3349,7 +3383,6 @@ mod tests {
                                 .unwrap(),
                             &text,
                         )
-                        .unwrap()
                     }
                 })
                 .collect::<Vec<_>>();

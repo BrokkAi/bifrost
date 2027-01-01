@@ -115,7 +115,106 @@ CROSS JOIN resolution_sites site
 WHERE catalog.identity_digest IS NOT NULL AND site.role=0
 "#;
 
-pub(crate) const REFERENCE_LOCAL_PATH_EVIDENCE_SQL: &str = r#"
+// The lexical walk's pass-through step from `walk.node` to the checkpoint it
+// continues to, and its probe for a binding of `walk`'s lead at `walk.node`.
+// Confirmation and rename share both relations; each keeps its own row shape.
+macro_rules! lexical_walk_step {
+    () => {
+        r#" CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
+   ON path.blob_id=?1 AND path.start_node=walk.node
+ CROSS JOIN main.resolution_node_catalog AS endpoint
+   ON endpoint.blob_id=path.blob_id AND endpoint.local_key=path.end_node
+ WHERE path.start_lead_local IS NULL AND path.start_lead_identity IS NULL
+   AND path.end_node>=0 AND path.root_terminal IS NULL
+   AND endpoint.kind=1 AND endpoint.semantic_local_key IS NULL
+"#
+    };
+}
+
+macro_rules! lexical_binding_probe {
+    () => {
+        r#" CROSS JOIN main.resolution_paths AS binding INDEXED BY resolution_paths_forward
+   ON binding.blob_id=?1 AND binding.start_node=walk.node
+  AND binding.start_lead_local IS walk.lookup_local
+  AND binding.start_lead_identity IS walk.lookup_identity
+ CROSS JOIN main.resolution_node_catalog AS endpoint
+   ON endpoint.blob_id=binding.blob_id AND endpoint.local_key=binding.end_node
+  AND endpoint.semantic_local_key IS NOT NULL
+ WHERE binding.end_node>=0 AND binding.root_terminal IS NULL
+"#
+    };
+}
+
+// One blob's edited sites in one query: ?2 is a JSON array of site keys and
+// ?3 the proposed name's lookup identities. Rename needs only reachability, so
+// the walk is a set of checkpoint nodes (recursive UNION, no depth and no lead)
+// and the leads are joined at the binding probe. Per file this costs one seed
+// per site, one step per distinct reachable checkpoint and one keyed probe per
+// checkpoint and lead; UNION also stops on a cycle. Kind 0 rows are bindings
+// (declaration bounds, NULL when unresolved); kind 1 rows are sites with no
+// starting checkpoint. Both refuse, so the first row in a fixed order is
+// reported.
+pub(crate) const RENAME_LOCAL_BINDINGS_SQL: &str = concat!(
+    r#"
+WITH RECURSIVE names(identity_id) AS (
+ SELECT CAST(value AS INTEGER) FROM json_each(?3)
+), leads(lookup_local,lookup_identity) AS (
+ SELECT NULL,identity_id FROM names
+ UNION ALL
+ SELECT semantic.local_key,NULL
+ FROM names
+ CROSS JOIN main.resolution_semantic_catalog AS semantic
+   ON semantic.blob_id=?1 AND semantic.shared_identity=names.identity_id
+), site_checkpoints(site,node) AS (
+ SELECT DISTINCT requested.value,path.end_node
+ FROM json_each(?2) AS requested
+ CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
+   ON path.blob_id=?1 AND path.start_node=requested.value
+ CROSS JOIN main.resolution_node_catalog AS endpoint
+   ON endpoint.blob_id=?1 AND endpoint.local_key=path.end_node
+ WHERE endpoint.kind=1 AND endpoint.semantic_local_key IS NULL
+   AND (path.end_lead_local IS NOT NULL OR path.end_lead_identity IS NOT NULL)
+), reachable(node) AS (
+ SELECT node FROM site_checkpoints
+ UNION
+ SELECT path.end_node
+ FROM reachable AS walk
+"#,
+    lexical_walk_step!(),
+    r#"), lexical_walk(lookup_local,lookup_identity,node) AS (
+ SELECT leads.lookup_local,leads.lookup_identity,reachable.node
+ FROM reachable CROSS JOIN leads
+), matched_local_bindings AS MATERIALIZED (
+ SELECT endpoint.semantic_local_key
+ FROM lexical_walk AS walk
+"#,
+    lexical_binding_probe!(),
+    r#"), missing(site) AS (
+ SELECT value FROM json_each(?2)
+ EXCEPT
+ SELECT site FROM site_checkpoints
+)
+SELECT kind,name_start_byte,name_end_byte,site FROM (
+ SELECT 0 AS kind,declaration.name_start_byte AS name_start_byte,
+        declaration.name_end_byte AS name_end_byte,NULL AS site
+ FROM matched_local_bindings AS binding
+ LEFT JOIN main.resolution_semantic_sites AS semantic_site
+   ON semantic_site.blob_id=?1 AND semantic_site.semantic_role='definition'
+  AND semantic_site.semantic_key=binding.semantic_local_key
+ LEFT JOIN main.source_native_declaration_bridges AS bridge
+   ON bridge.blob_id=?1 AND bridge.source_site=semantic_site.source_site
+ LEFT JOIN main.source_declarations AS declaration
+   ON declaration.blob_id=?1 AND declaration.declaration_id=bridge.declaration_id
+ UNION ALL
+ SELECT 1,NULL,NULL,site FROM missing
+)
+ORDER BY kind,name_start_byte IS NULL,name_start_byte,name_end_byte,site
+LIMIT 1
+"#
+);
+
+pub(crate) const REFERENCE_LOCAL_PATH_EVIDENCE_SQL: &str = concat!(
+    r#"
 WITH RECURSIVE selected_site AS (
  SELECT site.site,site.role,site.namespace,site.site_kind,site.start_byte,
         site.end_byte,site.unqualified,site.owner,site.receiver_origin,
@@ -138,26 +237,15 @@ WITH RECURSIVE selected_site AS (
  UNION ALL
  SELECT walk.lookup_local,walk.lookup_identity,path.end_node,walk.depth+1
  FROM lexical_walk AS walk
- CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_forward
-   ON path.blob_id=?1 AND path.start_node=walk.node
- CROSS JOIN main.resolution_node_catalog AS endpoint
-   ON endpoint.blob_id=path.blob_id AND endpoint.local_key=path.end_node
- WHERE path.start_lead_local IS NULL AND path.start_lead_identity IS NULL
-   AND path.end_node>=0 AND path.root_terminal IS NULL
-   AND endpoint.kind=1 AND endpoint.semantic_local_key IS NULL
-), matched_local_bindings AS MATERIALIZED (
+"#,
+    lexical_walk_step!(),
+    r#"), matched_local_bindings AS MATERIALIZED (
  SELECT walk.lookup_local,walk.lookup_identity,walk.depth,
         endpoint.semantic_local_key,walk.node AS binding_head
  FROM lexical_walk AS walk
- CROSS JOIN main.resolution_paths AS binding INDEXED BY resolution_paths_forward
-   ON binding.blob_id=?1 AND binding.start_node=walk.node
-  AND binding.start_lead_local IS walk.lookup_local
-  AND binding.start_lead_identity IS walk.lookup_identity
- CROSS JOIN main.resolution_node_catalog AS endpoint
-   ON endpoint.blob_id=binding.blob_id AND endpoint.local_key=binding.end_node
-  AND endpoint.semantic_local_key IS NOT NULL
- WHERE binding.end_node>=0 AND binding.root_terminal IS NULL
-), root_prefix_sites(candidate_site,prefix_site) AS MATERIALIZED (
+"#,
+    lexical_binding_probe!(),
+    r#"), root_prefix_sites(candidate_site,prefix_site) AS MATERIALIZED (
  -- The candidate path carries the qualifier semantic key even when no route
  -- row exists. Resolve it to its reference site before reading path starts:
  -- semantic keys and resolution site keys are separate key spaces.
@@ -202,12 +290,10 @@ WITH RECURSIVE selected_site AS (
  WHERE path.start_lead_local IS NULL AND path.start_lead_identity IS NULL
    AND path.end_node>=0 AND path.root_terminal IS NULL
    AND endpoint.kind=1 AND endpoint.semantic_local_key IS NULL
-), prefix_scope_spellings AS MATERIALIZED (
- SELECT DISTINCT walk.candidate_site,walk.node,identity.spelling
+), prefix_scope_identities AS MATERIALIZED (
+ SELECT DISTINCT walk.candidate_site,walk.node,walk.lookup_identity
  FROM prefix_lexical_walk AS walk
- CROSS JOIN main.resolution_identities AS identity
-   ON identity.id=walk.lookup_identity
- WHERE walk.node>=0 AND identity.spelling IS NOT NULL
+ WHERE walk.node>=0 AND walk.lookup_identity IS NOT NULL
 ), prefix_matched_bindings AS MATERIALIZED (
  SELECT walk.candidate_site,walk.lookup_local,walk.lookup_identity,walk.depth,
         endpoint.semantic_local_key
@@ -264,7 +350,7 @@ SELECT site.site,site.role,site.namespace,site.site_kind,site.start_byte,
          WHERE package_root.blob_id=?1
            AND package_root.root_scope_key=paths.end_node),
        prefix_definition.semantic_local_key,
-       prefix_scope.node,prefix_scope.spelling,NULL,
+       prefix_scope.node,prefix_scope.lookup_identity,NULL,
        (SELECT walk.node FROM lexical_walk AS walk
         CROSS JOIN main.resolution_paths AS binding INDEXED BY resolution_paths_forward
           ON binding.blob_id=?1 AND binding.start_node=walk.node
@@ -276,7 +362,7 @@ FROM selected_site AS site
 LEFT JOIN site_paths AS paths ON TRUE
 LEFT JOIN prefix_shadow_definitions AS prefix_definition
   ON prefix_definition.candidate_site=?2
-LEFT JOIN prefix_scope_spellings AS prefix_scope
+LEFT JOIN prefix_scope_identities AS prefix_scope
   ON prefix_scope.candidate_site=?2
 UNION ALL
 SELECT site.site,site.role,site.namespace,site.site_kind,site.start_byte,
@@ -290,7 +376,7 @@ SELECT site.site,site.role,site.namespace,site.site_kind,site.start_byte,
          WHERE package_root.blob_id=?1
            AND package_root.root_scope_key=walk.node),
        prefix_definition.semantic_local_key,
-       prefix_scope.node,prefix_scope.spelling,walk.node,binding.binding_head
+       prefix_scope.node,prefix_scope.lookup_identity,walk.node,binding.binding_head
 FROM selected_site AS site
 CROSS JOIN lexical_walk AS walk
 -- CROSS JOIN keeps the walk as the outer loop. With a plain JOIN the planner
@@ -304,9 +390,10 @@ LEFT JOIN matched_local_bindings AS binding
  AND binding.depth=walk.depth
 LEFT JOIN prefix_shadow_definitions AS prefix_definition
   ON prefix_definition.candidate_site=?2
-LEFT JOIN prefix_scope_spellings AS prefix_scope
+LEFT JOIN prefix_scope_identities AS prefix_scope
   ON prefix_scope.candidate_site=?2
-"#;
+"#
+);
 
 // Keep the coverage arms disjoint so ORDER BY cannot make SQLite scan every
 // gap in a blob. Each arm seeks the existing (blob_id,covers,subject) prefix.
@@ -6364,7 +6451,7 @@ pub(crate) struct RawReferenceLocalPathEvidence {
     local_definitions: Vec<SemanticId>,
     definition_endpoints: Vec<(SemanticId, BindingNodeId)>,
     prefix_local_definitions: Vec<SemanticId>,
-    prefix_scope_spellings: Vec<(u32, String)>,
+    prefix_scope_identities: Vec<(u32, i64)>,
     scope_endpoints: Vec<u32>,
     lexical_scopes: Vec<(u32, u32, bool)>,
     binding_candidates: Vec<(Option<i64>, Option<i64>, i64, u32)>,
@@ -6378,13 +6465,7 @@ impl RawReferenceLocalPathEvidence {
         heap.vec(&self.local_definitions);
         heap.vec(&self.definition_endpoints);
         heap.vec(&self.prefix_local_definitions);
-        heap.vec(&self.prefix_scope_spellings);
-        heap.add(
-            self.prefix_scope_spellings
-                .iter()
-                .map(|(_, spelling)| heap.allocation_bytes(spelling.capacity()))
-                .sum(),
-        );
+        heap.vec(&self.prefix_scope_identities);
         heap.vec(&self.scope_endpoints);
         heap.vec(&self.lexical_scopes);
         heap.vec(&self.binding_candidates);
@@ -6408,7 +6489,7 @@ fn read_reference_local_path_rows(
     let mut local_definitions = Vec::new();
     let mut definition_endpoints = Vec::new();
     let mut prefix_local_definitions = Vec::new();
-    let mut prefix_scope_spellings = Vec::new();
+    let mut prefix_scope_identities = Vec::new();
     let mut scope_endpoints = Vec::new();
     let mut lexical_scopes = Vec::new();
     let mut binding_candidates = Vec::<(Option<i64>, Option<i64>, i64, u32)>::new();
@@ -6443,13 +6524,13 @@ fn read_reference_local_path_rows(
                 u32::try_from(local_key).expect("prefix local binding semantic key fits u32"),
             ));
         }
-        if let (Some(scope_key), Some(spelling)) = (
+        if let (Some(scope_key), Some(identity)) = (
             row.get::<_, Option<i64>>(23)?,
-            row.get::<_, Option<String>>(24)?,
+            row.get::<_, Option<i64>>(24)?,
         ) {
-            prefix_scope_spellings.push((
+            prefix_scope_identities.push((
                 u32::try_from(scope_key).expect("prefix path scope key fits u32"),
-                spelling,
+                identity,
             ));
         }
         if let Some(depth) = walk_depth {
@@ -6513,7 +6594,13 @@ fn read_reference_local_path_rows(
         local_definitions,
         definition_endpoints,
         prefix_local_definitions,
-        prefix_scope_spellings,
+        // The statement repeats these pairs once per path row. Keep one copy,
+        // grouped by identity, so every cache hit seeks each identity once.
+        prefix_scope_identities: {
+            prefix_scope_identities.sort_unstable_by_key(|&(scope, identity)| (identity, scope));
+            prefix_scope_identities.dedup();
+            prefix_scope_identities
+        },
         scope_endpoints,
         lexical_scopes,
         binding_candidates,
@@ -6522,9 +6609,12 @@ fn read_reference_local_path_rows(
     }))
 }
 
+pub(crate) const PREFIX_SCOPE_SPELLING_SQL: &str =
+    "SELECT spelling FROM main.resolution_identities WHERE id=?1 AND spelling IS NOT NULL";
+
 fn read_reference_local_path_evidence(
     source: &SelectedResolutionLexicalSource<'_, '_>,
-    statement: &mut rusqlite::Statement<'_>,
+    connection: &Connection,
     ordinal: SelectedResolutionMountOrdinal,
     blob_id: i64,
     site: i64,
@@ -6547,9 +6637,15 @@ fn read_reference_local_path_evidence(
     let raw = if let Some(raw) = cached {
         raw
     } else {
-        let mut read = || -> StoreResult<Option<Option<RawReferenceLocalPathEvidence>>> {
-            let raw =
-                read_reference_local_path_rows(statement, ordinal, blob_id, site, cancellation)?;
+        let read = || -> StoreResult<Option<Option<RawReferenceLocalPathEvidence>>> {
+            let mut statement = connection.prepare_cached(REFERENCE_LOCAL_PATH_EVIDENCE_SQL)?;
+            let raw = read_reference_local_path_rows(
+                &mut statement,
+                ordinal,
+                blob_id,
+                site,
+                cancellation,
+            )?;
             Ok((!cancellation.is_cancelled()).then_some(raw))
         };
         let raw = match source.point_reads {
@@ -6589,7 +6685,7 @@ fn read_reference_local_path_evidence(
         mut local_definitions,
         mut definition_endpoints,
         mut prefix_local_definitions,
-        mut prefix_scope_spellings,
+        prefix_scope_identities,
         mut scope_endpoints,
         mut lexical_scopes,
         mut binding_candidates,
@@ -6599,6 +6695,25 @@ fn read_reference_local_path_evidence(
     else {
         return Ok(None);
     };
+    // A digest-only identity can acquire its recipe after either memo filled,
+    // so spellings are read after the hit. The pairs are grouped by identity.
+    let mut prefix_scope_spellings = Vec::new();
+    if !prefix_scope_identities.is_empty() {
+        let mut statement = connection.prepare_cached(PREFIX_SCOPE_SPELLING_SQL)?;
+        for group in prefix_scope_identities.chunk_by(|a, b| a.1 == b.1) {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(spelling) = statement
+                .query_row([group[0].1], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                for &(scope, _) in group {
+                    prefix_scope_spellings.push((scope, spelling.clone()));
+                }
+            }
+        }
+    }
     let mut local_bindings_certified = true;
     if metadata.go_spelling_namespace().is_some() {
         // Classify every candidate before selecting nearest depths. A field
@@ -6970,10 +7085,9 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             return Ok(None);
         };
         let Some(evidence) = self.read_statement(cancellation, |connection| {
-            let mut statement = connection.prepare_cached(REFERENCE_LOCAL_PATH_EVIDENCE_SQL)?;
             read_reference_local_path_evidence(
                 self,
-                &mut statement,
+                connection,
                 ordinal,
                 mount.blob_id(),
                 i64::from(site),
@@ -11954,6 +12068,111 @@ mod convention_reference_point_lookup_tests {
     use brokk_bifrost_core::analyzer::Language;
     use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
     use rusqlite::params;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20950: ReferenceEvidence point-read share replayed a stale NULL resolution_identities.spelling after an in-place recipe fill"
+    )]
+    fn reference_evidence_observes_prefix_recipe_fill() {
+        use super::super::resolution_operation::{
+            PointRead, PointReadKey, PointReadRows, PointReadShare,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Share {
+            entries: Mutex<HashMap<PointReadKey, PointReadRows>>,
+            hits: AtomicUsize,
+        }
+
+        impl PointReadShare for Share {
+            fn rows(
+                &self,
+                key: PointReadKey,
+                read: &mut dyn FnMut() -> StoreResult<Option<PointReadRows>>,
+            ) -> StoreResult<Option<PointReadRows>> {
+                assert!(matches!(key.read, PointRead::ReferenceEvidence { .. }));
+                let mut entries = self.entries.lock().unwrap();
+                if let Some(rows) = entries.get(&key) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(rows.clone()));
+                }
+                let rows = read()?.expect("fixture publishes evidence");
+                entries.insert(key, rows.clone());
+                Ok(Some(rows))
+            }
+        }
+
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let cancellation = CancellationToken::new();
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &[SelectedResolutionLanguage::new("go", Language::Go)],
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture unavailable");
+        };
+        let share = Share::default();
+        let source = || {
+            SelectedResolutionLexicalSource::new_on_demand(&selection)
+                .with_point_reads(Some(&share))
+        };
+        let first = source();
+        // The root at site 1 names qualifier 2, whose path reaches scope 3
+        // with a digest-only shared lookup identity.
+        {
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute_batch(
+                "INSERT INTO resolution_identities(id,identity_digest) VALUES(42,zeroblob(32));
+                 INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,
+                    unqualified,go_spelling_namespace,go_package_qualifier)
+                 VALUES(1,1,0,1,11,4,5,0,NULL,0),(1,2,0,6,11,0,3,1,6,1);
+                 INSERT INTO resolution_semantic_sites VALUES(1,2,'package','reference',2);
+                 INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,kind)
+                 VALUES(1,3,zeroblob(32),1);
+                 INSERT INTO resolution_paths(blob_id,path,start_node,start_lead_scoped,end_node,
+                    end_lead_identity,end_lead_scoped,root_terminal,body,end_fixed_key,end_open_tail)
+                 VALUES(1,1,1,0,-1,NULL,0,42,jsonb('[0,0,0,0,[1,2],null]'),'[1,2]',0),
+                       (1,2,2,0,3,42,0,NULL,jsonb('[]'),NULL,NULL);",
+            )
+            .unwrap();
+        }
+        let read = |lexical: &SelectedResolutionLexicalSource<'_, '_>| {
+            lexical
+                .reference_local_path_evidence(SemanticId::local(0, 1), &cancellation)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(read(&first).prefix_scope_spellings().is_empty());
+        assert_eq!(share.entries.lock().unwrap().len(), 1);
+        assert_eq!(first.reference_local_path_read_memo.borrow().len(), 1);
+        {
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            conn.execute(
+                "UPDATE resolution_identities SET semantic_language=1,namespace=6,spelling='pkg'
+                 WHERE id=42 AND semantic_language IS NULL",
+                [],
+            )
+            .unwrap();
+        }
+        let second = source();
+        assert!(second.reference_local_path_read_memo.borrow().is_empty());
+        let replayed = read(&second);
+        assert_eq!(share.hits.load(Ordering::Relaxed), 1);
+        let expected = [(3, "pkg".to_owned())];
+        assert_eq!(replayed.prefix_scope_spellings(), &expected);
+        assert_eq!(read(&first).prefix_scope_spellings(), &expected);
+        assert_eq!(share.hits.load(Ordering::Relaxed), 1);
+    }
 
     /// Hand-built tract and staged rows of kind 31 (convention_reference):
     /// a convention-only range answers Missing and a range shared with a

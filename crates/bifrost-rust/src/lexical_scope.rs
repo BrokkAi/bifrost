@@ -634,6 +634,10 @@ pub(crate) fn rust_effective_cfg_condition_with_cache(
 /// Rust file of a large workspace (Bifrost's own `src/` is ~20 MiB) in one pass.
 static RUST_TREE_PARSES: AtomicUsize = AtomicUsize::new(0);
 static RUST_TREE_PARSE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    static THREAD_TREE_PARSE_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 static RUST_TREE_PARSED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static RUST_SCOPE_INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1009,12 +1013,49 @@ pub fn rust_import_projection_with(
 
 pub fn parse_rust_tree_with(caches: &RustLexicalCaches, source: &str) -> Option<Tree> {
     RUST_TREE_PARSE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_TREE_PARSE_REQUESTS.set(THREAD_TREE_PARSE_REQUESTS.get() + 1);
     if let Some(cached) = cached_for(&caches.trees, source) {
         return cached.value.clone();
     }
     let parsed = parse_rust_tree_uncached(source);
     keep_for(&caches.trees, source, parsed.clone());
     parsed
+}
+
+use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
+
+fn is_plain_whole_file_rust(prepared: &PreparedSyntaxTree) -> bool {
+    prepared.dialect().language() == brokk_bifrost_core::analyzer::model::Language::Rust
+        && prepared.preprocessor().is_none()
+        && *prepared.tree().language() == tree_sitter::Language::from(tree_sitter_rust::LANGUAGE)
+        && matches!(
+            prepared.tree().included_ranges().as_slice(),
+            [range] if range.start_byte == 0 && range.end_byte >= prepared.source().len()
+        )
+}
+
+/// Reuse an existing parse on an index miss only if it represents the plain
+/// Rust file. The shared index is keyed solely by the original source bytes.
+pub fn rust_lexical_scope_index_for_prepared_with(
+    caches: &RustLexicalCaches,
+    prepared: &PreparedSyntaxTree,
+) -> Arc<Accounted<SourceCached<RustLexicalScopeIndex>>> {
+    let source = prepared.source();
+    if let Some(cached) = cached_for(&caches.scope_indexes, source) {
+        return cached;
+    }
+    let fallback;
+    let tree = if is_plain_whole_file_rust(prepared) {
+        prepared.tree()
+    } else {
+        fallback = parse_rust_tree_with(caches, source).expect("Rust source has a plain parse");
+        &fallback
+    };
+    build_scope_index(caches, tree.root_node(), source, &mut |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .unwrap()
 }
 
 pub fn rust_lexical_scope_index_with(
@@ -6912,18 +6953,19 @@ pub fn has_glob_imports_in_tree_with(
 /// Reuses the lexical indexes rather than walking imports for each proof.
 pub fn prelude_name_is_unbound_with(
     caches: &RustLexicalCaches,
-    root: Node<'_>,
-    source: &str,
+    prepared: &PreparedSyntaxTree,
     reference_byte: usize,
     name: &str,
     namespace: &str,
     mut glob_is_absent: impl FnMut(&ImportInfo) -> bool,
 ) -> bool {
     use crate::imports::{RustImportBindingName, rust_import_binding_name};
+    let root = prepared.tree().root_node();
+    let source = prepared.source();
     // Item and import binders are indexed without the raw prefix, so compare
     // the written name the same way (`r#String` names `String`).
     let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name);
-    let index = rust_lexical_scope_index_with(caches, source);
+    let index = rust_lexical_scope_index_for_prepared_with(caches, prepared);
     let item_bound = match namespace {
         "value" => index.value_item_bound_at(name, reference_byte),
         _ => index.item_bound_at(name, reference_byte),
@@ -8052,6 +8094,95 @@ pub fn check_allocated_lexical_regions() {
 #[cfg(test)]
 mod shared_owner_tests {
     use super::*;
+    use brokk_bifrost_core::analyzer::model::{Language, LanguageDialect};
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn prepared(source: &str, tree: Tree, language: Language) -> PreparedSyntaxTree {
+        PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source)),
+            tree,
+            brokk_bifrost_core::text_utils::compute_line_starts(source),
+            LanguageDialect::Standard(language),
+            PreparedSourceOrigin::Disk,
+        )
+    }
+
+    #[test]
+    #[hardwon("#22647: a second full Rust parse evicted retained macro frontiers")]
+    fn prepared_lexical_index_reuses_plain_tree_without_caching_lexical_tree() {
+        let source = "mod a { fn f() { struct String; let x = String; } } mod b { struct String; }";
+        let decl = source.find("struct").unwrap();
+        let sibling = source.rfind("struct").unwrap();
+        let site = source.find("let").unwrap();
+        let plain = |s: &str| prepared(s, crate::test_helpers::parse_rust(s), Language::Rust);
+        let first = plain(source);
+        let second = plain(source);
+        assert!(!std::ptr::eq(first.source(), second.source()));
+        let answers = |index: &RustLexicalScopeIndex| {
+            [
+                index.item_declaration_visible_at("String", decl, site),
+                index.item_declaration_visible_at("String", sibling, site),
+                index.item_bound_in_enclosing_scope("String", site),
+                index.item_bound_in_enclosing_scope("String", 0),
+            ]
+        };
+        let cold = RustLexicalCaches::new(&RetentionBudget::for_tests());
+        let expected = answers(&rust_lexical_scope_index_with(&cold, source));
+        assert_eq!(expected, [true, false, true, false]);
+
+        let budget = RetentionBudget::for_tests();
+        let caches = RustLexicalCaches::shared_for_budget(&budget);
+        let changed = plain(&source.replacen("String", "Custom", 1));
+        let before = THREAD_TREE_PARSE_REQUESTS.get();
+        let index = rust_lexical_scope_index_for_prepared_with(&caches, &first);
+        assert_eq!(answers(&index), expected);
+        let again = rust_lexical_scope_index_for_prepared_with(&caches, &second);
+        assert!(Arc::ptr_eq(&index, &again));
+        assert!(Arc::ptr_eq(
+            &index,
+            &rust_lexical_scope_index_with(&caches, source)
+        ));
+        assert_eq!(caches.scope_index_builds(), 1);
+        assert!(cached_for(&caches.trees, source).is_none());
+
+        let unbound = |syntax| {
+            prelude_name_is_unbound_with(&caches, syntax, site, "String", "type", |_| false)
+        };
+        assert!(!unbound(&first));
+        assert!(unbound(&changed));
+        assert_eq!(caches.scope_index_builds(), 2);
+        assert!(cached_for(&caches.trees, changed.source()).is_none());
+        assert_eq!(THREAD_TREE_PARSE_REQUESTS.get(), before);
+    }
+
+    #[test]
+    #[hardwon("#22647: a partial parse must not hide shadowing in a source-only scope index")]
+    fn prepared_lexical_index_falls_back_for_restricted_or_non_rust_tree() {
+        let source = "struct String; fn f() { let x = String; }";
+        let start = source.find("fn").unwrap();
+        let site = source.find("let").unwrap();
+        let restricted = parse_rust_region_tree(source, start, source.len()).unwrap();
+        assert_eq!(restricted.root_node().start_byte(), start);
+        let full = crate::test_helpers::parse_rust(source);
+        for syntax in [
+            prepared(source, restricted, Language::Rust),
+            prepared(source, full, Language::Java),
+        ] {
+            let budget = RetentionBudget::for_tests();
+            let caches = RustLexicalCaches::shared_for_budget(&budget);
+            let before = THREAD_TREE_PARSE_REQUESTS.get();
+            let index = rust_lexical_scope_index_for_prepared_with(&caches, &syntax);
+            assert!(index.item_declaration_visible_at("String", 0, site));
+            assert_eq!(THREAD_TREE_PARSE_REQUESTS.get(), before + 1);
+            let warm = rust_lexical_scope_index_with(&caches, source);
+            assert!(Arc::ptr_eq(&index, &warm));
+            assert!(warm.item_bound_in_enclosing_scope("String", site));
+            assert_eq!(THREAD_TREE_PARSE_REQUESTS.get(), before + 1);
+        }
+    }
 
     #[test]
     fn lexical_owner_shares_and_releases_cached_tree() {

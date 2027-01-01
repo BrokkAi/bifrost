@@ -1173,19 +1173,12 @@ impl<'a> PythonReceiverRequest<'a> {
                                 );
                             }
                         });
-                        if matches!(
-                            answer.reference.definitions,
-                            SelectedNativeDefinitions::Cancelled
-                        ) {
-                            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
-                                query.analyzer, answer.reference.answer.binding().completion(), &[],
-                            );
-                            return BoundedResolution::Cancelled { work };
+                        if let Some(stop) =
+                            joined_binding_stop(query.analyzer, session, &mut answer)
+                        {
+                            return stopped_point_failure(&query, stop);
                         }
                         if let Some((import_target, spellings)) = &answer.source_root_gap {
-                            brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
-                                query.analyzer, answer.reference.answer.binding().completion(), &[],
-                            );
                             let reference = &query.site.text;
                             let outcome = brokk_bifrost_analysis::analyzer::usages::get_definition::no_definition(
                                 "python_source_root_resolution_gap",
@@ -1246,14 +1239,6 @@ impl<'a> PythonReceiverRequest<'a> {
                                     query.site.text,
                                 ),
                             ));
-                        }
-                        // Join an execution stop on any carrier of the answer (the binding
-                        // completion is joined again by the adapter), so every consumer of
-                        // this lookup sees the read as execution dependent.
-                        if answer_has_execution_stop(&answer) {
-                            brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
-                                query.analyzer,
-                            );
                         }
                         let mut selected_imports = answer.selected_external_imports;
                         let model_binding_complete = answer.reference.answer.binding().completion()
@@ -1324,11 +1309,9 @@ impl<'a> PythonReceiverRequest<'a> {
                                     ),
                             ) {
                                 PointRead::Answer {
-                                    value: SelectedResolutionLocated::Found(root),
+                                    value: SelectedResolutionLocated::Found(mut root),
                                     ..
                                 } => {
-                                    #[cfg(test)]
-                                    let mut root = root;
                                     #[cfg(test)]
                                     TEST_ROOT_BINDING_STOP.with(|stop| {
                                         if let Some(reason) = stop.get() {
@@ -1336,13 +1319,8 @@ impl<'a> PythonReceiverRequest<'a> {
                                             root.reference.answer.combine_binding_completion(&ResolutionCompletion::incomplete([reason]));
                                         }
                                     });
-                                    brokk_bifrost_analysis::analyzer::native_points::join_selected_binding_stop(
-                                        query.analyzer, root.reference.answer.binding().completion(), &[],
-                                    );
-                                    if answer_has_execution_stop(&root) {
-                                        brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(
-                                            query.analyzer,
-                                        );
+                                    if let Some(stop) = joined_binding_stop(query.analyzer, session, &mut root) {
+                                        return stopped_point_failure(&query, stop);
                                     }
                                     selected_imports = root.selected_external_imports;
                                     for selected in &mut selected_imports {
@@ -1929,10 +1907,8 @@ pub(crate) fn answer_has_execution_stop(
         })
 }
 
-/// The stops a definition answer carries, for the selected-import facts read. Any stop,
-/// whether on the answer's binding completion or on a selected import's own selection,
-/// is joined as execution dependence and makes the read fail closed: the import proof
-/// would come from partial work. A cancelled definition set is a cancellation.
+/// Definitions and selected-import facts must both stop before projecting an
+/// identity from partial work. A cancelled definition set stays cancelled.
 fn joined_binding_stop(
     analyzer: &dyn IAnalyzer,
     session: &ResolutionSession,
@@ -1953,16 +1929,22 @@ fn joined_binding_stop(
     }
     if answer_has_execution_stop(answer) {
         brokk_bifrost_analysis::analyzer::i_analyzer::join_execution_dependence(analyzer);
-        return Some(PointStop::Unavailable {
-            reason: "native_binding_stop",
-            work: session.finish(()).work(),
+        return Some(match session.finish(()) {
+            BoundedResolution::Complete { work, .. } => PointStop::Unavailable {
+                reason: "native_binding_stop",
+                work,
+            },
+            BoundedResolution::Cancelled { work } => PointStop::Cancelled { work },
+            BoundedResolution::Exceeded { limit, work } => PointStop::Exceeded { limit, work },
+            BoundedResolution::Unavailable { reason, work } => {
+                PointStop::Unavailable { reason, work }
+            }
         });
     }
     None
 }
 
-/// A stopped facts read: returned as the stop it is, and joined as execution dependence
-/// whatever its verdict, so no caller keeps it as a complete answer.
+/// Return a stopped point and record execution dependence even for cancellation.
 fn stopped_point_failure<T>(
     query: &BoundedReceiverQuery<'_>,
     stop: PointStop,
@@ -2784,6 +2766,112 @@ mod definition_answer_tests {
     use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20519: a stopped selected binding still resolved a Python keyword argument"
+    )]
+    fn selected_python_binding_stop_preempts_keyword_definition() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionIncompleteReason, SemanticId,
+        };
+        let source = "def foo(x): pass\nfoo(x=1)\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("sample.py", source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let python = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "sample.py");
+        let tree =
+            crate::analyzer::usages::get_definition::python::parse_python_tree(source).unwrap();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let start = source.rfind('x').unwrap();
+        let site = reference_site_at_range(&file, source, &tree, start..start + 1).unwrap();
+        let lookup = || {
+            PythonReceiverRequest::open(python, &cancellation).resolve_definition_bounded(
+                BoundedReceiverQuery {
+                    analyzer,
+                    file: &file,
+                    source,
+                    tree: Some(&tree),
+                    site: &site,
+                    budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                    cancellation: Some(&cancellation),
+                },
+            )
+        };
+        let reason = ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+            "python budget",
+        ));
+        assert!(matches!(
+            with_selected_binding_stop_for_test(reason, lookup),
+            BoundedResolution::Unavailable {
+                reason: "native_binding_stop",
+                ..
+            }
+        ));
+        let BoundedResolution::Complete { value, .. } = lookup() else {
+            panic!("unstopped definition did not complete");
+        };
+        assert_eq!(value.status, DefinitionLookupStatus::Resolved);
+        assert!(value.lexical_definition.is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20519: a binding stop masked cancellation observed after the native read"
+    )]
+    fn selected_python_binding_stop_preserves_late_cancellation() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionIncompleteReason, SemanticId,
+        };
+        let source = "def foo(): pass\nfoo()\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("sample.py", source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let python = resolve_analyzer::<PythonAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "sample.py");
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let session =
+            ResolutionSession::bounded(INTERACTIVE_TYPE_LOOKUP_BUDGET, Some(&cancellation));
+        let mut receiver = PythonReceiverRequest::open(python, &cancellation);
+        let PythonNativeOpen::Ready(request) = receiver.native(analyzer) else {
+            panic!("native request did not open");
+        };
+        let start = source.rfind("foo").unwrap();
+        let PointRead::Answer {
+            value: SelectedResolutionLocated::Found(mut answer),
+            work,
+        } =
+            classify_point_read(
+                analyzer,
+                (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                    .python_definition_at(&request.environment, &file, start..start + 3, &session),
+            )
+        else {
+            panic!("expected a native definition before cancellation");
+        };
+        assert!(matches!(
+            answer.reference.definitions,
+            SelectedNativeDefinitions::Ready(_)
+        ));
+        answer
+            .reference
+            .answer
+            .combine_binding_completion(&ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
+                    "python budget",
+                )),
+            ]));
+        cancellation.cancel();
+        assert!(matches!(
+            joined_binding_stop(analyzer, &session, &mut answer),
+            Some(PointStop::Cancelled { work: stopped_work }) if stopped_work == work
+        ));
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#18694: Python root retry discarded a binding stop")]
     fn selected_python_import_root_retry_keeps_binding_stop() {
         use brokk_bifrost_analysis::analyzer::resolution::{
@@ -2844,10 +2932,17 @@ mod definition_answer_tests {
                         cancellation: Some(&cancellation),
                     })
             });
-            assert!(
-                matches!(result, BoundedResolution::Complete { .. }),
-                "definition must complete"
-            );
+            if stopped {
+                assert!(matches!(
+                    result,
+                    BoundedResolution::Unavailable {
+                        reason: "native_binding_stop",
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(result, BoundedResolution::Complete { .. }));
+            }
             assert!(
                 TEST_ROOT_BINDING_OBSERVATIONS.with(|count| count.get()) > 0,
                 "the root retry must run"
@@ -2937,6 +3032,18 @@ mod definition_answer_tests {
                             cancellation: Some(&cancellation),
                         })
                 });
+                assert_eq!(!execution.verdict().is_content(), stopped);
+                assert_eq!(receipt.publishable_keys().is_none(), stopped);
+                if stopped {
+                    assert!(matches!(
+                        result,
+                        BoundedResolution::Unavailable {
+                            reason: "native_binding_stop",
+                            ..
+                        }
+                    ));
+                    continue;
+                }
                 let BoundedResolution::Complete {
                     value: (outcome, _),
                     ..
@@ -2951,8 +3058,6 @@ mod definition_answer_tests {
                         .any(|d| d.kind == "python_source_root_resolution_gap"),
                     "{outcome:?}"
                 );
-                assert_eq!(!execution.verdict().is_content(), stopped, "{outcome:?}");
-                assert_eq!(receipt.publishable_keys().is_none(), stopped, "{outcome:?}");
             }
             if stopped {
                 assert_eq!(

@@ -998,6 +998,9 @@ fn search_symbols_history_warm_note_and_stable_payload() {
     use std::sync::Arc;
     use std::time::Duration;
 
+    // The in-process service reads the process-wide `HOME`, which sibling
+    // tests swap; hold a private one so all calls see the same `HOME`.
+    let _ignore_home = crate::common::ignore_home::IsolatedIgnoreHome::new();
     for kind in ["git", "nongit", "promisor", "truncated"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

@@ -400,7 +400,7 @@ fn project_go_native_graph(
             SelectedWorkspaceUsageGraphProjectionOutcome::Complete(mut graph)
             | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(mut graph) => {
                 graph.unresolved_names = None;
-                let reasons = index.opaque_listing_omissions().iter().map(|(path, reason)| {
+                let mut reasons = index.opaque_listing_omissions().iter().map(|(path, reason)| {
                     brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission(
                         brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
                             path: path.clone(), reason: *reason, link_target: None,
@@ -408,6 +408,13 @@ fn project_go_native_graph(
                         },
                     )
                 }).collect::<Vec<_>>();
+                if !index.listing_omissions_certified() {
+                    // The project did not certify its listing omissions, so
+                    // an omitted input may be unnamed beside any known rows.
+                    reasons.push(
+                        brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::unknown_inventory(),
+                    );
+                }
                 if !reasons.is_empty() {
                     graph
                         .incomplete_inventory
@@ -637,7 +644,9 @@ mod tests {
                 omissions.push(omission("lost", Reason::WalkError));
             }
             let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(
-                FileSetProject::from_listing(root, ["go.mod".into(), "main.go".into()], omissions),
+                // These rows are the whole omission truth of the fixture.
+                FileSetProject::from_listing(root, ["go.mod".into(), "main.go".into()], omissions)
+                    .with_listing_certified(true),
             );
             let go = GoAnalyzer::new(std::sync::Arc::clone(&project));
             crate::analyzer::go::persist_live_go_sources_for_test(&go);

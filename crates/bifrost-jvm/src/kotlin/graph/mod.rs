@@ -11,6 +11,7 @@ pub mod hits;
 pub mod inverted;
 pub mod resolver;
 
+use crate::graph_hits::UsageTypeResolution;
 use brokk_bifrost_core::analyzer::capabilities::{ImportAnalysisProvider, TypeHierarchyProvider};
 use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
 use brokk_bifrost_core::analyzer::usages::common::node_text;
@@ -100,6 +101,29 @@ impl KotlinGraphSource<'_> {
     }
 }
 
+/// The grammar can produce either shape for the same source depending on
+/// what follows it. Keep the selected name out of implicit receiver lookup.
+/// The anonymous class keyword has no member token in either shape.
+fn explicit_callable_member(node: Node<'_>) -> Option<Node<'_>> {
+    use crate::kotlin::syntax::{
+        kotlin_callable_reference_parts, kotlin_first_token, kotlin_navigation_member,
+    };
+    match node.kind() {
+        "callable_reference" => {
+            let (receiver, member) = kotlin_callable_reference_parts(node)?;
+            receiver.map(|_| member)
+        }
+        "navigation_expression" => {
+            let member = kotlin_navigation_member(node)?;
+            if kotlin_first_token(member.parent()?) != Some("::") {
+                return None;
+            }
+            Some(member)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn kotlin_constructed_type_components(
     callee_kind: &str,
     segments: &[Node<'_>],
@@ -153,11 +177,15 @@ pub(super) fn kotlin_navigation_receiver_identifier<'tree, 'source>(
     Some((navigation, name))
 }
 
+/// Visit each prefix of a dotted type name that denotes a declaration. A prefix
+/// whose deciding tier is ambiguous is visited as [`UsageTypeResolution::Ambiguous`]
+/// so a caller can keep the reference as unproven evidence; a prefix nothing
+/// binds is skipped.
 pub(super) fn visit_resolved_type_name_prefixes<'tree>(
     segments: &[Node<'tree>],
     source: &str,
     names: &resolver::KotlinNameResolver<'_>,
-    mut visit: impl FnMut(Node<'tree>, String) -> ControlFlow<()>,
+    mut visit: impl FnMut(Node<'tree>, UsageTypeResolution) -> ControlFlow<()>,
 ) {
     let mut components = Vec::new();
     for segment in segments {
@@ -166,9 +194,11 @@ pub(super) fn visit_resolved_type_name_prefixes<'tree>(
             return;
         }
         components.push(name.to_string());
-        if let Some(resolved) = names.resolve_type_components(&components, segment.start_byte())
-            && let ControlFlow::Break(()) = visit(*segment, resolved)
-        {
+        let resolution = names.resolve_type_resolution(&components, segment.start_byte());
+        if matches!(resolution, UsageTypeResolution::Missing) {
+            continue;
+        }
+        if let ControlFlow::Break(()) = visit(*segment, resolution) {
             return;
         }
     }

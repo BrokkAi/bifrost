@@ -17,3 +17,4 @@
 22400-revision-image-path-equivalence
 22325-rust-non-exact-listing-omission
 16938-certified-directory-links
+22577-special-file-symlink-provenance

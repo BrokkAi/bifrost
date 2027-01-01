@@ -112,13 +112,14 @@ const PAYLOAD_STEP_ROWS: usize = 1_000;
 /// are pruned. Rows a `NO ACTION` foreign key still references are spared
 /// (`spares`), so a file version a surviving crate row names stays; the two
 /// summary tables go first so their references are gone by then.
-pub(super) const PRUNED_INTERVAL_TABLES: [&str; 11] = [
+pub(super) const PRUNED_INTERVAL_TABLES: [&str; 12] = [
     "resolution_unit_summary_versions",
     "rust_placement_root_route_selections",
     "rust_unit_manifest_bindings",
     "rust_workspace_manifest_versions",
     "workspace_file_versions",
     "workspace_source_refusals",
+    "workspace_configuration_listing_omissions",
     "workspace_unavailable_configuration_inputs",
     "go_context_publications",
     "csharp_compilation_members",
@@ -1026,6 +1027,7 @@ const GC_SEEK_COLUMNS: &[(&str, &str)] = &[
     ("rust_resolution_unit_summary_versions", "summary_id"),
     ("workspace_file_versions", "workspace_id"),
     ("workspace_source_refusals", "workspace_id"),
+    ("workspace_configuration_listing_omissions", "workspace_id"),
     ("workspace_unavailable_configuration_inputs", "workspace_id"),
     ("csharp_compilation_members", "workspace_id"),
     ("csharp_compilation_using_coverage", "workspace_id"),
@@ -1449,6 +1451,7 @@ const ABANDONED_ROOTS: &[(&str, &str)] = &[
     ("dependency_evidence_sets", "slice"),
     ("workspace_import_graphs", "workspace"),
     ("workspace_source_refusals", "slice"),
+    ("workspace_configuration_listing_omissions", "slice"),
     ("workspace_unavailable_configuration_inputs", "slice"),
     ("workspace_file_versions", "slice"),
 ];

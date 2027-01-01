@@ -1636,7 +1636,7 @@ fn file_graph_is_advertised_in_extended_and_searchtools_but_not_slopcop() {
     );
     assert_eq!(
         descriptor["inputSchema"]["properties"],
-        json!({}),
+        json!({"paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "description": "Use exact workspace-relative keys from `files` or directory names. Absolute paths are rejected. A trailing slash selects only files under that directory and `.` selects all. Returns the selected files and their outgoing edges; an unmatched selector makes the result incomplete."}}),
         "{descriptor}"
     );
     let schema = jsonschema::draft202012::new(&descriptor["outputSchema"]).unwrap();
@@ -1660,11 +1660,21 @@ fn file_graph_is_advertised_in_extended_and_searchtools_but_not_slopcop() {
     );
     assert_eq!(structured["complete"], true, "{response}");
 
-    // Paths are not part of the v1 contract; all supplied fields are rejected.
+    // Host path normalization refuses absolute keys as a tool error, like
+    // every other path-argument refusal.
+    let absolute = session.round_trip(json!({"jsonrpc":"2.0", "id":20, "method":"tools/call", "params":{"name":"file_graph", "arguments":{"paths":[workspace.root().join("src/lib.rs")]}}}));
+    assert_eq!(absolute["result"]["isError"], true, "{absolute}");
+    assert!(
+        absolute
+            .to_string()
+            .contains("workspace-relative keys from `files`"),
+        "{absolute}"
+    );
     for (id, arguments) in [
         json!({"paths": []}),
         json!({"paths": null}),
-        json!({"paths": ["src/lib.rs"]}),
+        json!({"paths": [""]}),
+        json!({"paths": [false]}),
         json!({"unknown": true}),
     ]
     .into_iter()
@@ -1699,6 +1709,7 @@ fn file_graph_is_advertised_in_extended_and_searchtools_but_not_slopcop() {
 #[test]
 fn file_graph_unix_backslash_literal_in_whole_workspace_on_wire() {
     let workspace = InlineTestProject::with_language(Language::Python)
+        .file("C:main.py", "import left_target\n")
         .file("a\\b.py", "import left_target\n")
         .file("a/b.py", "def healthy(): pass\n")
         .file("a\\/b.py", "def refused(): pass\n")
@@ -1709,6 +1720,14 @@ fn file_graph_unix_backslash_literal_in_whole_workspace_on_wire() {
     session.initialize(1, json!({}));
     let response = session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"file_graph", "arguments":{}}}));
     let result = &response["result"]["structuredContent"];
+    let scoped = session.round_trip(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{"name":"file_graph", "arguments":{"paths":["C:main.py"]}}}));
+    let projection = &scoped["result"]["structuredContent"];
+    assert_eq!(projection["files"], json!(["C:main.py"]), "{scoped}");
+    assert_eq!(
+        projection["edges"],
+        json!([{"from":"C:main.py","to":"left_target.py"}]),
+        "{scoped}"
+    );
     // #20816 refuses non-exact paths, keeping the healthy file visible.
     assert!(
         !result["files"]

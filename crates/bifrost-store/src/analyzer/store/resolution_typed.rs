@@ -345,7 +345,11 @@ pub(super) trait GoDefinitionContextBinder {
         ordinal: SelectedResolutionMountOrdinal,
         path: &str,
         candidates: &[SemanticId],
-    ) -> StoreResult<Option<super::GoContextIdentity>>;
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        Option<super::GoContextIdentity>,
+        super::resolution_operation::go_world::GoReadError,
+    >;
 }
 
 /// Borrowed operation authority for implicit inputs. The memo checks the

@@ -785,8 +785,10 @@ pub fn search_file_contents(
     // than silently searching an empty file set (#3092).
     let path_filter = params.file_path.as_deref().and_then(|raw| {
         match resolver.classify_selector(raw) {
-            WorkspacePathSelector::Invalid => None,
-            WorkspacePathSelector::Unmatched => {
+            // Only a blank selector means no restriction. A malformed glob
+            // must select no files and remain visible to the caller.
+            WorkspacePathSelector::Invalid if !filter_requested => None,
+            WorkspacePathSelector::Invalid | WorkspacePathSelector::Unmatched => {
                 unmatched_paths.push(raw.trim().to_string());
                 Some(WorkspacePathSelector::Unmatched)
             }

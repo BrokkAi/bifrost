@@ -1628,6 +1628,8 @@ impl ReceiverLevelSelection {
 }
 
 struct ExplicitReceiverCursor {
+    passed_reference: bool,
+    passed_shared_reference: bool,
     context: ExplicitReceiverContext,
     selection: ReceiverLevelSelection,
     visited: HashSet<(ResolutionTypeRef, SelectedReceiverInstantiation)>,
@@ -1948,6 +1950,8 @@ impl DemandQualifiedFrame {
                                 ))
                                 .collect(),
                                 steps: 0,
+                                passed_reference: false,
+                                passed_shared_reference: false,
                                 initial_reference_depth: context.value.ty().reference_indirection(),
                             });
                         }
@@ -2111,6 +2115,14 @@ impl DemandQualifiedFrame {
             }
             self.advanced = true;
             cursor.steps += 1;
+            cursor.passed_reference |= cursor.context.value.ty().reference_indirection() != 0;
+            cursor.passed_shared_reference |= cursor
+                .context
+                .value
+                .ty()
+                .layers()
+                .reference_mutability()
+                .any(|mutable| !mutable);
             cursor.context.value = step.values[0];
             cursor.context.instantiation = step.instantiation;
             cursor.context.completion = cursor.context.completion.combine(&step.completion);
@@ -2139,6 +2151,13 @@ impl DemandQualifiedFrame {
                 );
             }
             let mut prepared = self.template.clone();
+            prepared.prior_receiver = if cursor.passed_reference {
+                super::PriorRustReceiver::Reference {
+                    shared: cursor.passed_shared_reference,
+                }
+            } else {
+                super::PriorRustReceiver::Owned
+            };
             prepared
                 .routes
                 .retain(|route| route.row().qualifier_slot() == cursor.context.receiver_slot);

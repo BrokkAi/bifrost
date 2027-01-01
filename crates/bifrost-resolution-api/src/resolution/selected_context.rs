@@ -477,8 +477,13 @@ pub fn classify_selected_root_path_half(
             || path.start().symbols().tail().is_some()
             || !start.is_empty()
             || end.len() < 3
-            || !matches!(path.precedence(), [step]
+            || !matches!(path.precedence(), [.., step]
                 if step.tier == PrecedenceTier::PackageOrModule && step.ordinal <= 1)
+            // Only a lexical fall-through root ranks below its lexical
+            // candidates first, one step per choice it yields on.
+            || !path.precedence()[..path.precedence().len() - 1]
+                .iter()
+                .all(|step| step.tier == PrecedenceTier::LexicalBinding)
         {
             return Ok(None);
         }

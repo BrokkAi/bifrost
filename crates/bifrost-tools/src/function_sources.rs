@@ -5,6 +5,9 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{
 };
 use brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, Language, ProjectFile};
+use brokk_bifrost_core::analyzer::query_batch::{
+    KnownNonIndexedReason, SourceAdmissionRefusalCode,
+};
 use brokk_bifrost_core::analyzer::tree_walk::expanded_comment_start;
 use brokk_bifrost_core::path_utils;
 use schemars::JsonSchema;
@@ -112,6 +115,11 @@ pub fn list_function_sources(
     analyzer: &dyn IAnalyzer,
     params: ListFunctionSourcesParams,
 ) -> ListFunctionSourcesResult {
+    // The inventory needs each declaration's name and test verdict, not its
+    // resolution. Rust reads both from the source walk of the Cargo targets,
+    // so a cold workspace does not prepare Rust resolution for this request.
+    // The retry below still runs for a request the source reader cannot serve.
+    let _source_placement = AnalyzerQueryScope::with_source_declaration_placement(analyzer);
     crate::result_incomplete::retry_rust_placement(
         analyzer,
         None,
@@ -133,28 +141,106 @@ fn canonical_requested_file(root: &std::path::Path, path: &str) -> Option<Projec
     (path_utils::rel_path_string(&file) == *path).then_some(file)
 }
 
+// Match path_utils::rel_path_string without constructing a ProjectFile from
+// an unvalidated refusal path. The workspace slash formatter preserves Unix backslashes.
+fn refusal_display_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+// A display key has one owner, multiple owners (None), or no certified owner
+// (absent). Even a file without callable declarations can share a key.
+fn workspace_refusal_owners(
+    analyzer: &dyn IAnalyzer,
+    inventory: &FileDeclarationsInventory,
+) -> HashMap<String, Option<std::path::PathBuf>> {
+    use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+    let indexed = analyzer.indexed_source_files();
+    let mut gaps = indexed
+        .incomplete_reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            QueryIncompleteReason::SourceAdmissionRefusal { path } => Some(path.as_path()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    gaps.sort_unstable();
+    for path in &gaps {
+        analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+            format!("source {path:?} was refused admission and was not searched").into(),
+        ));
+    }
+    let mut owners = HashMap::new();
+    // Indexed inventories name unaccounted membership with an unknown
+    // inventory reason. Live OID refusals alone can make the batch incomplete
+    // while still naming every missing path. Only those gaps can be included
+    // in the collision check below.
+    if inventory.refused.is_empty()
+        || (!indexed.complete && gaps.is_empty())
+        || gaps.len() != indexed.incomplete_reasons.len()
+    {
+        return owners;
+    }
+    let paths = indexed
+        .rows
+        .iter()
+        .map(|file| file.rel_path())
+        .chain(
+            indexed
+                .known_non_indexed
+                .iter()
+                .chain(&inventory.refused)
+                .map(|entry| entry.path()),
+        )
+        .chain(gaps);
+    for path in paths {
+        owners
+            .entry(refusal_display_path(path))
+            .and_modify(|owner| {
+                if owner.as_deref() != Some(path) {
+                    *owner = None;
+                }
+            })
+            .or_insert_with(|| Some(path.to_path_buf()));
+    }
+    owners
+}
+
 fn list_function_sources_once(
     analyzer: &dyn IAnalyzer,
     params: ListFunctionSourcesParams,
 ) -> ListFunctionSourcesResult {
     list_function_sources_with_selection(analyzer, params, |paths| match paths {
-        // The workspace inventory has no typed answer on master yet; #12226
-        // slice 3 (and #21632 for whole-workspace refusal skips) replaces this
-        // arm with `all_declarations_answer()`.
+        // #12226 will supply both from all_declarations_answer().
         None => brokk_bifrost_core::analyzer::query_read_incomplete::LookupOutcome::Found(
             FileDeclarationsInventory {
                 units: analyzer.all_declarations().collect(),
-                refused: Vec::new(),
+                refused: analyzer
+                    .known_refused_sources()
+                    .into_iter()
+                    .filter_map(|(_, entry)| {
+                        matches!(
+                            entry.reason(),
+                            KnownNonIndexedReason::SourceAdmissionRefused { .. }
+                        )
+                        .then_some(entry)
+                    })
+                    .collect(),
             },
         ),
         Some(paths) => {
             let root = analyzer.project().root();
-            let mut files = paths
-                .iter()
-                .filter_map(|path| canonical_requested_file(root, path))
-                .collect::<Vec<_>>();
-            // `paths` is a hash set; a fixed order names the same failing file every run.
-            files.sort();
+            // Report invalid paths in stable order too.
+            let mut paths = paths.iter().collect::<Vec<_>>();
+            paths.sort_unstable();
+            let mut files = paths.into_iter().filter_map(|path| {
+                let file = canonical_requested_file(root, path);
+                if file.is_none() {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        format!("requested path {path:?} is not a canonical workspace-relative path; it cannot name an indexed file").into(),
+                    ));
+                }
+                file
+            }).collect::<Vec<_>>();
             let languages = analyzer.languages();
             files.retain(|file| {
                 if languages.contains(&Language::from_path(file.rel_path()))
@@ -270,8 +356,11 @@ fn list_function_sources_with_selection(
                 .push((unit, is_test));
         }
     });
-    use brokk_bifrost_core::analyzer::query_batch::{
-        KnownNonIndexedReason, SourceAdmissionRefusalCode,
+    let workspace_owners = if requested_files.is_none() {
+        inventory.refused.sort();
+        workspace_refusal_owners(analyzer, &inventory)
+    } else {
+        HashMap::new()
     };
     let mut refused = Vec::new();
     for entry in inventory.refused {
@@ -279,14 +368,28 @@ fn list_function_sources_with_selection(
         else {
             continue;
         };
-        let file = ProjectFile::new(root, entry.path());
-        if requested_files
-            .as_ref()
-            .is_some_and(|requested| requested.contains(&file))
-            && !by_file.contains_key(&file)
-            && analyzer.indexed_blob_oid(&file) == Some(*blob_oid)
-        {
-            let rel_path = path_utils::rel_path_string(&file);
+        let path = entry.path();
+        let rel_path = refusal_display_path(path);
+        let report_gap = || {
+            analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                format!("source-admission refused file {path:?} has no unique workspace-relative display path; its skip cannot be reported").into(),
+            ));
+        };
+        let Some(file) =
+            canonical_requested_file(root, &rel_path).filter(|file| file.rel_path() == path)
+        else {
+            report_gap();
+            continue;
+        };
+        if !by_file.contains_key(&file) && analyzer.indexed_blob_oid(&file) == Some(*blob_oid) {
+            if let Some(requested) = &requested_files {
+                if !requested.contains(&file) {
+                    continue;
+                }
+            } else if workspace_owners.get(&rel_path).and_then(Option::as_deref) != Some(path) {
+                report_gap();
+                continue;
+            }
             let code = match code {
                 SourceAdmissionRefusalCode::Binary => "binary",
                 SourceAdmissionRefusalCode::ProofRejected => "proof_rejected",
@@ -826,7 +929,9 @@ mod tests {
     }
 
     #[test]
-    #[brokk_bifrost_test_macros::hardwon("#21537: one refused file discarded a function inventory")]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21537+#21632: refused files lost inventory records or workspace skips"
+    )]
     fn refused_function_sources_are_reported_per_file() {
         use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
         use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
@@ -856,7 +961,7 @@ mod tests {
             (Some(vec!["a.js"]), 1, 0, false),
             (Some(vec!["dist/b-min.js"]), 0, 1, false),
             (Some(vec!["a.js", "dist/b-min.js"]), 1, 1, false),
-            (None, 1, 0, false),
+            (None, 1, 1, false),
             (
                 Some(vec!["a.js", "dist/b-min.js", "missing.js"]),
                 1,
@@ -939,7 +1044,7 @@ mod tests {
                 (Some(vec!["a.js"]), 1, 0, false),
                 (Some(vec!["dist/b-min.js"]), 0, 1, false),
                 (Some(vec!["a.js", "dist/b-min.js"]), 1, 1, false),
-                (None, 1, 0, false),
+                (None, 1, 1, false),
                 (
                     Some(vec!["a.js", "dist/b-min.js", "missing.js"]),
                     1,
@@ -1160,6 +1265,102 @@ mod tests {
                 .any(|record| record.name == "healthy"),
             "{workspace:?}"
         );
+        assert!(!workspace.incomplete.is_empty(), "{workspace:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21632: a refused backslash name silently vanished from explicit requests"
+    )]
+    fn refused_literal_request_is_incomplete() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        let bundle = format!("function {}() {{}}", "x".repeat(20_000));
+        let project = InlineTestProject::new()
+            .file(r"src\bundle.js", &bundle)
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
+        for path in ["src/bundle.js", r"src\bundle.js"] {
+            let result = list_function_sources(
+                &analyzer,
+                ListFunctionSourcesParams {
+                    paths: Some(vec![path.into()]),
+                    include_tests: true,
+                },
+            );
+
+            assert!(
+                result.summary.skipped_files.is_empty() && result.records.is_empty(),
+                "{result:?}"
+            );
+            assert!(
+                result
+                    .incomplete
+                    .iter()
+                    .any(|gap| gap.detail.as_ref().is_some_and(
+                        |detail| detail.contains(path) || detail.contains(&format!("{path:?}"))
+                    )),
+                "{path:?}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21632: ambiguous workspace refusals silently disappeared from function inventories"
+    )]
+    fn refused_ambiguous_workspace_paths_are_incomplete() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        let bundle = format!("function {}() {{}}", "x".repeat(20_000));
+        let callable = "function ok() {}\n";
+        let empty = "const x = 1;\n";
+        for (healthy, source, refused) in [
+            ("src/bundle.js", callable, r"src\bundle.js"),
+            ("src/bundle.js", empty, r"src\bundle.js"),
+            (r"src\bundle.js", empty, "src/bundle.js"),
+            ("empty.js", empty, r"\evil.js"),
+        ] {
+            let project = InlineTestProject::new()
+                .file("a.js", "function healthy() {}\n")
+                .file("other.js", &bundle)
+                .file(healthy, source)
+                .file(refused, &bundle)
+                .build();
+            let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
+            let result = list_function_sources(
+                &analyzer,
+                ListFunctionSourcesParams {
+                    paths: None,
+                    include_tests: true,
+                },
+            );
+            assert!(
+                result.records.iter().any(|r| r.name == "healthy"),
+                "{result:?}"
+            );
+            assert_eq!(
+                result.records.iter().any(|r| r.name == "ok"),
+                source == callable,
+                "{result:?}"
+            );
+            let literal = if refused == "src/bundle.js" {
+                healthy
+            } else {
+                refused
+            };
+            assert!(
+                result.incomplete.iter().any(|gap| gap
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.contains(&format!("{literal:?}")))),
+                "{refused:?}: {result:?}"
+            );
+            assert_eq!(result.summary.skipped_files.len(), 1, "{result:?}");
+            assert_eq!(result.summary.skipped_files[0].rel_path, "other.js");
+        }
     }
 
     #[cfg(unix)]
@@ -1716,12 +1917,6 @@ mod tests {
                     "src/module.ts",
                     "tests/helper.py",
                 ]),
-                Some(vec![
-                    "./pkg/api.py",
-                    "pkg/../pkg/api.py",
-                    "src\\lib.rs",
-                    absolute.as_str(),
-                ]),
                 Some(vec!["methods.cpp", "src/lib.rs", "pkg/api.py"]),
                 Some(vec!["pkg/api.py", "src/lib.rs", "methods.cpp"]),
             ] {
@@ -1751,14 +1946,23 @@ mod tests {
                 },
             );
             assert!(!healthy.records.is_empty(), "{healthy:?}");
+            let invalid = [
+                "missing.py",
+                "missing.cpp",
+                "./pkg/api.py",
+                "pkg/../pkg/api.py",
+                "src\\lib.rs",
+                absolute.as_str(),
+            ];
             let partial = list_function_sources(
                 analyzer,
                 ListFunctionSourcesParams {
-                    paths: Some(vec![
-                        "pkg/api.py".into(),
-                        "missing.py".into(),
-                        "missing.cpp".into(),
-                    ]),
+                    paths: Some(
+                        std::iter::once("pkg/api.py")
+                            .chain(invalid)
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
                     include_tests,
                 },
             );
@@ -1767,12 +1971,12 @@ mod tests {
                 serde_json::to_value(&healthy.records).unwrap(),
                 "{partial:?}"
             );
-            assert_eq!(partial.incomplete.len(), 2, "{partial:?}");
-            for path in ["missing.py", "missing.cpp"] {
+            assert_eq!(partial.incomplete.len(), invalid.len(), "{partial:?}");
+            for path in invalid {
                 assert!(partial.incomplete.iter().any(|reason| {
                     reason.reason
                         == crate::result_incomplete::ToolResultIncompleteReason::SemanticEvidenceIncomplete
-                        && reason.detail.as_deref().is_some_and(|detail| detail.contains(path))
+                        && reason.detail.as_deref().is_some_and(|detail| detail.contains(path) || detail.contains(&format!("{path:?}")))
                 }), "{partial:?}");
             }
         }
@@ -2040,5 +2244,172 @@ mod tests {
                 record.site_id
             );
         }
+    }
+
+    /// A cold workspace names Rust functions and marks test code from the
+    /// source walk of its Cargo targets, without preparing Rust resolution.
+    #[test]
+    fn rust_inventory_answers_from_the_source_walk_without_resolution() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"placed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "#[path = \"detail/by_path.rs\"]\npub mod renamed;\n\
+                 pub mod host {\n    include!(\"included.rs\");\n}\n\
+                 #[cfg(test)]\nmod checks;\n\
+                 #[cfg(unknown_flag)]\nmod undecided;\n\
+                 pub fn root() {}\n",
+            )
+            .file("src/detail/by_path.rs", "pub fn by_path() {}\n")
+            .file("src/included.rs", "pub fn included() {}\n")
+            .file("src/checks.rs", "pub fn helper() {}\n")
+            .file("src/undecided.rs", "pub fn undecided() {}\n")
+            .file("src/unmounted.rs", "pub fn unmounted() {}\n")
+            .file("tests/it.rs", "pub fn integration() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let listed = || {
+            let result =
+                list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+            let mut records: Vec<_> = result
+                .records
+                .iter()
+                .map(|record| {
+                    (
+                        record.rel_path.clone(),
+                        record.fq_name.clone(),
+                        record.is_test,
+                    )
+                })
+                .collect();
+            records.sort();
+            (records, format!("{:?}", result.incomplete))
+        };
+        let (records, incomplete) = listed();
+        assert_eq!(
+            (
+                records
+                    .iter()
+                    .map(|(path, name, is_test)| (path.as_str(), name.as_str(), *is_test))
+                    .collect::<Vec<_>>(),
+                incomplete.as_str()
+            ),
+            (
+                vec![
+                    ("src/checks.rs", "placed.checks.helper", Some(true)),
+                    (
+                        "src/detail/by_path.rs",
+                        "placed.renamed.by_path",
+                        Some(false)
+                    ),
+                    ("src/included.rs", "placed.host.included", Some(false)),
+                    ("src/lib.rs", "placed.root", Some(false)),
+                    (
+                        "src/unmounted.rs",
+                        "placed.unmounted.unmounted",
+                        Some(false)
+                    ),
+                    ("tests/it.rs", "placed.tests.it.integration", Some(true)),
+                ],
+                // The walk cannot decide `unknown_flag`, so src/undecided.rs
+                // has no record.
+                "[ToolResultIncomplete { reason: SemanticEvidenceIncomplete, detail: Some(\"rust_placement_gap\") }]"
+            )
+        );
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let snapshot = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()["rust"]
+            .clone();
+        assert!(
+            !store.rust_resolution_context_ready(&snapshot).unwrap(),
+            "the inventory must not prepare Rust resolution"
+        );
+        // The answer does not depend on whether resolution was prepared since.
+        crate::engine_tests::prepare_rust_resolution(&workspace);
+        assert!(store.rust_resolution_context_ready(&snapshot).unwrap());
+        assert_eq!(listed(), (records, incomplete));
+    }
+
+    /// A file no Cargo target compiles that includes a file outside the Rust
+    /// selection can hide a mount of any file, so a file with no proven
+    /// production route has no test verdict.
+    #[test]
+    fn rust_inventory_leaves_test_verdicts_open_when_an_unmounted_file_hides_mounts() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"placed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "#[cfg(test)]\nmod checks;\npub fn root() {}\n",
+            )
+            .file("src/checks.rs", "pub fn helper() {}\n")
+            .file("scratch/orphan.rs", "include!(\"generated.inc\");\n")
+            .file("scratch/generated.inc", "mod hidden;\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let result =
+            list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+        let mut records: Vec<_> = result
+            .records
+            .iter()
+            .map(|record| (record.rel_path.as_str(), record.is_test))
+            .collect();
+        records.sort();
+        assert_eq!(
+            (records, format!("{:?}", result.incomplete)),
+            (
+                vec![("src/checks.rs", None), ("src/lib.rs", Some(false))],
+                "[]".to_owned()
+            )
+        );
+    }
+
+    /// One inventory request builds the source walk index once, also when the
+    /// retention budget keeps none of it between reads.
+    #[test]
+    fn rust_inventory_builds_the_source_walk_index_once_without_retention() {
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"placed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod a;\npub fn root() {}\npub fn other() {}\n",
+            )
+            .file("src/a.rs", "pub fn a() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            retention_budget_bytes: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let result =
+            list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+        assert_eq!(
+            (result.records.len(), format!("{:?}", result.incomplete)),
+            (3, "[]".to_owned())
+        );
+        assert_eq!(store.rust_source_placement_index_builds(), 1);
+        // The budget retained nothing: a read outside the request builds again.
+        let snapshots = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap();
+        store
+            .rust_source_placement_index(&snapshots, &brokk_bifrost_core::CancellationToken::new())
+            .unwrap();
+        assert_eq!(store.rust_source_placement_index_builds(), 2);
     }
 }

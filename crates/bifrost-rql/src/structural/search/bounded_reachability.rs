@@ -157,10 +157,11 @@ pub(crate) fn probe_bounded_reachability_candidates_in_files_backend(
                 "resolution is still being prepared".to_owned(),
             );
         }
-        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }) => {
-            return BoundedReachabilityProbeOutcome::Incomplete(
-                "resolution is not prepared for this snapshot".to_owned(),
-            );
+        Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+            cause,
+            ..
+        }) => {
+            return BoundedReachabilityProbeOutcome::Incomplete(cause.snapshot_message());
         }
         Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
             return BoundedReachabilityProbeOutcome::Incomplete(

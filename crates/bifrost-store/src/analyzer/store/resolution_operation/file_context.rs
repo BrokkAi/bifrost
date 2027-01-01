@@ -143,6 +143,9 @@ impl SelectedResolutionOperation<'_, '_> {
         request: &PeerSelection,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<SelectedResolutionMountOrdinal>>> {
+        // An ignored caller sees production peers plus only itself; the
+        // package-wide memo must never hold the set of every ignored file.
+        assert_ne!(request.source_role, "ignored");
         {
             let plans = self.file_context_reads.peer_plans.borrow();
             if let Some(peers) = plans.peers.get(request) {

@@ -15,6 +15,8 @@
 //! the unproven channel rather than being guessed into the proven set or dropped.
 
 use super::KotlinGraphSource;
+use super::inverted::kotlin_constructor_metadata_accepts_arity;
+use crate::graph_hits::UsageTypeResolution;
 use crate::kotlin::graph::resolver::{
     KotlinNameResolver, KotlinResolutionCtx, ReceiverTargetMatch, TargetKind, TargetSpec,
     binding_type_fq_name, kotlin_callable_arities, nearest_enclosing_member_unit,
@@ -72,6 +74,7 @@ pub struct ScanCtx<'a> {
     pub spec: &'a TargetSpec,
     pub names: &'a KotlinNameResolver<'a>,
     pub usages: &'a mut UsageAccumulator,
+    uncertain_recursive_reference: bool,
     pub enclosing_cache: HashMap<(usize, usize), hits::EnclosingContext>,
     /// Value bindings visible at the node being visited, and what type each one
     /// has when the scan could establish it.
@@ -84,7 +87,7 @@ pub struct ScanCtx<'a> {
     pub receiver_match_cache: HashMap<String, ReceiverTargetMatch>,
     /// The type each declaration declares, resolved in its own file's scope.
     /// A chain expression asks this of the same callee once per link.
-    pub declared_type_cache: HashMap<String, Option<String>>,
+    pub declared_type_cache: HashMap<CodeUnit, Option<String>>,
     /// Scope depth at which the innermost enclosing class body was entered, so a
     /// bare property reference can tell a local that shadows it from a local
     /// declared outside the class entirely.
@@ -145,7 +148,7 @@ impl KotlinResolutionCtx for ScanCtx<'_> {
         owners
     }
 
-    fn declared_type_cache(&mut self) -> &mut HashMap<String, Option<String>> {
+    fn declared_type_cache(&mut self) -> &mut HashMap<CodeUnit, Option<String>> {
         &mut self.declared_type_cache
     }
 }
@@ -155,7 +158,8 @@ impl KotlinResolutionCtx for ScanCtx<'_> {
 /// The caller prepares source, line starts, and the parsed tree once per file
 /// and replays only this resolution pass when its relational frontier
 /// discovers a new dependency layer, so a replay costs resolution work rather
-/// than a reparse.
+/// than a reparse. Returns whether an unresolved explicit callable reference
+/// inside the target itself could not be represented as a usage hit.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_parsed_file(
     graph: &KotlinGraphSource<'_>,
@@ -166,9 +170,9 @@ pub fn scan_parsed_file(
     root: Node<'_>,
     spec: &TargetSpec,
     usages: &mut UsageAccumulator,
-) {
+) -> bool {
     if usages.limit_reached() {
-        return;
+        return false;
     }
     let names = KotlinNameResolver::new(graph, token, file, root, source);
     let mut type_parameters: TypeParameterScopes = Vec::new();
@@ -180,6 +184,7 @@ pub fn scan_parsed_file(
         spec,
         names: &names,
         usages,
+        uncertain_recursive_reference: false,
         enclosing_cache: HashMap::default(),
         bindings: LocalInferenceEngine::new(LocalInferenceConfig::default()),
         receiver_match_cache: HashMap::default(),
@@ -193,6 +198,7 @@ pub fn scan_parsed_file(
         ancestor_cache: HashMap::default(),
     };
     walk(root, token, &mut ctx, &mut type_parameters);
+    ctx.uncertain_recursive_reference
 }
 
 /// Type-parameter names in scope, innermost frame last.
@@ -298,6 +304,23 @@ fn record_reference(
     ctx: &mut ScanCtx<'_>,
     types: &TypeParameterScopes,
 ) {
+    if let Some(member) = super::explicit_callable_member(node) {
+        let name = crate::kotlin::declarations::kotlin_identifier_text(member, ctx.source);
+        if ctx
+            .names
+            .callable_reference_names(name)
+            .any(|candidate| candidate == ctx.spec.member_name)
+        {
+            // HitRecorder excludes the target as its own caller. Preserve the
+            // uncertainty without counting a possible recursive reference.
+            if hits::enclosing_context(member, ctx).enclosing.as_ref() == Some(&ctx.spec.target) {
+                ctx.uncertain_recursive_reference = true;
+            } else {
+                hits::push_unproven_hit(member, ctx);
+            }
+        }
+        return;
+    }
     match ctx.spec.kind {
         TargetKind::Type => record_type_reference(node, ctx, types),
         TargetKind::Constructor => record_constructor_reference(node, ctx),
@@ -343,10 +366,28 @@ fn record_constructor_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     let Some((token, components)) = constructed_type_components(callee, ctx) else {
         return;
     };
-    if ctx
+    let resolution = ctx
         .names
-        .resolve_type_components(&components, token.start_byte())
-        .is_some_and(|resolved| resolved == owner)
+        .resolve_type_resolution(&components, token.start_byte());
+    // The owner competes with another class of the same spelling, so the call
+    // may construct either: unproven evidence, never a proven hit (#23556).
+    // Two things rule it out, as in the edge scan: a local or parameter named
+    // like a dotted callee's leading segment makes it a member call on that
+    // value, and a target without constructor metadata is an ordinary member.
+    if let UsageTypeResolution::Ambiguous(candidates) = &resolution {
+        if candidates.iter().any(|unit| unit.fq_name() == owner)
+            && kotlin_constructor_metadata_accepts_arity(
+                ctx.graph.index.signature_metadata(&ctx.spec.target),
+                arity,
+            )
+        {
+            hits::push_unproven_hit(token, ctx);
+        }
+        return;
+    }
+    if resolution
+        .into_unique()
+        .is_some_and(|unit| unit.fq_name() == owner)
     {
         // Zero-parameter primary constructors need not have an indexed unit;
         // they cannot coexist with another known zero-parameter constructor.
@@ -394,7 +435,17 @@ fn constructed_type_components<'tree>(
     ctx: &ScanCtx<'_>,
 ) -> Option<(Node<'tree>, Vec<String>)> {
     let (terminal, segments) = kotlin_constructed_type_name_nodes(callee)?;
-    let components = kotlin_constructed_type_components(callee.kind(), &segments, ctx.source)?;
+    // A dotted callee names a type only under the same rule as the edge scan:
+    // `.` links and no local value at its head, else it is a member call.
+    let components = if kotlin_is_navigation_kind(callee.kind()) {
+        crate::kotlin::graph::resolver::kotlin_qualifier_navigation_components(
+            callee,
+            ctx.source,
+            &ctx.bindings,
+        )?
+    } else {
+        kotlin_constructed_type_components(callee.kind(), &segments, ctx.source)?
+    };
     if callee.kind() == "simple_identifier"
         && ctx.bindings.is_shadowed(node_text(terminal, ctx.source))
     {
@@ -433,14 +484,8 @@ fn callable_has_competitor(
         }
         competing |= ctx.bindings.is_shadowed(&ctx.spec.member_name);
         // A bare name in a lambda may bind to an unknown implicit receiver.
-        let mut ancestor = node.parent();
-        while let Some(current) = ancestor {
-            if current.kind() == "lambda_literal" {
-                competing = true;
-                break;
-            }
-            ancestor = current.parent();
-        }
+        // So may one in an extension body, through the extension receiver.
+        competing |= inside_lambda(node) || inside_extension_receiver_scope(node);
         // Local declarations are not indexed; scan the enclosing function once.
         let key = (scope.start_byte(), arity);
         competing |= *ctx.callable_competitors.entry(key).or_insert_with(|| {
@@ -590,6 +635,9 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
     let Some(callee) = kotlin_callee(call) else {
         return;
     };
+    if super::explicit_callable_member(callee).is_some() {
+        return;
+    }
     let arity = kotlin_call_arity(call);
     match callee.kind() {
         kind if kotlin_is_navigation_kind(kind) => {
@@ -664,7 +712,10 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
             )
             .is_some_and(|resolved| resolved == ctx.spec.fq_name)
         {
-            if callable_has_competitor(token, arity, None, ctx) {
+            if inside_lambda(token)
+                || inside_extension_receiver_scope(token)
+                || callable_has_competitor(token, arity, None, ctx)
+            {
                 hits::push_unproven_hit(token, ctx);
             } else {
                 hits::push_hit(token, ctx);
@@ -673,20 +724,33 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
         return;
     }
 
+    // A lambda or an extension declaration between the name and the enclosing
+    // classes supplies an implicit receiver that Kotlin tries first. The scan
+    // does not type it, so the name may bind to the target through it, or to
+    // another member through it, whatever the enclosing classes declare. A
+    // callable reference that writes its own receiver never reaches it.
+    let implicit_receiver = inside_lambda(token) || inside_extension_receiver_scope(token);
     // A member named without a receiver is an implicit-`this` reference, which
     // is same-owner under the uniform #1014 policy — but only when the name
     // really does resolve to the target from here.
     let owners = ctx.enclosing_owner_fq_names(token);
     if let Some(found) = nearest_enclosing_member_unit(&owners, &ctx.spec.member_name, arity, ctx) {
         if found.fq_name() == ctx.spec.fq_name {
-            if callable_has_competitor(token, arity, None, ctx) {
+            if implicit_receiver || callable_has_competitor(token, arity, None, ctx) {
                 hits::push_unproven_hit(token, ctx);
             } else {
                 hits::push_self_receiver_hit(token, ctx);
             }
+        } else if implicit_receiver {
+            hits::push_unproven_hit(token, ctx);
         }
         // The nearest enclosing owner that declares the name is the one the
-        // reference binds to; a further-out one cannot also answer it.
+        // reference binds to; a further-out one cannot also answer it. Only an
+        // untyped implicit receiver, which is nearer still, can.
+        return;
+    }
+    if implicit_receiver {
+        hits::push_unproven_hit(token, ctx);
         return;
     }
     // Not reachable through any enclosing scope: an import may still bring it in.
@@ -706,9 +770,75 @@ fn record_bare_reference(token: Node<'_>, ctx: &mut ScanCtx<'_>, arity: Option<u
     }
 }
 
+/// Whether `node` lies inside a lambda literal, which may declare a receiver
+/// the scan cannot see.
+pub(super) fn inside_lambda(node: Node<'_>) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        if current.kind() == "lambda_literal" {
+            return true;
+        }
+        ancestor = current.parent();
+    }
+    false
+}
+
+/// Whether `node` lies inside an extension function or property, or an
+/// anonymous function that may declare a receiver.
+///
+/// Kotlin tries an extension receiver before the dispatch receivers of the
+/// enclosing classes. The grammar gives an anonymous function's receiver no
+/// field, so any type written before its parameters counts as one. An accessor
+/// written on the line after its property parses as the property's next
+/// sibling rather than its child.
+pub(super) fn inside_extension_receiver_scope(node: Node<'_>) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        let receiver = match current.kind() {
+            "function_declaration" | "property_declaration" => {
+                current.child_by_field_name("receiver").is_some()
+            }
+            "getter" | "setter" => accessor_property(current)
+                .is_some_and(|property| property.child_by_field_name("receiver").is_some()),
+            "anonymous_function" => {
+                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(current)
+                    .find(|child| !child.is_extra())
+                    .is_some_and(|child| child.kind() != "function_value_parameters")
+            }
+            _ => false,
+        };
+        if receiver {
+            return true;
+        }
+        ancestor = current.parent();
+    }
+    false
+}
+
+/// The property an accessor belongs to: its parent, or the nearest earlier
+/// sibling property when the accessor was parsed beside it.
+fn accessor_property(accessor: Node<'_>) -> Option<Node<'_>> {
+    if let Some(parent) = accessor
+        .parent()
+        .filter(|parent| parent.kind() == "property_declaration")
+    {
+        return Some(parent);
+    }
+    let mut sibling = accessor.prev_named_sibling();
+    while let Some(previous) = sibling {
+        match previous.kind() {
+            "property_declaration" => return Some(previous),
+            "getter" | "setter" | "line_comment" | "multiline_comment" => {}
+            _ => return None,
+        }
+        sibling = previous.prev_named_sibling();
+    }
+    None
+}
+
 /// Record `::name`, a callable reference.
 fn record_callable_reference(reference: Node<'_>, ctx: &mut ScanCtx<'_>) {
-    let Some((_, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
+    let Some((None, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
     else {
         return;
     };
@@ -823,10 +953,11 @@ fn record_bare_property_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     // A navigation's member is reached through the navigation arm, with its
     // receiver; recording it here as well would report it twice and without
     // proof.
-    if node
-        .parent()
-        .is_some_and(|parent| parent.kind() == "navigation_suffix")
-    {
+    if node.parent().is_some_and(|parent| {
+        parent.kind() == "navigation_suffix"
+            || (parent.kind() == "callable_reference"
+                && super::explicit_callable_member(parent).is_some())
+    }) {
         return;
     }
     // A named argument's label names a parameter, not a property.
@@ -919,12 +1050,52 @@ fn record_constructed_type_reference(call: Node<'_>, ctx: &mut ScanCtx<'_>) {
     if name.is_empty() || name != ctx.spec.member_name || ctx.bindings.is_shadowed(name) {
         return;
     }
-    if ctx
+    let resolution = ctx
         .names
-        .resolve_type_components(&[name.to_string()], callee.start_byte())
-        .is_some_and(|resolved| resolved == ctx.spec.fq_name)
-    {
-        hits::push_hit(callee, ctx);
+        .resolve_type_resolution(&[name.to_string()], callee.start_byte());
+    record_resolved_type_hit(callee, &resolution, ctx);
+}
+
+/// How a resolved type name relates to the query target.
+enum TypeResolutionMatch {
+    /// The name uniquely denotes the target.
+    Proven,
+    /// The name is ambiguous and the target is one of its candidates.
+    Unproven,
+    Other,
+}
+
+fn type_resolution_match(
+    resolution: &UsageTypeResolution,
+    spec: &TargetSpec,
+) -> TypeResolutionMatch {
+    match resolution {
+        UsageTypeResolution::Unique(unit) if unit.fq_name() == spec.fq_name => {
+            TypeResolutionMatch::Proven
+        }
+        UsageTypeResolution::Ambiguous(candidates)
+            if candidates.iter().any(|unit| unit.fq_name() == spec.fq_name) =>
+        {
+            TypeResolutionMatch::Unproven
+        }
+        UsageTypeResolution::Unique(_)
+        | UsageTypeResolution::Ambiguous(_)
+        | UsageTypeResolution::Missing => TypeResolutionMatch::Other,
+    }
+}
+
+/// Record `node` as a proven hit when `resolution` uniquely names the target and
+/// as an unproven one when the target is among the candidates of an ambiguous
+/// name.
+fn record_resolved_type_hit(
+    node: Node<'_>,
+    resolution: &UsageTypeResolution,
+    ctx: &mut ScanCtx<'_>,
+) {
+    match type_resolution_match(resolution, ctx.spec) {
+        TypeResolutionMatch::Proven => hits::push_hit(node, ctx),
+        TypeResolutionMatch::Unproven => hits::push_unproven_hit(node, ctx),
+        TypeResolutionMatch::Other => {}
     }
 }
 
@@ -987,13 +1158,13 @@ fn record_type_name_segments(
     {
         return;
     }
-    visit_resolved_type_name_prefixes(segments, ctx.source, ctx.names, |segment, resolved| {
-        if resolved == ctx.spec.fq_name {
-            hits::push_hit(segment, ctx);
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+    visit_resolved_type_name_prefixes(segments, ctx.source, ctx.names, |segment, resolution| {
+        match type_resolution_match(&resolution, ctx.spec) {
+            TypeResolutionMatch::Proven => hits::push_hit(segment, ctx),
+            TypeResolutionMatch::Unproven => hits::push_unproven_hit(segment, ctx),
+            TypeResolutionMatch::Other => return ControlFlow::Continue(()),
         }
+        ControlFlow::Break(())
     });
 }
 
@@ -1016,11 +1187,8 @@ fn record_qualifier_reference(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     {
         return;
     }
-    if ctx
+    let resolution = ctx
         .names
-        .resolve_type_components(&[name.to_string()], node.start_byte())
-        .is_some_and(|resolved| resolved == ctx.spec.fq_name)
-    {
-        hits::push_hit(node, ctx);
-    }
+        .resolve_type_resolution(&[name.to_string()], node.start_byte());
+    record_resolved_type_hit(node, &resolution, ctx);
 }

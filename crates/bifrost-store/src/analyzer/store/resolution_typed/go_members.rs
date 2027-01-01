@@ -223,8 +223,11 @@ pub(super) fn read(
                 } else if method == Some(true) {
                     let receiver_kind: Option<i64> = row.get(4)?;
                     GoMemberDeclarationKind::Method {
+                        // Kind 7 is a generic receiver `T[P]`, a value receiver;
+                        // `*T[P]` is kind 1. A parenthesized receiver (kind 8)
+                        // stays unknown.
                         pointer_receiver: match receiver_kind {
-                            Some(0) => Some(false),
+                            Some(0 | 7) => Some(false),
                             Some(1) => Some(true),
                             _ => None,
                         },
@@ -481,10 +484,14 @@ fn selected_production_declaring_package(
     cancellation: &CancellationToken,
 ) -> StoreResult<Option<crate::analyzer::resolution::go_external_authority::GoDeclaringPackage>> {
     let mount = source.mount(ordinal)?;
-    let context_id = binder
-        .bind_context(ordinal, &mount.persisted_relative_path, definitions)?
-        .map(|context| context.context_id)
-        .or(fallback_context);
+    let context_id = go_member_read!(binder.bind_context(
+        ordinal,
+        &mount.persisted_relative_path,
+        definitions,
+        cancellation
+    ))
+    .map(|context| context.context_id)
+    .or(fallback_context);
     let Some(context_id) = context_id else {
         return Ok(Some(
             crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Indeterminate,
@@ -675,10 +682,8 @@ pub(super) fn owner_proofs(
 // Exact selected publication, including transient files whose package placement
 // is proven unchanged. Incompleteness is not exclusion: only an explicit ignored
 // role removes a candidate, without requiring its package to be complete.
-pub(in crate::analyzer::store) static SOURCE_PARTICIPATION: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"
+pub(in crate::analyzer::store) const SOURCE_PARTICIPATION: &str = concat!(
+    r#"
 /* selected_go_deferred_member_participation */
 WITH probe AS (
   SELECT request.key AS request_key, mount.blob_id, mount.persisted_relative_path,
@@ -697,13 +702,13 @@ SELECT probe.request_key, source.source_role, package.provider_provenance,
               WHERE json_extract(gap.value,'$.code')='source_cgo_build_selection_unavailable'
                 AND json_extract(gap.value,'$.evidence.path')=probe.persisted_relative_path)
 FROM probe
-{}
+"#,
+    super::super::resolution_operation::go_context::go_context_source_file_by_version_join!(),
+    r#"
 LEFT JOIN main.source_go_manifests facts ON facts.blob_id=probe.blob_id
 WHERE versions.file_version_id=probe.file_version_id AND package.context_id=probe.context_id
-"#,
-            super::super::resolution_operation::go_context::GO_CONTEXT_SOURCE_FILE_BY_VERSION_JOIN
-        )
-    });
+"#
+);
 
 pub(super) fn source_participation(
     source: &SelectedResolutionTypedSource<'_, '_>,
@@ -762,11 +767,12 @@ pub(super) fn source_participation(
         if mount.semantic_language != crate::analyzer::Language::Go {
             continue;
         }
-        if let Some(context) = binder.bind_context(
+        if let Some(context) = go_member_read!(binder.bind_context(
             SelectedResolutionMountOrdinal::new(ordinal),
             &mount.persisted_relative_path,
             definitions,
-        )? {
+            cancellation
+        )) {
             groups
                 .entry((context.context_id, context.revision))
                 .or_default()
@@ -822,9 +828,13 @@ pub(super) fn source_participation(
                 continue;
             }
             if let Some((active_context, _)) = binder.active_world()
-                && binder
-                    .bind_context(ordinal, &mount.persisted_relative_path, definitions)?
-                    .is_some_and(|owner| owner.context_id != active_context)
+                && go_member_read!(binder.bind_context(
+                    ordinal,
+                    &mount.persisted_relative_path,
+                    definitions,
+                    cancellation
+                ))
+                .is_some_and(|owner| owner.context_id != active_context)
             {
                 continue;
             }
@@ -1033,9 +1043,12 @@ pub(super) fn package_member_sources(
             continue;
         }
         let mount = source.mount(ordinal)?;
-        let Some(context) =
-            binder.bind_context(ordinal, &mount.persisted_relative_path, definitions)?
-        else {
+        let Some(context) = go_member_read!(binder.bind_context(
+            ordinal,
+            &mount.persisted_relative_path,
+            definitions,
+            cancellation
+        )) else {
             continue;
         };
         let Some(members) = source.read_statement(cancellation, |connection| {
@@ -1059,9 +1072,6 @@ pub(super) fn package_member_sources(
     Ok(Some(packages))
 }
 
-// Participation is evaluated in an exact selected publication. Definition
-// queries bind that publication through caller ownership; demand providers
-// already have it, including target-only vendor and dependency packages.
 fn source_participation_in_context(
     connection: &rusqlite::Connection,
     requests: &str,
@@ -1069,40 +1079,46 @@ fn source_participation_in_context(
     revision: i64,
     cancellation: &CancellationToken,
 ) -> StoreResult<Option<Vec<(usize, String)>>> {
-    let mut statement = connection.prepare_cached(&SOURCE_PARTICIPATION)?;
+    let mut statement = connection.prepare_cached(SOURCE_PARTICIPATION)?;
     let mut rows = statement.query(rusqlite::params![requests, context_id, revision])?;
     let mut selected = Vec::new();
     while let Some(row) = rows.next()? {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
-        let role: String = row.get(1)?;
-        let provenance: String = row.get(2)?;
-        if provenance == "source_inventory" && role != "ignored" {
-            let path: String = row.get(3)?;
-            let directive: Option<bool> = row.get(4)?;
-            let version: Option<i64> = row.get(5)?;
-            let cgo_unselected: bool = row.get(6)?;
-            // Source inventory lists constrained and cgo files without
-            // selecting them. Only discovery proves their participation.
-            if cgo_unselected
-                || version
-                    != Some(
-                        brokk_bifrost_core::analyzer::go_facts::GO_BUILD_SELECTION_FACTS_VERSION,
-                    )
-                || directive.is_none_or(|directive| {
-                    brokk_bifrost_go::packages::source_path_has_build_constraints(
-                        std::path::Path::new(&path),
-                        directive,
-                    )
-                })
-            {
-                continue;
-            }
+        if let Some(entry) = participation_row(row)? {
+            selected.push(entry);
         }
-        selected.push((row.get::<_, usize>(0)?, role));
     }
     Ok(Some(selected))
+}
+
+pub(in crate::analyzer::store) fn participation_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<(usize, String)>> {
+    let role: String = row.get(1)?;
+    let provenance: String = row.get(2)?;
+    if provenance == "source_inventory" && role != "ignored" {
+        let path: String = row.get(3)?;
+        let directive: Option<bool> = row.get(4)?;
+        let version: Option<i64> = row.get(5)?;
+        let cgo_unselected: bool = row.get(6)?;
+        // Source inventory lists constrained and cgo files without
+        // selecting them. Only discovery proves their participation.
+        if cgo_unselected
+            || version
+                != Some(brokk_bifrost_core::analyzer::go_facts::GO_BUILD_SELECTION_FACTS_VERSION)
+            || directive.is_none_or(|directive| {
+                brokk_bifrost_go::packages::source_path_has_build_constraints(
+                    std::path::Path::new(&path),
+                    directive,
+                )
+            })
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some((row.get(0)?, role)))
 }
 
 pub(in crate::analyzer::store) fn package_member_sources_in_context(

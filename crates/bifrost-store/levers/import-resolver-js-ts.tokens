@@ -7,3 +7,6 @@
 22124-pr2-jsts-covered-prefix-guard
 22101-pr2-js-ts-path-equivalence
 22308-pr4-jsts-unavailable-config-probe
+# #21769: nested conditional root export fallback arrays order their alternatives.
+21769-nested-root-fallback-groups
+22577-special-file-symlink-provenance

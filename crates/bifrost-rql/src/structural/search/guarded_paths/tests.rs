@@ -10903,12 +10903,60 @@ fn recurrence_rows_are_admitted_against_the_allowance() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20594: rejecting non-unit fallthrough made written returns look exhaustive"
+)]
+fn upstream_rejected_fallthrough_prevents_a_complete_return_set() {
+    use super::value_transfers_interproc::FORCE_CONTRADICTION;
+
+    let source =
+        "fn g(x: i32) -> i32 { if x > 0 { return x; } let _ = x; }\nfn f(a: i32) -> i32 { g(a) }";
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
+    assert!(
+        diagnostics.iter().any(|(_, cause, message)| {
+            *cause == Incompleteness::Content && message.contains("unmodeled divergence")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(
+        rows.iter().any(|row| !row.call_frames.is_empty()),
+        "{rows:?}"
+    );
+    FORCE_CONTRADICTION.set(true);
+    let (contradicted, _) = value_transfer_result(source, "f", 1);
+    FORCE_CONTRADICTION.set(false);
+    assert!(
+        contradicted.iter().any(|row| row.open.iter().any(|open| {
+            open.detail
+                .contains("the route sets are not proven complete")
+        })),
+        "{contradicted:?}"
+    );
+    for set in [&rows, &contradicted] {
+        assert!(
+            set.iter().all(|row| !row.complete
+                && row.open.iter().any(|open| {
+                    open.kind == GuardedPathOpenKind::SemanticGap
+                        && open.detail.contains("unmodeled divergence")
+                })),
+            "{set:?}"
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20594: a prior target's live bindings were refunded before the next target"
+)]
 fn a_rowless_target_keeps_its_own_open_row_beside_the_other_targets_rows() {
+    use super::value_transfers_interproc::BINDING_EVENTS;
+
     // The call is entered through two targets; the summary of the first fails once,
     // so it has no rows and a cut, and the second has its row. Each stands alone:
     // the second's composed row is kept, and the first has an open row of its own
     // that says why, instead of its reasons being lost in the other's rows.
-    let source = "fn g() -> i32 { 7 }\nfn f() -> i32 { g() }";
+    let source = "fn g(x: i32) -> i32 { 7 }\nfn f() -> i32 { g(1) }";
+    BINDING_EVENTS.with_borrow_mut(Vec::clear);
     super::value_transfers_interproc::ENTER_TARGET_TWICE.with(|twice| twice.set(true));
     super::exit_run::FAIL_SUMMARY_OF.with(|name| {
         *name.borrow_mut() = Some((
@@ -10939,6 +10987,9 @@ fn a_rowless_target_keeps_its_own_open_row_beside_the_other_targets_rows() {
     assert_eq!(open.len(), 1, "{rows:?} {diagnostics:?}");
     let ids: std::collections::HashSet<_> = rows.iter().map(|row| &row.transfer_id).collect();
     assert_eq!(ids.len(), rows.len(), "{rows:?}");
+    BINDING_EVENTS.with_borrow(|events| {
+        assert_eq!(events.as_slice(), ["drop", "refund", "drop"]);
+    });
 }
 
 #[test]
@@ -11397,18 +11448,18 @@ fn every_value_transfer_frontier_with_a_range_is_built_from_its_site() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20594: refused working bindings produced a spurious content diagnostic"
+)]
 fn bindings_that_do_not_fit_leave_the_target_open_with_a_retention_cut() {
     // The target's bindings are held while its summaries are built, so they are
     // charged as working bytes. When that is refused the target is not entered:
     // its row stays open and the set is cut by the resident budget, once.
-    let params: String = (0..24).map(|i| format!("p{i}: i32, ")).collect();
-    let args: String = (0..24).map(|_| "a, ".to_owned()).collect();
-    let source =
-        format!("fn callee({params}) -> i32 {{ p0 }}\nfn f(a: i32) -> i32 {{ callee({args}) }}");
-    let (whole, _) = value_transfer_result(&source, "f", 1);
+    let source = "fn callee(x: i32) -> i32 { x }\nfn f(a: i32) -> i32 { callee(a) }";
+    let (whole, _) = value_transfer_result(source, "f", 1);
     assert!(whole.iter().any(|row| row.complete), "{whole:?}");
     super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(true));
-    let (rows, diagnostics) = value_transfer_result(&source, "f", 1);
+    let (rows, diagnostics) = value_transfer_result(source, "f", 1);
     super::value_transfers_interproc::REFUSE_BINDING_CHARGE.with(|refuse| refuse.set(false));
     assert!(!rows.is_empty(), "{diagnostics:?}");
     for row in &rows {
@@ -11418,13 +11469,22 @@ fn bindings_that_do_not_fit_leave_the_target_open_with_a_retention_cut() {
             "the target was not entered: {row:?}"
         );
         assert!(
-            row.open.iter().any(|open| open
-                .detail
-                .contains("bindings of callee could not be retained")),
+            row.open.iter().any(|open| {
+                open.kind == GuardedPathOpenKind::BudgetExceeded
+                    && open
+                        .detail
+                        .contains("bindings of callee could not be retained")
+            }),
             "{:?}",
             row.open
         );
     }
+    assert!(
+        !diagnostics.iter().any(|(_, cause, message)| {
+            *cause == Incompleteness::Content && message.contains("bindings of callee")
+        }),
+        "{diagnostics:?}"
+    );
     let stops = budget_stops(&diagnostics);
     assert_eq!(stops.len(), 1, "{diagnostics:?}");
     assert!(stops[0].contains("by the resident budget"), "{stops:?}");
@@ -11508,6 +11568,84 @@ fn a_trait_implementation_is_never_a_complete_caller_discovery() {
             row.open
         );
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20609: a local helper inherited its enclosing trait method's external callers"
+)]
+fn incoming_trait_membership_stops_at_the_method_body() {
+    let source = r#"
+        struct S;
+        trait T { fn run(&self, x: i32); }
+        impl T for S {
+            #[inline]
+            fn run(&self, x: i32) {
+                fn helper(v: i32) {}
+                helper(1);
+            }
+        }
+    "#;
+    for (kind, name, member) in [("method", "run", true), ("function", "helper", false)] {
+        let (rows, _) = input_port_rows(source, kind, name, 1);
+        assert!(!rows.is_empty(), "{name}");
+        for row in rows {
+            assert_eq!(
+                row.open.iter().any(|open| {
+                    open.kind == GuardedPathOpenKind::IncompleteCallers
+                        && open.detail.contains("implements a trait")
+                }),
+                member,
+                "{name}: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#20609: composed input rows restored caller gaps omitted by the discovery cap"
+)]
+fn incoming_composed_rows_respect_the_caller_reason_cap() {
+    use super::value_transfers_interproc::REASON_CAP;
+
+    // The incomplete caller inventory contributes a shared discovery gap.
+    // Omit it at the seed and check the composed row does not restore it.
+    let source = "const fn sink(x: i32) { if x > 0 { sink(x - 1); } } fn caller() { sink(1); }
+                  const A: () = sink(2);";
+    let previous = REASON_CAP.replace(0);
+    let (rows, _) = input_port_rows(source, "function", "sink", 1);
+    REASON_CAP.set(previous);
+    let row = rows
+        .iter()
+        .find(|row| !row.call_frames.is_empty())
+        .expect("composed caller");
+    assert!(
+        row.open.iter().any(|open| {
+            open.kind == GuardedPathOpenKind::BudgetExceeded
+                && open.detail == "1 more reasons omitted"
+        }),
+        "{row:?}"
+    );
+    assert!(
+        !row.open
+            .iter()
+            .any(|open| open.kind == GuardedPathOpenKind::IncompleteCallers),
+        "{row:?}"
+    );
+    // The recursive edge also has a chain-local discovery gap. Its own
+    // call-site frontier remains separate from the two omitted reasons.
+    let recursive = rows
+        .iter()
+        .find(|row| row.call_frames.is_empty())
+        .expect("recursive caller");
+    assert!(
+        recursive.open.iter().any(|open| {
+            open.kind == GuardedPathOpenKind::BudgetExceeded
+                && open.detail == "2 more reasons omitted"
+        }),
+        "{recursive:?}"
+    );
 }
 
 #[test]

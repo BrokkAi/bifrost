@@ -400,6 +400,7 @@ mod control;
 mod inventory;
 #[expect(dead_code)]
 mod properties;
+pub(super) use properties::TypeNames;
 mod syntax;
 pub(crate) use syntax::declaration_container_kind;
 

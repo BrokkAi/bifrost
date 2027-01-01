@@ -1110,6 +1110,25 @@ fn declarator_step(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// The operator closest to the declared name determines whether the binding
+/// itself is a reference. Follow the same spine as declarator_name_node:
+/// S::*&r binds a reference, while &(*p)(int &x) binds a pointer.
+pub fn declarator_binds_reference(declarator: Node<'_>) -> bool {
+    std::iter::successors(Some(declarator), |node| declarator_step(*node))
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                "reference_declarator"
+                    | "pointer_declarator"
+                    | "pointer_type_declarator"
+                    | "array_declarator"
+                    | "function_declarator"
+            )
+        })
+        .last()
+        .is_some_and(|node| node.kind() == "reference_declarator")
+}
+
 pub fn declarator_name_node(declarator: Node<'_>) -> Option<Node<'_>> {
     std::iter::successors(Some(declarator), |node| declarator_step(*node)).find(|node| {
         matches!(
@@ -2755,6 +2774,36 @@ mod tests {
             None,
             "a function-type parameter remains outside callable binding ownership"
         );
+    }
+
+    #[test]
+    #[hardwon("#22160: qualification hid a member-pointer reference on the declared name's spine")]
+    fn reference_binding_uses_the_operator_nearest_the_name() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .unwrap();
+        for (source, expected) in [
+            ("int S::*&r = p;", true),
+            ("int N::S::*&&r = get();", true),
+            ("int (S::*&r)(int) = p;", true),
+            ("int (*&r)(int) = p;", true),
+            ("int (&r)[4]{a};", true),
+            ("int S::*p = &S::n;", false),
+            ("int (*p)(int &x);", false),
+            ("int &(*p)(int);", false),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+            let declaration = root.named_child(0).unwrap();
+            let declarator = declaration.child_by_field_name("declarator").unwrap();
+            assert_eq!(
+                super::declarator_binds_reference(declarator),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

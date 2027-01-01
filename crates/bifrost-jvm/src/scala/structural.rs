@@ -33,6 +33,7 @@ use brokk_bifrost_core::analyzer::structural::spec::{
     LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
+use brokk_bifrost_core::analyzer::tree_walk::non_comment_named_children;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -960,7 +961,7 @@ fn scala_binding_activation(binder: Node<'_>, scope: Range) -> Option<BindingAct
             })
         }
         "enumerator" => {
-            let generated_from = form.named_child(1)?;
+            let generated_from = non_comment_named_children(form).nth(1)?;
             let for_expression = nearest_ancestor(form, |kind| kind == "for_expression")?;
             Some(BindingActivation {
                 kind: BindingKind::LoopVariable,

@@ -139,6 +139,7 @@ const fn incomplete_reason_label(reason: super::PolicyIncompleteReason) -> &'sta
         R::RuleDeadlineExceeded => b"rule-deadline-exceeded",
         R::StaleWorkspaceMembership => b"stale-workspace-membership",
         R::DeclaredInconclusive => b"declared-inconclusive",
+        R::MayProofIncomplete => b"may-proof-incomplete",
     }
 }
 

@@ -1,7 +1,7 @@
 //! Request-local overlay module-route invalidation for Rust declaration placements.
 //!
 //! Admitted Rust summary placements describe the persisted workspace revision.
-//! When an unsaved overlay buffer modifies, adds, or removes a Rust host file
+//! When a live overlay modifies, adds, or removes a Rust host file
 //! in a way that changes its structured module routes (`mod`, `#[path]`,
 //! `include!`, inline `mod` nesting, `#[cfg]`, or item-position macros), the
 //! target files and module paths affected by the change must report typed
@@ -699,6 +699,11 @@ fn combined_activation(
     } else {
         RustSelectedActivation::Unknown
     }
+}
+
+fn include_dirs(rel_path: &str) -> (Option<String>, Option<String>) {
+    let dir = parent_dir(rel_path);
+    (Some(dir.to_owned()), Some(dir.to_owned()))
 }
 
 fn parent_dir(rel_path: &str) -> &str {
@@ -2546,7 +2551,8 @@ fn build_rust_overlay_delta_from_inputs(
         ancestors: Vec<String>,
     }
     let mut added_target_queue: VecDeque<TransitiveTarget> = VecDeque::new();
-    let mut added_target_seen: HashSet<(i64, String, String)> = HashSet::default();
+    type AddedTargetKey = (i64, String, String, Option<String>, Option<String>);
+    let mut added_target_seen: HashSet<AddedTargetKey> = HashSet::default();
     let mut added_walk_steps = 0usize;
     let mut topology_atoms: HashMap<i64, BTreeSet<String>> = HashMap::default();
 
@@ -2822,7 +2828,11 @@ fn build_rust_overlay_delta_from_inputs(
             }
 
             // 4. Added edges (side 1 minus persisted side 0 + topology).
-            let (root_module_dir, root_path_dir) = container_dirs(conn, summary_id, root_module)?;
+            let (root_module_dir, root_path_dir) = if placement.source_kind == "include" {
+                include_dirs(&changed.rel_path)
+            } else {
+                container_dirs(conn, summary_id, root_module)?
+            };
 
             // 4a. Added external `mod` / `#[path]` routes.
             for new_route in &changed.side_1.module_routes {
@@ -2920,6 +2930,8 @@ fn build_rust_overlay_delta_from_inputs(
                                 summary_id,
                                 child_mod.clone(),
                                 target_path.clone(),
+                                next_mod_dir.clone(),
+                                next_path_dir.clone(),
                             )) {
                                 added_walk_steps += 1;
                                 added_target_queue.push_back(TransitiveTarget {
@@ -3055,12 +3067,7 @@ fn build_rust_overlay_delta_from_inputs(
                     Some(target_path) => {
                         delta.invalidated_files.insert(target_path.clone());
                         delta.insert_added_file_topology(target_path.clone(), summary_id);
-                        let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
-                            root_module_dir.clone(),
-                            root_path_dir.clone(),
-                            &new_inc.parent_chain,
-                            &new_inc.inline_paths,
-                        );
+                        let (scope_mod_dir, scope_path_dir) = include_dirs(&target_path);
                         if added_walk_steps >= MAX_OVERLAY_TARGET_WALK_STEPS {
                             delta.global_invalidated = true;
                             delta.broadly_invalidated_topologies.insert(summary_id);
@@ -3072,6 +3079,8 @@ fn build_rust_overlay_delta_from_inputs(
                             summary_id,
                             host_mod.clone(),
                             target_path.clone(),
+                            scope_mod_dir.clone(),
+                            scope_path_dir.clone(),
                         )) {
                             added_walk_steps += 1;
                             added_target_queue.push_back(TransitiveTarget {
@@ -3564,6 +3573,8 @@ fn build_rust_overlay_delta_from_inputs(
                     } else {
                         "mod_declaration"
                     };
+                    let next_mod_dir = module_file_dir(kind, &next_path);
+                    let next_path_dir = Some(parent_dir(&next_path).to_owned());
                     let is_cutoff = target.depth >= MAX_OVERLAY_TARGET_WALK_DEPTH
                         || added_walk_steps >= MAX_OVERLAY_TARGET_WALK_STEPS;
                     let is_cycle = target
@@ -3585,6 +3596,8 @@ fn build_rust_overlay_delta_from_inputs(
                         target.summary_id,
                         child_mod.clone(),
                         next_path.clone(),
+                        next_mod_dir.clone(),
+                        next_path_dir.clone(),
                     )) {
                         added_walk_steps += 1;
                         let mut next_ancestors = target.ancestors.clone();
@@ -3595,8 +3608,8 @@ fn build_rust_overlay_delta_from_inputs(
                             cfg_atoms: target.cfg_atoms.clone(),
                             module_path: child_mod.clone(),
                             rel_path: next_path.clone(),
-                            module_dir: module_file_dir(kind, &next_path),
-                            path_dir: Some(parent_dir(&next_path).to_owned()),
+                            module_dir: next_mod_dir,
+                            path_dir: next_path_dir,
                             depth: target.depth + 1,
                             ancestors: next_ancestors,
                         });
@@ -3628,12 +3641,7 @@ fn build_rust_overlay_delta_from_inputs(
             if let Some(next_path) = join_relative(dir, &inc.relative_path) {
                 delta.invalidated_files.insert(next_path.clone());
                 delta.insert_added_file_topology(next_path.clone(), target.summary_id);
-                let (scope_mod_dir, scope_path_dir) = advance_dirs_for_chain(
-                    target.module_dir.clone(),
-                    target.path_dir.clone(),
-                    &inc.parent_chain,
-                    &inc.inline_paths,
-                );
+                let (scope_mod_dir, scope_path_dir) = include_dirs(&next_path);
                 let is_cutoff = target.depth >= MAX_OVERLAY_TARGET_WALK_DEPTH
                     || added_walk_steps >= MAX_OVERLAY_TARGET_WALK_STEPS;
                 let is_cycle = target
@@ -3655,6 +3663,8 @@ fn build_rust_overlay_delta_from_inputs(
                     target.summary_id,
                     host_mod.clone(),
                     next_path.clone(),
+                    scope_mod_dir.clone(),
+                    scope_path_dir.clone(),
                 )) {
                     added_walk_steps += 1;
                     let mut next_ancestors = target.ancestors.clone();

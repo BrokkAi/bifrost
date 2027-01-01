@@ -27,7 +27,8 @@ use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
 use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
 use brokk_bifrost_core::analyzer::tree_walk::{
-    first_named_descendant_of_kind_inclusive, node_range,
+    first_named_descendant_of_kind_inclusive, node_range, non_comment_named_child_count,
+    non_comment_named_children,
 };
 use brokk_bifrost_core::hash::HashMap;
 use tree_sitter::{Node, Tree};
@@ -1652,6 +1653,7 @@ impl ScalaVisitor<'_, '_> {
             is_constructor,
             scala_declared_visibility(node),
         )
+        .with_declaration_only(node.kind() == "function_declaration")
         .with_callable_override_modifier(scala_override_modifier(node))
         .with_extension_receiver_type(extension_receiver_type.map(|receiver_type| {
             scala_node_text(receiver_type, self.source)
@@ -1914,7 +1916,7 @@ fn scala_method_signature_key(
         key.push_str(&normalize(scala_node_text(receiver_type, source)));
         key.push(')');
     }
-    let generic_arity = type_parameters.map_or(0, |parameters| parameters.named_child_count());
+    let generic_arity = type_parameters.map_or(0, non_comment_named_child_count);
     if generic_arity > 0 {
         key.push('[');
         key.push_str(&generic_arity.to_string());
@@ -2076,8 +2078,7 @@ fn scala_structured_type_identity(
                 "generic_type" => {
                     let base = current.child_by_field_name("type")?;
                     let arguments = current.child_by_field_name("type_arguments")?;
-                    let mut cursor = arguments.walk();
-                    let argument_nodes = arguments.named_children(&mut cursor).collect::<Vec<_>>();
+                    let argument_nodes = non_comment_named_children(arguments).collect::<Vec<_>>();
                     if argument_nodes.is_empty() {
                         return None;
                     }
@@ -2094,9 +2095,7 @@ fn scala_structured_type_identity(
                 }
                 // An annotation does not change the nominal receiver type.
                 "annotated_type" => {
-                    let mut cursor = current.walk();
-                    let mut types = current
-                        .named_children(&mut cursor)
+                    let mut types = non_comment_named_children(current)
                         .filter(|child| child.kind() != "annotation");
                     let base = types.next()?;
                     if types.next().is_some() {
@@ -2139,8 +2138,7 @@ fn scala_structured_named_type(
                 path.push(segment.to_string());
             }
             "stable_identifier" | "stable_type_identifier" => {
-                let mut cursor = current.walk();
-                let mut children = current.named_children(&mut cursor).collect::<Vec<_>>();
+                let mut children = non_comment_named_children(current).collect::<Vec<_>>();
                 children.reverse();
                 stack.extend(children);
             }
@@ -2595,6 +2593,101 @@ mod same_package_and_extension_tests {
             .expect("Scala parser")
             .expect("Scala syntax tree");
         parse_scala_file(&file, source, &tree)
+    }
+
+    /// The signature key and return-type identity of the callable `name`.
+    fn signature_key_and_return_identity(source: &str, name: &str) -> (String, String) {
+        let parsed = parse(source);
+        let unit = parsed
+            .declarations()
+            .iter()
+            .find(|unit| unit.identifier() == name && unit.is_function())
+            .unwrap_or_else(|| panic!("{name} must be declared in {source}"));
+        let identity = parsed
+            .signature_metadata
+            .get(unit)
+            .and_then(|metadata| metadata.first())
+            .and_then(|metadata| metadata.return_type_identity())
+            .map(|identity| format!("{identity:?}"))
+            .unwrap_or_else(|| panic!("{name} must keep a return identity in {source}"));
+        (unit.signature().unwrap_or_default().to_owned(), identity)
+    }
+
+    #[test]
+    #[hardwon(
+        "#23546: Scala declaration walks counted comment extras as type parameters, type arguments and annotated-type children"
+    )]
+    fn comment_extras_do_not_change_callable_type_keys_or_identities() {
+        let plain = "object C { def f[T](x: T): Pair[A, B] = ??? }";
+        let (plain_key, plain_identity) = signature_key_and_return_identity(plain, "f");
+        assert!(plain_key.starts_with("[1]"), "{plain_key}");
+
+        // A comment beside a type parameter must not raise the generic arity,
+        // and one beside a type argument must not add an argument.
+        let commented = "object C { def f[/*c*/ T /*d*/](x: T): Pair[/*c*/ A, /*d*/ B] = ??? }";
+        let (key, identity) = signature_key_and_return_identity(commented, "f");
+        assert_eq!(key, plain_key);
+        assert_eq!(identity, plain_identity);
+
+        // A comment inside an annotated type must not make it look like two
+        // base types; the annotation is the only thing the walk may drop.
+        let annotated = "object C { def f(x: Int): Box /*c*/ @deprecated = ??? }";
+        let (_, annotated_identity) = signature_key_and_return_identity(annotated, "f");
+        let (_, annotated_plain_identity) = signature_key_and_return_identity(
+            "object C { def f(x: Int): Box @deprecated = ??? }",
+            "f",
+        );
+        assert_eq!(annotated_identity, annotated_plain_identity);
+
+        // A comment between the segments of a qualified type name.
+        let stable = "object C { def f(x: Int): a./*c*/B = ??? }";
+        let (_, stable_identity) = signature_key_and_return_identity(stable, "f");
+        let (_, stable_plain_identity) =
+            signature_key_and_return_identity("object C { def f(x: Int): a.B = ??? }", "f");
+        assert_eq!(stable_identity, stable_plain_identity);
+    }
+
+    #[test]
+    #[hardwon(
+        "#23546: Scala declaration walks must skip only comment extras so a recovery ERROR extra still fails the type identity closed"
+    )]
+    fn recovery_error_extras_in_type_arguments_fail_the_identity_closed() {
+        let source = "object C { def f(x: Int): Pair[A,, B] = ??? }";
+        let tree = crate::scala::language::parse_tree(source)
+            .expect("Scala parser")
+            .expect("Scala syntax tree");
+        let mut arguments = None;
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "type_arguments" {
+                arguments = Some(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        let arguments = arguments.expect("type arguments must parse");
+        let mut cursor = arguments.walk();
+        assert!(
+            arguments
+                .named_children(&mut cursor)
+                .any(|child| child.is_extra() && child.kind() == "ERROR"),
+            "the input must produce an ERROR extra among the type arguments: {}",
+            arguments.to_sexp()
+        );
+        let parsed = parse(source);
+        let unit = parsed
+            .declarations()
+            .iter()
+            .find(|unit| unit.identifier() == "f" && unit.is_function())
+            .expect("f must be declared");
+        assert!(
+            parsed
+                .signature_metadata
+                .get(unit)
+                .and_then(|metadata| metadata.first())
+                .is_some_and(|metadata| metadata.return_type_identity().is_none()),
+            "a damaged type argument list must not yield a complete identity"
+        );
     }
 
     #[test]

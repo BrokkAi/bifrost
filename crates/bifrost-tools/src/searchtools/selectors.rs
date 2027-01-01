@@ -25,6 +25,7 @@ use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_cpp::identity::cpp_callable_unit_role;
+use std::ops::ControlFlow;
 
 pub(crate) type DefinitionCandidateKey = (
     String,
@@ -1623,46 +1624,86 @@ fn resolve_selectable_definition_groups_bounded(
     budget: FuzzyResolveBudget<'_>,
     resolve: impl Fn(&dyn IAnalyzer, &str) -> Result<NameLookup<CodeUnitResolution>, FuzzyResolveStop>,
 ) -> Result<NameLookup<SelectableDefinitionGroups>, FuzzyResolveStop> {
-    let selector = split_workspace_definition_selector(analyzer, input);
-    let (mut anchor, mut lookup) = match selector {
-        DefinitionSelector::Name(name) => (None, name),
-        DefinitionSelector::FileAnchored { anchor, lookup } => (Some(anchor), lookup),
+    let mut scoped = match scoped_name_lookup_bounded(analyzer, input, budget, &resolve)? {
+        ControlFlow::Continue(scoped) => scoped,
+        ControlFlow::Break(path_error) => return Ok(path_error),
     };
     // Slash-free dotted prefixes are basename guesses only after a symbol miss (#21197).
-    let explicit_path_selector = anchor
-        .is_none()
-        .then(|| split_explicit_path_qualified_definition_selector(analyzer, input))
-        .flatten();
-    let non_rust_only = anchor.is_none()
-        && is_non_rust_selector_target(analyzer, input, explicit_path_selector.as_ref());
-    let mut resolution = match &anchor {
-        Some(anchor) => {
-            anchor_scoped_codeunit_resolution_bounded(analyzer, anchor, lookup, budget)?
-        }
-        None if non_rust_only => {
-            non_rust_exact_codeunit_resolution_bounded(analyzer, lookup, budget)?
-        }
-        None => resolve(analyzer, lookup)?,
-    };
-    if resolution.is(|found| matches!(found, CodeUnitResolution::NotFound))
-        && anchor.is_none()
-        && let Some(path_selector) = explicit_path_selector
-            .or_else(|| dotted_slash_free_file_symbol_selector(analyzer, input))
+    if scoped.admits_slash_free_guess()
+        && let Some(guess) = dotted_slash_free_file_symbol_selector(analyzer, input)
+        && let ControlFlow::Break(path_error) =
+            scoped.adopt_path_selector_bounded(analyzer, input, guess, budget)?
     {
+        return Ok(path_error);
+    }
+    selectable_groups_from_scoped_lookup(analyzer, token, input, scoped, &resolve)
+}
+
+/// The first stage of [`resolve_selectable_definitions_bounded`]: the name
+/// lookup in the selector's explicit scope (`#`, `::`, `:` or a path-bearing
+/// dotted prefix), without the slash-free dotted basename guess. A caller that
+/// runs another symbol stage after a miss (`get_symbol_sources`) uses this, so
+/// an intermediate miss never probes basenames; the caller makes the slash-free
+/// guess itself once its last symbol stage misses (#22681).
+pub(crate) fn resolve_scoped_selectable_definitions_bounded(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    input: &str,
+    budget: FuzzyResolveBudget<'_>,
+    resolve: impl Fn(&dyn IAnalyzer, &str) -> Result<NameLookup<CodeUnitResolution>, FuzzyResolveStop>,
+) -> Result<NameLookup<SelectableDefinitionResolution>, FuzzyResolveStop> {
+    let groups = match scoped_name_lookup_bounded(analyzer, input, budget, &resolve)? {
+        ControlFlow::Continue(scoped) => {
+            selectable_groups_from_scoped_lookup(analyzer, token, input, scoped, &resolve)?
+        }
+        ControlFlow::Break(path_error) => path_error,
+    };
+    Ok(groups.map(|groups| selectable_resolution_from_groups(input, groups)))
+}
+
+/// A selector's name lookup in its explicit scope, before any slash-free
+/// dotted guess.
+struct ScopedNameLookup<'a> {
+    anchor: Option<String>,
+    lookup: &'a str,
+    resolution: NameLookup<CodeUnitResolution>,
+    /// An explicit path anchor claimed the input; no slash-free guess may
+    /// stand in for it.
+    explicit_path: bool,
+}
+
+impl<'a> ScopedNameLookup<'a> {
+    fn admits_slash_free_guess(&self) -> bool {
+        self.anchor.is_none()
+            && !self.explicit_path
+            && self
+                .resolution
+                .is(|found| matches!(found, CodeUnitResolution::NotFound))
+    }
+
+    /// Replace a workspace miss with the lookup in the file a path selector
+    /// names, or break with the path error that answers instead.
+    fn adopt_path_selector_bounded(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        input: &str,
+        path_selector: PathQualifiedSelector<'a>,
+        budget: FuzzyResolveBudget<'_>,
+    ) -> Result<ControlFlow<NameLookup<SelectableDefinitionGroups>>, FuzzyResolveStop> {
         match path_selector {
             // The user named the file: its scoped lookup is the answer.
             PathQualifiedSelector::Resolved {
                 anchor: path_anchor,
                 lookup: path_lookup,
             } => {
-                resolution = anchor_scoped_codeunit_resolution_bounded(
+                self.resolution = anchor_scoped_codeunit_resolution_bounded(
                     analyzer,
                     &path_anchor,
                     path_lookup,
                     budget,
                 )?;
-                anchor = Some(path_anchor);
-                lookup = path_lookup;
+                self.anchor = Some(path_anchor);
+                self.lookup = path_lookup;
             }
             // We inferred the file from a dotted prefix: the guess counts only
             // on a usable hit. A miss leaves the workspace lookup, and the
@@ -1680,33 +1721,99 @@ fn resolve_selectable_definition_groups_bounded(
                 if guess.is(|found| matches!(found, CodeUnitResolution::NotFound)) {
                     guess.probe();
                 } else {
-                    resolution = guess;
-                    anchor = Some(path_anchor);
-                    lookup = path_lookup;
+                    self.resolution = guess;
+                    self.anchor = Some(path_anchor);
+                    self.lookup = path_lookup;
                 }
             }
             // A path error answers no name question.
             PathQualifiedSelector::AmbiguousPath(item) => {
-                return Ok(NameLookup::unasked(SelectableDefinitionGroups::NotFound(
-                    not_found_input(
+                return Ok(ControlFlow::Break(NameLookup::unasked(
+                    SelectableDefinitionGroups::NotFound(not_found_input(
                         input,
                         Some(format!(
                             "path is ambiguous; retry with one of: {}",
                             item.matches.join(", ")
                         )),
-                    ),
+                    )),
                 )));
             }
             PathQualifiedSelector::Blocked {
                 input: anchor,
                 kind,
             } => {
-                return Ok(NameLookup::unasked(SelectableDefinitionGroups::NotFound(
-                    not_found_input(input, Some(blocked_input_message(&anchor, kind))),
+                return Ok(ControlFlow::Break(NameLookup::unasked(
+                    SelectableDefinitionGroups::NotFound(not_found_input(
+                        input,
+                        Some(blocked_input_message(&anchor, kind)),
+                    )),
                 )));
             }
         }
+        Ok(ControlFlow::Continue(()))
     }
+}
+
+fn scoped_name_lookup_bounded<'a>(
+    analyzer: &dyn IAnalyzer,
+    input: &'a str,
+    budget: FuzzyResolveBudget<'_>,
+    resolve: &impl Fn(&dyn IAnalyzer, &str) -> Result<NameLookup<CodeUnitResolution>, FuzzyResolveStop>,
+) -> Result<
+    ControlFlow<NameLookup<SelectableDefinitionGroups>, ScopedNameLookup<'a>>,
+    FuzzyResolveStop,
+> {
+    let (anchor, lookup) = match split_workspace_definition_selector(analyzer, input) {
+        DefinitionSelector::Name(name) => (None, name),
+        DefinitionSelector::FileAnchored { anchor, lookup } => (Some(anchor), lookup),
+    };
+    let explicit_path_selector = anchor
+        .is_none()
+        .then(|| split_explicit_path_qualified_definition_selector(analyzer, input))
+        .flatten();
+    let non_rust_only = anchor.is_none()
+        && is_non_rust_selector_target(analyzer, input, explicit_path_selector.as_ref());
+    let resolution = match &anchor {
+        Some(anchor) => {
+            anchor_scoped_codeunit_resolution_bounded(analyzer, anchor, lookup, budget)?
+        }
+        None if non_rust_only => {
+            non_rust_exact_codeunit_resolution_bounded(analyzer, lookup, budget)?
+        }
+        None => resolve(analyzer, lookup)?,
+    };
+    let mut scoped = ScopedNameLookup {
+        anchor,
+        lookup,
+        resolution,
+        explicit_path: explicit_path_selector.is_some(),
+    };
+    if let Some(path_selector) = explicit_path_selector
+        && scoped.anchor.is_none()
+        && scoped
+            .resolution
+            .is(|found| matches!(found, CodeUnitResolution::NotFound))
+        && let ControlFlow::Break(path_error) =
+            scoped.adopt_path_selector_bounded(analyzer, input, path_selector, budget)?
+    {
+        return Ok(ControlFlow::Break(path_error));
+    }
+    Ok(ControlFlow::Continue(scoped))
+}
+
+fn selectable_groups_from_scoped_lookup(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    input: &str,
+    scoped: ScopedNameLookup<'_>,
+    resolve: &impl Fn(&dyn IAnalyzer, &str) -> Result<NameLookup<CodeUnitResolution>, FuzzyResolveStop>,
+) -> Result<NameLookup<SelectableDefinitionGroups>, FuzzyResolveStop> {
+    let ScopedNameLookup {
+        anchor,
+        lookup,
+        resolution,
+        ..
+    } = scoped;
     // The caller decides whether the lookup's answer is the tool's answer; the
     // diagnostic probe below owes nothing.
     resolution.try_map(|resolution| {
@@ -2766,7 +2873,7 @@ fn dotted_explicit_file_symbol_selector<'a>(
         .find_map(|(path, symbol)| resolve_dotted_file_symbol_prefix(&resolver, path, symbol))
 }
 
-fn dotted_slash_free_file_symbol_selector<'a>(
+pub(crate) fn dotted_slash_free_file_symbol_selector<'a>(
     analyzer: &dyn IAnalyzer,
     input: &'a str,
 ) -> Option<PathQualifiedSelector<'a>> {
@@ -3596,5 +3703,118 @@ mod tests {
             );
             assert_eq!(index.get().is_some(), fallback, "{symbol}");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22681: source and definition-context lookups guessed dotted basenames before fuzzy symbols"
+    )]
+    fn dotted_selector_multi_stage_lookups_guess_slash_free_basenames_last() {
+        use crate::searchtools::definitions::resolve_definition_context_symbol;
+        use crate::searchtools::{SymbolLookupParams, get_symbol_sources};
+
+        let fixture = crate::inline_project::InlineTestProject::new()
+            .file("a/foo.kt", "package a\nclass A\n")
+            .file("b/foo.kt", "package b\nclass B\n")
+            .file("pkg/Bar.kt", "package pkg.foo.kt\nclass Bar\n")
+            .file("pkg/helper.kt", "package pkg\nclass Helper\n")
+            .file("foo.kt.gen/Gen.kt", "package gen\nclass Gen\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        );
+        let analyzer = workspace.analyzer();
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer);
+        let sources = |symbol: &str| {
+            get_symbol_sources(
+                analyzer,
+                SymbolLookupParams {
+                    symbols: vec![symbol.into()],
+                },
+            )
+        };
+        {
+            // A fuzzy hit never builds the workspace basename index.
+            let scope = AnalyzerQueryScope::with_new_outer_request_and_cancellation(
+                analyzer,
+                &brokk_bifrost_core::CancellationToken::new(),
+            );
+            let index = analyzer.workspace_file_index_cell().expect("active query");
+            let units = resolve_definition_context_symbol(analyzer, scope.token(), "foo.kt.Bar");
+            assert!(units.is_ok(), "{units:?}");
+            assert!(index.get().is_none());
+        }
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let context = |symbol| resolve_definition_context_symbol(analyzer, scope.token(), symbol);
+
+        // A fuzzy symbol hit outranks the ambiguous `foo.kt` basename guess,
+        // and a guess still answers once every symbol stage misses.
+        for (symbol, path, fq_name) in [
+            ("foo.kt.Bar", "pkg/Bar.kt", "pkg.foo.kt.Bar"),
+            ("helper.kt.Helper", "pkg/helper.kt", "pkg.Helper"),
+        ] {
+            let result = sources(symbol);
+            assert!(result.complete, "{symbol}: {result:?}");
+            assert!(result.ambiguous_paths.is_empty(), "{symbol}: {result:?}");
+            assert!(
+                result.sources.iter().any(|source| source.path == path),
+                "{symbol}: {result:?}"
+            );
+            let units = context(symbol).unwrap_or_else(|err| panic!("{symbol}: {err:?}"));
+            assert_eq!(units.len(), 1, "{symbol}: {units:?}");
+            assert_eq!(units[0].fq_name(), fq_name);
+        }
+
+        // A whole input that names a real directory is that directory, ahead
+        // of a dotted prefix that names several files (#3505).
+        let result = sources("foo.kt.gen");
+        assert!(result.ambiguous_paths.is_empty(), "{result:?}");
+        assert!(
+            result
+                .sources
+                .iter()
+                .any(|source| source.path == "foo.kt.gen/Gen.kt"),
+            "{result:?}"
+        );
+
+        // On a symbol miss the typed ambiguous-path answer is kept.
+        let result = sources("foo.kt.Missing");
+        assert_eq!(result.ambiguous_paths.len(), 1, "{result:?}");
+        assert_eq!(result.ambiguous_paths[0].input, "foo.kt");
+        assert_eq!(result.ambiguous_paths[0].matches, ["a/foo.kt", "b/foo.kt"]);
+        let diagnostics = context("foo.kt.Missing").expect_err("ambiguous path");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].kind, "ambiguous_path");
+        assert_eq!(
+            diagnostics[0].message,
+            "`foo.kt` is ambiguous; matches: a/foo.kt, b/foo.kt"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22681: a deferred dotted basename guess rendered a C++ prototype beside its definition"
+    )]
+    fn dotted_selector_slash_free_guess_keeps_the_definition_preference() {
+        use crate::searchtools::{SymbolLookupParams, get_symbol_sources};
+
+        let fixture = crate::inline_project::InlineTestProject::new()
+            .file("src/widget.cpp", "void run();\n\nvoid run() {}\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        crate::engine_tests::ensure_test_analyzer_resolution(analyzer);
+        let result = get_symbol_sources(
+            analyzer,
+            SymbolLookupParams {
+                symbols: vec!["widget.cpp.run".into()],
+            },
+        );
+        assert!(result.complete, "{result:?}");
+        let [source] = result.sources.as_slice() else {
+            panic!("expected only the definition: {result:?}");
+        };
+        assert_eq!(source.path, "src/widget.cpp");
+        assert_eq!(source.text.trim(), "void run() {}");
     }
 }

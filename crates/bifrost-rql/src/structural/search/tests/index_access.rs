@@ -3360,3 +3360,132 @@ fn eager_auto_answers_do_not_depend_on_a_ready_index() {
         assert!(diagnostics.contains("comparison chains"), "{diagnostics}");
     }
 }
+
+const SCALA_SELECTION: &str = r#"
+class Holder { def computed: String = "ok" }
+class Use { def read(holder: Holder): String = holder.computed }
+"#;
+
+fn indexed_selection_call(workspace: &WorkspaceAnalyzer, query: &str) -> DetailedCodeQueryResult {
+    let parsed = CodeQuery::from_sexp(query).unwrap();
+    let run = |mode| {
+        execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &parsed,
+            CodeQueryExecutionLimits::default(),
+            mode,
+            true,
+        )
+        .unwrap()
+    };
+    let scan = run(StructuralAccessMode::ScanOnly);
+    let indexed = run(StructuralAccessMode::IndexedRequired);
+    let path = &indexed.execution_profile().unwrap().access_path;
+    assert!(path.selected.starts_with("posting:"), "{query}: {path:?}");
+    assert_eq!(
+        serde_json::to_value(&indexed.result).unwrap(),
+        serde_json::to_value(&scan.result).unwrap(),
+        "{query}: {path:?}",
+    );
+    indexed
+}
+
+#[test]
+#[hardwon("#22850: call postings skipped Scala method selections and Kotlin selection gaps")]
+fn selection_call_postings_match_scan() {
+    for (language, file, source, name) in [
+        (Language::Scala, "Use.scala", SCALA_SELECTION, "computed"),
+        // Deliberately unresolved even with a local JDK.
+        (
+            Language::Kotlin,
+            "Use.kt",
+            "fun read(entry: MissingEntry): String = entry.name",
+            "name",
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        for query in [
+            "(call)".to_owned(),
+            format!(r#"(call :name "{name}")"#),
+            format!(r#"(call :callee (name "{name}"))"#),
+        ] {
+            let result = indexed_selection_call(&workspace, &query).result;
+            if language == Language::Scala {
+                assert_eq!(result.results.len(), 1, "{query}: {result:?}");
+                assert!(result.diagnostics.is_empty(), "{query}: {result:?}");
+            } else {
+                assert!(
+                    result.diagnostics.semantic().iter().any(|d| d.code
+                        == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                        && d.impact == CodeQueryDiagnosticImpact::Incomplete),
+                    "{query}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#22850: combined kind/name postings omitted selection calls")]
+fn selection_call_kind_name_posting_matches_scan() {
+    // Each declaration contributes both a function and its identifier to
+    // the name posting. Only holder.computed is a candidate call.
+    let mut project =
+        InlineTestProject::with_language(Language::Scala).file("Use.scala", SCALA_SELECTION);
+    for i in 0..64 {
+        project = project.file(
+            format!("Other{i}.scala"),
+            format!("class Other{i} {{ def computed: Int = 0 }}"),
+        );
+    }
+    let project = project.build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let indexed = indexed_selection_call(&workspace, r#"(call :name "computed")"#);
+    let path = &indexed.execution_profile().unwrap().access_path;
+    assert!(path.selected.contains("kind_name"), "{path:?}");
+    assert_eq!(indexed.result.results.len(), 1);
+}
+
+#[test]
+#[hardwon("#22850: a new Scala selection escaped the certified callee inventory")]
+fn selection_call_changes_name_inventories() {
+    let project = InlineTestProject::with_language(Language::Scala)
+        .file(
+            "Use.scala",
+            "class Use { def read(holder: Holder): Int = 0 }",
+        )
+        .build();
+    let file = project.file("Use.scala");
+    let inventories = || {
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let provider = workspace
+            .analyzer()
+            .structural_fact_providers()
+            .into_iter()
+            .next()
+            .unwrap();
+        let StructuralIndexAcquisition::Ready { index, .. } = provider
+            .snapshot_structural_index_cache()
+            .unwrap()
+            .inner()
+            .acquire(provider, &CancellationToken::default())
+        else {
+            panic!("complete structural index");
+        };
+        [
+            index.role_name_inventory(Role::Callee, "computed", false),
+            index.exact_name_inventory("computed"),
+        ]
+    };
+    let before = inventories();
+    file.write("class Use { def read(holder: Holder): Int = holder.computed }")
+        .unwrap();
+    for ((old, old_paths), (new, new_paths)) in before.into_iter().zip(inventories()) {
+        assert!(old_paths.is_empty());
+        assert_eq!(new_paths.as_slice(), std::slice::from_ref(&file));
+        assert_ne!(old, new);
+    }
+}

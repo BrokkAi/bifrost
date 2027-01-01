@@ -2691,6 +2691,226 @@ mod tests {
         );
     }
 
+    fn unavailable_setup(root: &std::path::Path) {
+        std::fs::create_dir(root.join("pkg/sub/setup.py")).unwrap();
+    }
+
+    struct PythonConfigurationFixture {
+        project: crate::inline_project::BuiltInlineTestProject,
+        tmp: tempfile::TempDir,
+    }
+
+    impl PythonConfigurationFixture {
+        fn new(prepare: fn(&std::path::Path)) -> Self {
+            let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+                .file("pyproject.toml", "[project]\nname='root'\n")
+                .file("pkg/pyproject.toml", "[project]\nname='shared'\n")
+                .file("pkg/keep.py", "x = 1\n")
+                .with_git()
+                .file(".gitignore", "/pkg/sub/pyproject.toml\n")
+                .file("pkg/sub/a.py", "y = 1\n")
+                .build();
+            prepare(fixture.root());
+            // Only the source ancestry probe can select the ignored leaf manifest.
+            fixture
+                .file("pkg/sub/pyproject.toml")
+                .write("[project]\nname='leaf'\n")
+                .unwrap();
+            Self {
+                project: fixture,
+                tmp: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn build(&self, db: &std::path::Path) -> TreeSitterAnalyzer<PythonAdapter> {
+            let project: Arc<dyn Project> = Arc::new(
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(self.project.root())
+                    .unwrap(),
+            );
+            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                Arc::clone(&project),
+                PythonAdapter::default(),
+                AnalyzerConfig::default(),
+                store_context_from_store(
+                    project.as_ref(),
+                    Arc::new(ConcreteAnalyzerStore::open_persistent(db).unwrap()),
+                    false,
+                ),
+                None,
+            )
+            .unwrap()
+        }
+
+        fn rows(db: &std::path::Path) -> Vec<(String, String)> {
+            let conn = brokk_bifrost_core::cache_db::open_unified_connection(db).unwrap();
+            conn.prepare(
+                "SELECT rel_path, input_kind FROM workspace_file_versions
+                 WHERE lang='python' AND valid_until IS NULL AND (input_kind='source' OR file_present=1)
+                 UNION ALL SELECT rel_path, cause FROM workspace_unavailable_configuration_inputs
+                 WHERE lang='python' AND valid_until IS NULL ORDER BY rel_path",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        }
+
+        fn initial(&self) -> (std::path::PathBuf, TreeSitterAnalyzer<PythonAdapter>) {
+            let db = self.tmp.path().join("update.db");
+            let initial = self.build(&db);
+            let before = Self::rows(&db);
+            assert_eq!(
+                before.contains(&("pkg/sub/setup.py".into(), "non_regular".into())),
+                self.project.root().join("pkg/sub/setup.py").is_dir(),
+                "{before:?}"
+            );
+            assert!(before.contains(&("pkg/sub/pyproject.toml".into(), "configuration".into())));
+            for path in ["pkg/keep.py", "pkg/sub/a.py"] {
+                assert!(
+                    before.contains(&(path.into(), "source".into())),
+                    "{before:?}"
+                );
+            }
+            (db, initial)
+        }
+
+        fn assert_matches_cold(
+            &self,
+            db: &std::path::Path,
+            updated: &TreeSitterAnalyzer<PythonAdapter>,
+            previous: i64,
+        ) {
+            let cold_db = self.tmp.path().join("cold.db");
+            let _cold = self.build(&cold_db);
+            let expected = Self::rows(&cold_db);
+            for path in ["pyproject.toml", "pkg/pyproject.toml"] {
+                assert!(
+                    expected.contains(&(path.into(), "configuration".into())),
+                    "{expected:?}"
+                );
+            }
+            assert_ne!(
+                updated.selected_workspace_snapshots()["python"].revision,
+                previous
+            );
+            let relisted =
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(self.project.root())
+                    .unwrap()
+                    .all_files()
+                    .unwrap();
+            let closing = brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex::verify_closing_revision_inputs(updated, &relisted);
+            assert_eq!(Self::rows(db), expected, "{closing:?}");
+            closing.unwrap();
+        }
+    }
+
+    fn python_configuration_update(
+        change: &str,
+        prepare: fn(&std::path::Path),
+        edit: impl FnOnce(&std::path::Path),
+    ) {
+        let fixture = PythonConfigurationFixture::new(prepare);
+        let (db, initial) = fixture.initial();
+        edit(fixture.project.root());
+        let updated = initial.update(&BTreeSet::from([fixture.project.file(change)]));
+        fixture.assert_matches_cold(
+            &db,
+            &updated,
+            initial.selected_workspace_snapshots()["python"].revision,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22427: deleting the last nested source retained orphaned Python manifests"
+    )]
+    fn python_configuration_after_last_nested_source_delete() {
+        python_configuration_update("pkg/sub/a.py", unavailable_setup, |root| {
+            std::fs::remove_file(root.join("pkg/sub/a.py")).unwrap();
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22427: deleting the last nested source retained an ignored manifest without unavailable inputs"
+    )]
+    fn python_configuration_after_last_source_with_only_present_manifests() {
+        python_configuration_update(
+            "pkg/sub/a.py",
+            |_| {},
+            |root| {
+                std::fs::remove_file(root.join("pkg/sub/a.py")).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22427: sibling addition retained a vanished unavailable setup.py"
+    )]
+    fn python_configuration_after_sibling_addition() {
+        python_configuration_update("pkg/sub/b.py", unavailable_setup, |root| {
+            std::fs::remove_dir(root.join("pkg/sub/setup.py")).unwrap();
+            std::fs::write(root.join("pkg/sub/b.py"), "z = 1\n").unwrap();
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22427: reopening current sources retained stale present and unavailable Python manifests"
+    )]
+    fn python_configuration_after_reopening_stale_manifests() {
+        let fixture = PythonConfigurationFixture::new(unavailable_setup);
+        let (db, initial) = fixture.initial();
+        std::fs::remove_file(fixture.project.root().join("pkg/sub/a.py")).unwrap();
+        let snapshots = initial.selected_workspace_snapshots();
+        let base = &snapshots["python"];
+        drop(initial);
+        // Reproduce the old source-only deletion without recapturing configuration.
+        let store = ConcreteAnalyzerStore::open_persistent(&db).unwrap();
+        let stale = store
+            .replace_path_symbol_unit(
+                &base.workspace_id,
+                &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
+                std::slice::from_ref(&base.lang),
+                &[(base.lang.clone(), base.generation)].into_iter().collect(),
+                "pkg/sub/a.py",
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+        let retained = PythonConfigurationFixture::rows(&db);
+        assert!(
+            retained.iter().all(|(path, _)| path != "pkg/sub/a.py"),
+            "{retained:?}"
+        );
+        for (path, kind) in [
+            ("pkg/keep.py", "source"),
+            ("pkg/sub/pyproject.toml", "configuration"),
+            ("pkg/sub/setup.py", "non_regular"),
+        ] {
+            assert!(
+                retained.contains(&(path.into(), kind.into())),
+                "{retained:?}"
+            );
+        }
+        let reopened = fixture.build(&db);
+        fixture.assert_matches_cold(&db, &reopened, stale["python"].revision);
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#3673: cold exact lookup must retain the selected manifest after a disk edit"

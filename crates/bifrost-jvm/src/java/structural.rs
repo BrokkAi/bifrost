@@ -2066,6 +2066,23 @@ pub fn java_pattern_binding_regions(pattern: Node<'_>) -> JavaPatternBindingRegi
         {
             regions.proven.push(right.byte_range());
         }
+        // A guard that proves the binding when true scopes it to the rest of
+        // its arm, like a case pattern's own bindings (JLS 6.3.2.6, 6.3.3).
+        // Entering such a statement group by fallthrough or a shared label
+        // is a compile-time error (JLS 14.11.1), not a narrower scope.
+        if node.kind() == "guard"
+            && let Some(arm) = node
+                .parent()
+                .filter(|label| label.kind() == "switch_label")
+                .and_then(|label| label.parent())
+                .filter(|arm| matches!(arm.kind(), "switch_rule" | "switch_block_statement_group"))
+            && let Some(expression) = node
+                .named_children(&mut node.walk())
+                .find(|child| !child.is_extra())
+            && proves(expression, true)
+        {
+            regions.proven.push(node.end_byte()..arm.end_byte());
+        }
         if let Some(condition) = node.child_by_field_name("condition") {
             if matches!(
                 node.kind(),
@@ -2141,16 +2158,19 @@ pub fn java_pattern_binding_visible(pattern: Node<'_>, focus: Node<'_>) -> Optio
     if pattern.has_error() || focus.start_byte() < pattern.end_byte() {
         return Some(false);
     }
-    let regions = java_pattern_binding_regions(pattern);
-    let contains = |range: &std::ops::Range<usize>| {
-        range.start <= focus.start_byte() && focus.end_byte() <= range.end
-    };
-    if regions.proven.iter().any(contains) {
-        Some(true)
-    } else if regions.unknown.iter().any(contains) {
-        None
-    } else {
-        Some(false)
+    java_pattern_binding_regions(pattern).visibility_at(focus.start_byte(), focus.end_byte())
+}
+
+impl JavaPatternBindingRegions {
+    pub(super) fn visibility_at(&self, start: usize, end: usize) -> Option<bool> {
+        let contains = |range: &std::ops::Range<usize>| range.start <= start && end <= range.end;
+        if self.proven.iter().any(contains) {
+            Some(true)
+        } else if self.unknown.iter().any(contains) {
+            None
+        } else {
+            Some(false)
+        }
     }
 }
 

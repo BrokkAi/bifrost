@@ -1138,6 +1138,27 @@ impl<'tree> GoAssertionProofContext<'_, 'tree, '_> {
                         return Ok(None);
                     };
                     if name == "new" && arguments.len() == 1 && is_go_type_syntax(kind.kind()) {
+                        if let Some(base) = LoweringContext::new_operand_name(kind) {
+                            let Some(name) = node_text(self.source, base) else {
+                                return Ok(None);
+                            };
+                            let declaration = self
+                                .binding(procedure, base)?
+                                .map(|binding| binding.identity().declaration_start);
+                            let lexical = LoweringContext::new_operand_base_is_value(
+                                base,
+                                name,
+                                self.source,
+                                self.named_types,
+                                declaration,
+                            );
+                            // This prepass has no package value inventory, so a
+                            // predeclared or imported name proves no type: a package
+                            // may declare `var int`, and `pkg.X` may be a value.
+                            if !matches!((base.kind(), lexical), ("type_identifier", Some(false))) {
+                                return Ok(None);
+                            }
+                        }
                         return Ok(Some(GoAssertionType {
                             node: kind,
                             pointer_depth: pointer_depth + 1,
@@ -2519,7 +2540,49 @@ fn populate_capture_specs<'tree>(
             if node != child.body && is_go_callable_kind(node.kind()) {
                 return Ok(WalkControl::SkipChildren);
             }
-            if is_go_binding_reference_kind(node.kind())
+            let reference = if is_go_binding_reference_kind(node.kind()) {
+                Some(node)
+            } else if node.kind() == "call_expression"
+                && let Some(function) = node.child_by_field_name("function")
+                && let function = transparent_parenthesized_expression(function)
+                && function.kind() == "identifier"
+                && node_text(source, function) == Some("new")
+                && let [argument] = all_call_arguments(node).as_slice()
+            {
+                // Only an enclosing value that wins over any visible type is
+                // a capture; the child's own bindings stay its own.
+                match LoweringContext::new_operand_name(*argument)
+                    .and_then(|base| Some((base, node_text(source, base)?)))
+                {
+                    Some((base, name)) => {
+                        let binding = resolve_go_binding(
+                            specs,
+                            &lexical_bindings,
+                            child.id.index(),
+                            name,
+                            base.start_byte(),
+                            inventory,
+                            cancellation,
+                        )?;
+                        binding
+                            .filter(|binding| binding.identity().procedure != child.id)
+                            .filter(|binding| {
+                                LoweringContext::new_operand_base_is_value(
+                                    base,
+                                    name,
+                                    source,
+                                    named_type_definitions,
+                                    Some(binding.identity().declaration_start),
+                                ) == Some(true)
+                            })
+                            .map(|_| base)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(node) = reference
                 && let Some(name) = node_text(source, node)
                 && name != "_"
                 && !child_bindings.declaration_targets.contains_key(&node.id())
@@ -6300,11 +6363,12 @@ struct LoweringContext<'tree, 'facts, 'targets, 'imports, 'procedure> {
     /// and assignments between identical types. The static type class and
     /// origin flow along these pairs only.
     static_type_copies: Vec<(ValueId, ValueId)>,
-    literal_value_classes: HashSet<ValueId>,
-    /// Values whose static type is unproven: an assertion, load, receive or
-    /// computed expression. Invalidation also flows along
-    /// `static_type_copies`, so a variable declared from such a value has no
-    /// class either. Assignments never invalidate: a Go variable keeps the
+    /// Values whose syntax alone proves a concrete value type: untyped
+    /// literals and operator results.
+    known_value_classes: HashSet<ValueId>,
+    /// Values whose static type is unproven: an assertion, load or receive.
+    /// Invalidation also flows along `static_type_copies`, so a variable
+    /// declared from such a value has no class either. Assignments never invalidate: a Go variable keeps the
     /// static type of its declaration.
     static_type_invalidated: HashSet<ValueId>,
     /// The structured declared type syntax for bindings whose identity is not
@@ -7131,7 +7195,7 @@ fn lower_procedure<'tree>(
         call_exposed_bindings: HashSet::default(),
         value_types: HashMap::default(),
         static_type_copies: Vec::new(),
-        literal_value_classes: HashSet::default(),
+        known_value_classes: HashSet::default(),
         static_type_invalidated: HashSet::default(),
         value_type_nodes: HashMap::default(),
         value_storage_kinds: HashMap::default(),
@@ -7303,7 +7367,7 @@ fn lower_procedure<'tree>(
                 context.named_type_definitions,
                 node.start_byte(),
             );
-        } else if context.literal_value_classes.contains(&value.id) {
+        } else if context.known_value_classes.contains(&value.id) {
             value.static_type_class = StaticTypeClass::Value;
         }
         // Address creation proves a pointer representation even when the
@@ -9066,6 +9130,18 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         } else {
             self.exact_slice_shapes.remove(&target);
         }
+        self.append_binding_transfer(builder, point, target, value, kind, storage)
+    }
+
+    fn append_binding_transfer(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        target: ValueId,
+        value: ValueId,
+        kind: ValueFlowKind,
+        storage: Option<GoStorageKind>,
+    ) -> Result<(), GoLoweringError> {
         // Go duplicates a whole array or struct value into independent
         // aggregate storage; no distinct operation runs. A fresh literal or
         // zero value is the destination's own storage, not a copy of an
@@ -9568,6 +9644,39 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         Ok(boxed)
     }
 
+    fn append_zero_binding(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        target: ValueId,
+        zero: ValueId,
+        kind: ValueFlowKind,
+    ) -> Result<(), GoLoweringError> {
+        // The zero takes the binding's static type. No previous backing
+        // store, length or capacity is copied into a nil slice.
+        self.exact_slice_shapes.remove(&target);
+        if let Some(identity) = self.value_types.get(&target).cloned() {
+            self.value_types.insert(zero, identity);
+        }
+        self.fresh_binding_values.insert(zero);
+        if let Some(storage) = self.value_storage_kinds.get(&target).copied() {
+            self.value_storage_kinds.insert(zero, storage);
+        }
+        if let Some(copy) = self.index_value_copies.get(&target).copied() {
+            self.index_value_copies.insert(zero, copy);
+        }
+        if let Some(identity) = self.index_value_types.get(&target).cloned() {
+            self.index_value_types.insert(zero, identity);
+        }
+        if let Some(copy) = self.channel_payload_copies.get(&target).copied() {
+            self.channel_payload_copies.insert(zero, copy);
+        }
+        if let Some(identity) = self.channel_payload_types.get(&target).cloned() {
+            self.channel_payload_types.insert(zero, identity);
+        }
+        self.append_binding_transfer(builder, point, target, zero, kind, None)
+    }
+
     fn append_reference_aware_binding_assignment(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -9577,6 +9686,17 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         target: ValueId,
         kind: ValueFlowKind,
     ) -> Result<(), GoLoweringError> {
+        // Untyped nil takes the destination's type. No payload is boxed,
+        // and no conversion should hide the zero or erase its storage kind.
+        let inner = transparent_parenthesized_expression(source_node);
+        if inner.kind() == "nil" && self.predeclared_constant_has_builtin_meaning(inner) {
+            // A prior opaque conversion may have cleared the binding's
+            // storage facts. The written type still applies to this reset.
+            if let Some(type_node) = self.value_type_nodes.get(&target).copied() {
+                self.record_declared_type_value_facts(type_node, target);
+            }
+            return self.append_zero_binding(builder, point, target, source, kind);
+        }
         let interface_destination = self
             .value_type_nodes
             .get(&target)
@@ -9776,16 +9896,29 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             || (matches!(node.kind(), "true" | "false")
                 && self.predeclared_constant_has_builtin_meaning(node))
         {
-            self.literal_value_classes.insert(value);
+            self.known_value_classes.insert(value);
         }
-        if matches!(
+        // Go has no operator overloading, and every binary operator and unary
+        // `+ - ^ !` yields a numeric, string or boolean value: comparisons
+        // yield untyped booleans even for interface operands, and no
+        // interface type supports arithmetic or logic, so neither can a type
+        // parameter those operators are legal on. The operands need not be
+        // resolved. Unary `*` and `<-` can read an interface (`*p` with
+        // `p *any`) and stay unproven; `&` is classified as an address.
+        let unary_operator = (node.kind() == "unary_expression")
+            .then(|| unary_operator_kind(node))
+            .flatten();
+        if node.kind() == "binary_expression"
+            || matches!(unary_operator, Some("+" | "-" | "^" | "!"))
+        {
+            self.known_value_classes.insert(value);
+        } else if matches!(
             node.kind(),
             "type_assertion_expression"
                 | "selector_expression"
                 | "index_expression"
                 | "receive_expression"
-                | "binary_expression"
-        ) || (node.kind() == "unary_expression" && unary_operator_kind(node) != Some("&"))
+        ) || (node.kind() == "unary_expression" && unary_operator != Some("&"))
         {
             self.static_type_invalidated.insert(value);
         }
@@ -11506,7 +11639,102 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         let [argument] = arguments.as_slice() else {
             return false;
         };
-        is_go_type_syntax(argument.kind())
+        if !is_go_type_syntax(argument.kind()) {
+            return false;
+        }
+        let Some(base) = Self::new_operand_name(*argument) else {
+            return true;
+        };
+        let Some(name) = node_text(self.prepared.source(), base) else {
+            return false;
+        };
+        let byte = base.start_byte();
+        if self
+            .omitted_capture_names
+            .iter()
+            .any(|capture| capture.as_ref() == name)
+        {
+            return false;
+        }
+        // The nearest lexical value in binding_value order, by declaration.
+        let spec = &self.procedure_specs[self.procedure_id.index()];
+        let declaration = if let Some(local) = self.locals.get(name).and_then(|bindings| {
+            visible_go_binding(bindings, byte, |binding| {
+                (binding.visible_from, binding.scope_start, binding.scope_end)
+            })
+        }) {
+            Some(local.declaration_start)
+        } else if self.captured_values.contains_key(name) {
+            let Some(capture) = spec
+                .captures
+                .iter()
+                .find(|capture| capture.name.as_ref() == name)
+            else {
+                return false;
+            };
+            Some(capture.binding.identity().declaration_start)
+        } else if self.parameters.contains_key(name) {
+            Some(spec.callable.start_byte())
+        } else {
+            None
+        };
+        let lexical = Self::new_operand_base_is_value(
+            base,
+            name,
+            self.prepared.source(),
+            self.named_type_definitions,
+            declaration,
+        );
+        let package_value =
+            self.package_values.contains(name) || self.package_functions.contains_key(name);
+        !match (base.kind(), lexical) {
+            (_, Some(true)) => true,
+            ("type_identifier", Some(false)) => false,
+            // A type qualifier makes a method expression, a value.
+            (_, Some(false)) => true,
+            ("type_identifier", None) => package_value,
+            (_, None) => !self.import_bindings.contains_key(name) && package_value,
+        }
+    }
+
+    /// Whether the base name of a type-shaped `new` operand denotes a value,
+    /// given the declaration start of the nearest visible lexical value. A
+    /// named type whose scope starts inside that value's scope hides it;
+    /// otherwise the value wins, also over package types and type
+    /// parameters. `None`: neither is visible, so package and import facts
+    /// decide. Lowering, the assertion prepass and capture discovery share
+    /// this rule.
+    fn new_operand_base_is_value(
+        base: Node<'tree>,
+        name: &str,
+        source: &str,
+        named_types: &GoNamedTypeDefinitions<'tree>,
+        value_declaration: Option<usize>,
+    ) -> Option<bool> {
+        let named = visible_go_named_type(named_types, name, base.start_byte());
+        if let Some(declaration) = value_declaration {
+            return Some(!named.is_some_and(|definition| declaration < definition.scope_start));
+        }
+        (named.is_some() || go_type_parameter_constraint(base, name, source, named_types).is_some())
+            .then_some(false)
+    }
+
+    // Go 1.26 permits values where the grammar prefers a type. Parentheses
+    // and stars can also mean grouping and dereference.
+    fn new_operand_name(mut node: Node<'tree>) -> Option<Node<'tree>> {
+        loop {
+            node = match node.kind() {
+                "parenthesized_type" | "pointer_type" => first_named_child(node)?,
+                // `m[k]` and `xs[i]` read as generic instantiations.
+                "generic_type" => node.child_by_field_name("type")?,
+                _ => break,
+            };
+        }
+        match node.kind() {
+            "type_identifier" => Some(node),
+            "qualified_type" => node.child_by_field_name("package"),
+            _ => None,
+        }
     }
 
     /// Return the runtime operand when call-shaped Go syntax is exactly a
@@ -14684,25 +14912,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     let zero = self
                         .session
                         .add_node_value(builder, *name_node, zero_kind)?;
-                    // A zero-valued declaration establishes its own storage,
-                    // even when an external type's representation is unknown.
-                    self.fresh_binding_values.insert(zero);
-                    if let Some(storage) = self.value_storage_kinds.get(&target).copied() {
-                        self.value_storage_kinds.insert(zero, storage);
-                    }
-                    if let Some(copy) = self.index_value_copies.get(&target).copied() {
-                        self.index_value_copies.insert(zero, copy);
-                    }
-                    if let Some(identity) = self.index_value_types.get(&target).cloned() {
-                        self.index_value_types.insert(zero, identity);
-                    }
-                    if let Some(copy) = self.channel_payload_copies.get(&target).copied() {
-                        self.channel_payload_copies.insert(zero, copy);
-                    }
-                    if let Some(identity) = self.channel_payload_types.get(&target).cloned() {
-                        self.channel_payload_types.insert(zero, identity);
-                    }
-                    self.append_binding_assignment(
+                    self.append_zero_binding(
                         builder,
                         boundary,
                         target,
@@ -16939,6 +17149,24 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     "Go 1.26 new(expr) initializer is not modeled",
                 )?;
                 self.session.add_target_edge(builder, boundary, next)?;
+                if is_go_type_syntax(argument.kind()) {
+                    // Type nodes have no runtime walk. The operand's reads,
+                    // dereferences and panics are omitted, so keep every
+                    // downstream analysis open at the allocation.
+                    self.session.record_gap(
+                        builder,
+                        boundary,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::NormalControlFlow,
+                        SemanticGapKind::Unsupported,
+                        "Go 1.26 new(expr) value operand spelled as type syntax is not evaluated",
+                    )?;
+                    return self.session.add_target_edge(
+                        builder,
+                        entry,
+                        EdgeTarget::normal(boundary),
+                    );
+                }
                 stack.push(Work::Expression {
                     node: argument,
                     entry,
@@ -19168,26 +19396,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             {
                 let metadata = self.metadata(selection_point)?;
                 if selection_point != invoke {
-                    let kind = match &resolution {
-                        CallableTargetResolution::Proven(_) => None,
-                        CallableTargetResolution::Ambiguous(_) => Some(SemanticGapKind::Ambiguous),
-                        CallableTargetResolution::Unknown => Some(SemanticGapKind::Unknown),
-                        CallableTargetResolution::Unsupported => Some(SemanticGapKind::Unsupported),
-                        CallableTargetResolution::Unproven(_) => Some(SemanticGapKind::Unproven),
-                        CallableTargetResolution::ExceededBudget(_) => {
-                            Some(SemanticGapKind::ExceededBudget)
-                        }
-                    };
-                    if let Some(kind) = kind {
-                        self.session.record_gap(
-                            builder,
-                            selection_point,
-                            SemanticGapSubject::Value(callee),
-                            SemanticCapability::CallableReferences,
-                            kind,
-                            "selected callable target requires whole-program dispatch refinement",
-                        )?;
-                    }
+                    self.session.add_callable_reference_gap(
+                        builder,
+                        selection_point,
+                        callee,
+                        &resolution,
+                        "selected callable target requires whole-program dispatch refinement",
+                    )?;
                 }
                 if selector_resolution == Some(GoSelectorResolution::Unknown) {
                     // The selector can still denote a function-valued field. Retain
@@ -23061,6 +23276,187 @@ func run(x string, xs []string, ch chan string, field Missing) {
                 "missing {detail}"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#19128: Go new(x) parsed as type syntax silently lost value initializers")]
+    fn go_19128_new_value_operands() {
+        const SOURCE: &str = r#"package p
+import pkg "time"
+type T struct{}
+type S struct{ field int }
+var global int
+const c = 1
+func fn() {}
+func local() { T := T{}; _ = new(T) }
+func param(T T) { _ = new(T) }
+func values(p *int, v int, s S) {
+    _ = new(global)
+    _ = new(c)
+    _ = new(fn)
+    _ = new(*p)
+    _ = new((v))
+    _ = new(s.field)
+    pkg := S{}
+    _ = new(pkg.field)
+}
+func types() { _ = new(T); _ = new(pkg.Time) }
+func inner(T int) { { type T struct{}; _ = new(T) } }
+func outer(x int) { _ = func() { _ = new(x) }; _ = func() { type x int; _ = new(x) } }
+var G int
+func generic[G any]() { _ = new(G) }
+func paren(x int) { _ = func() { _ = (new)(x) } }
+func blockType(T int) { T++; { type T struct{}; _ = func() { _ = new(T) } } }
+type R struct{}
+func blockValue() { { R := R{}; _ = func() { _ = new(R) } } }
+func (T) M() {}
+type List[E any] struct{}
+func more(m map[int]int, k int) { _ = new(T.M); _ = new(m[k]) }
+func generics() { _ = new(List[int]) }
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let outer = named_procedure(&procedures, "outer");
+        assert_eq!(outer.captures.len(), 1);
+        let child = procedures
+            .iter()
+            .find(|p| p.id == outer.captures[0].target)
+            .unwrap();
+        assert_eq!(named_procedure(&procedures, "paren").captures.len(), 1);
+        let only_child = |name| {
+            let parent = named_procedure(&procedures, name);
+            let child = procedures
+                .iter()
+                .find(|p| p.lexical_parent == Some(parent.id))
+                .unwrap();
+            (parent, child)
+        };
+        // An enclosing block's type hides the outer value: no capture.
+        let (block_type, block_type_child) = only_child("blockType");
+        assert!(block_type.captures.is_empty(), "{:?}", block_type.captures);
+        let (block_value, block_value_child) = only_child("blockValue");
+        assert_eq!(block_value.captures.len(), 1);
+        for (run, sites, value) in [
+            (named_procedure(&procedures, "local"), &["new(T)"][..], true),
+            (named_procedure(&procedures, "param"), &["new(T)"], true),
+            (
+                named_procedure(&procedures, "values"),
+                &[
+                    "new(global)",
+                    "new(c)",
+                    "new(fn)",
+                    "new(*p)",
+                    "new((v))",
+                    "new(s.field)",
+                    "new(pkg.field)",
+                ],
+                true,
+            ),
+            (child, &["new(x)"], true),
+            (
+                named_procedure(&procedures, "types"),
+                &["new(T)", "new(pkg.Time)"],
+                false,
+            ),
+            (named_procedure(&procedures, "inner"), &["new(T)"], false),
+            (named_procedure(&procedures, "generic"), &["new(G)"], false),
+            (block_type_child, &["new(T)"], false),
+            (block_value_child, &["new(R)"], true),
+            (
+                named_procedure(&procedures, "more"),
+                &["new(T.M)", "new(m[k])"],
+                true,
+            ),
+            (
+                named_procedure(&procedures, "generics"),
+                &["new(List[int])"],
+                false,
+            ),
+        ] {
+            let entry = run
+                .points
+                .iter()
+                .find(|point| {
+                    point
+                        .events
+                        .iter()
+                        .any(|event| matches!(event.effect, SemanticEffect::Entry))
+                })
+                .unwrap();
+            let mut reached = HashSet::default();
+            let mut frontier = vec![entry.id];
+            while let Some(point) = frontier.pop() {
+                if reached.insert(point) {
+                    frontier.extend(
+                        run.control_edges
+                            .iter()
+                            .filter(|edge| edge.source_point == point)
+                            .map(|edge| edge.target_point),
+                    );
+                }
+            }
+            for &site in sites {
+                let boundary = assert_single_attested_point(run, SOURCE, site);
+                assert!(reached.contains(&boundary), "{site}");
+                assert!(
+                    run.points[boundary.index()]
+                        .events
+                        .iter()
+                        .any(|e| matches!(e.effect, SemanticEffect::Allocation { .. })),
+                    "{site}"
+                );
+                let result = run
+                    .values
+                    .iter()
+                    .find(|v| source_text(SOURCE, value_source_span(run, v.id)) == site)
+                    .unwrap();
+                assert_eq!(
+                    run.gaps
+                        .iter()
+                        .any(|gap| gap.subject == SemanticGapSubject::Value(result.id)
+                            && gap.detail.as_ref()
+                                == "Go 1.26 new(expr) initializer is not modeled"
+                            && gap.kind == SemanticGapKind::Unknown
+                            && gap.capability == SemanticCapability::Values
+                            && gap.impacts.contains(SemanticGapImpact::ValueFlow)),
+                    value,
+                    "{site}"
+                );
+                // The omitted operand evaluation keeps control open too.
+                assert_eq!(
+                    run.points[boundary.index()].events.iter().any(|event| {
+                        matches!(event.effect, SemanticEffect::Gap { gap }
+                            if run.gaps[gap.index()].subject == SemanticGapSubject::Point
+                                && run.gaps[gap.index()].capability
+                                    == SemanticCapability::NormalControlFlow
+                                && run.gaps[gap.index()].kind == SemanticGapKind::Unsupported
+                                && run.gaps[gap.index()].detail.as_ref()
+                                    == "Go 1.26 new(expr) value operand spelled as type syntax is not evaluated")
+                    }),
+                    value,
+                    "{site}"
+                );
+            }
+        }
+        // A package value named after a predeclared type shadows the type.
+        const SHADOWED: &str = r#"package p
+var int = 1
+func f() { var x any = new(int); _ = x }
+"#;
+        let shadowed = lower_fixture(SHADOWED);
+        let f = named_procedure(&shadowed, "f");
+        let result = f
+            .values
+            .iter()
+            .find(|v| source_text(SHADOWED, value_source_span(f, v.id)) == "new(int)")
+            .unwrap();
+        assert!(
+            f.gaps
+                .iter()
+                .any(|gap| gap.subject == SemanticGapSubject::Value(result.id)
+                    && gap.detail.as_ref() == "Go 1.26 new(expr) initializer is not modeled"),
+            "{:?}",
+            f.gaps
+        );
     }
 
     #[test]
@@ -29407,60 +29803,41 @@ func initialize(source *record) {
             .collect()
     }
 
-    fn local_converted_assignment_origins<'a>(
-        procedure: &'a ProcedureSemanticsParts,
-        source: &'a str,
-        name: &str,
-    ) -> Vec<&'a SemanticValueKind> {
-        let kinds_by_id: HashMap<_, _> = procedure
-            .values
-            .iter()
-            .map(|value| (value.id, &value.kind))
-            .collect();
-        procedure
-            .points
-            .iter()
-            .flat_map(|point| point.events.iter())
-            .filter_map(|event| match event.effect {
-                SemanticEffect::Assignment { target, value }
-                    if source_text(source, value_source_span(procedure, target)) == name =>
-                {
-                    let assigned_kind = *kinds_by_id
-                        .get(&value)
-                        .expect("assigned value exists in procedure values");
-                    if matches!(
-                        assigned_kind,
-                        SemanticValueKind::LanguageDefined(kind)
-                            if kind.as_ref() == "go.assignment_conversion"
-                    ) {
-                        let origin = procedure
-                            .points
-                            .iter()
-                            .flat_map(|point| point.events.iter())
-                            .find_map(|flow_event| match flow_event.effect {
-                                SemanticEffect::ValueFlow {
-                                    kind: ValueFlowKind::LanguageDefined,
-                                    source: flow_source,
-                                    target: flow_target,
-                                } if flow_target == value => Some(flow_source),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| {
-                                panic!("expected LanguageDefined origin for conversion on `{name}`")
-                            });
-                        Some(*kinds_by_id.get(&origin).expect("origin value exists"))
-                    } else {
-                        Some(assigned_kind)
-                    }
-                }
-                _ => None,
-            })
-            .collect()
+    #[test]
+    #[hardwon("#13249: an invented nil backing store hid the source reaching a rebound slice")]
+    fn nil_slice_rebind_keeps_both_definitions_local() {
+        // An initial BackingStore edge and a later local assignment merge
+        // into an ambiguous origin, losing the finding at dfb_sink.
+        for initializer in ["", " = nil", " = (nil)"] {
+            let source = format!(
+                r#"package main
+
+func dfb_source() int {{ return 1 }}
+func dfb_sink(v int) {{}}
+func run() {{
+    value := dfb_source()
+    var s []int{initializer}
+    s = []int{{value}}
+    dfb_sink(s[0])
+}}
+"#
+            );
+            let procedures = lower_fixture(&source);
+            let procedure = named_procedure(&procedures, "run");
+            let writes = local_assignment_sources(procedure, &source, "s");
+            assert!(
+                matches!(
+                    writes.as_slice(),
+                    [(_, ValueFlowKind::Local), (_, ValueFlowKind::Local)]
+                ),
+                "{source} produced {writes:?}"
+            );
+        }
     }
 
     #[test]
     #[hardwon(
-        "#8590: uninitialized Go slice, map, channel, function, and pointer declarations must lower to nil like = nil"
+        "#8590+#13249: implicit and explicit Go nil must bind directly without inventing a backing store"
     )]
     fn uninitialized_nil_zero_declarations_agree_with_explicit_nil() {
         let direct_and_grouped_source = r#"package main
@@ -29598,44 +29975,36 @@ func explicitNilGenericTypeParamPtr[T any]() {
             with_nil.gaps
         );
 
-        let backing_zero_flow = ValueFlowKind::BackingStore {
-            offset: BackingStoreOffset::Zero,
-        };
-        for (name, expected_flow) in [
-            ("slice", backing_zero_flow),
-            ("mapVal", backing_zero_flow),
-            ("chanVal", ValueFlowKind::Local),
-            ("recvChan", ValueFlowKind::Local),
-            ("sendChan", ValueFlowKind::Local),
-            ("fnVal", ValueFlowKind::Local),
-            ("ptrVal", ValueFlowKind::Local),
-            ("dblPtr", ValueFlowKind::Local),
-            ("boxPtr", ValueFlowKind::Local),
-            ("ifacePtr", ValueFlowKind::Local),
-            ("groupedSlice", backing_zero_flow),
-            ("groupedMap", backing_zero_flow),
-            ("groupedChan", ValueFlowKind::Local),
-            ("groupedFn", ValueFlowKind::Local),
-            ("groupedPtr", ValueFlowKind::Local),
-            ("namedSlice", backing_zero_flow),
-            ("aliasSlice", backing_zero_flow),
-            ("wrappedSlice", backing_zero_flow),
-            ("genSlice", backing_zero_flow),
-            ("genPtr", ValueFlowKind::Local),
+        for name in [
+            "slice",
+            "mapVal",
+            "chanVal",
+            "recvChan",
+            "sendChan",
+            "fnVal",
+            "ptrVal",
+            "dblPtr",
+            "boxPtr",
+            "ifacePtr",
+            "groupedSlice",
+            "groupedMap",
+            "groupedChan",
+            "groupedFn",
+            "groupedPtr",
+            "namedSlice",
+            "aliasSlice",
+            "wrappedSlice",
+            "genSlice",
+            "genPtr",
         ] {
             let uninit_sources = local_assignment_sources(uninit, direct_and_grouped_source, name);
-            let nil_origins =
-                local_converted_assignment_origins(with_nil, direct_and_grouped_source, name);
+            let nil_sources = local_assignment_sources(with_nil, direct_and_grouped_source, name);
             assert_eq!(
                 uninit_sources,
-                vec![(&SemanticValueKind::Null, expected_flow)],
+                vec![(&SemanticValueKind::Null, ValueFlowKind::Local)],
                 "uninitialized `{name}` should lower to Null"
             );
-            assert_eq!(
-                nil_origins,
-                vec![&SemanticValueKind::Null],
-                "explicit `= nil` `{name}` should originate at Null"
-            );
+            assert_eq!(nil_sources, uninit_sources, "explicit nil for {name}");
         }
 
         let tp_uninit = named_procedure(&procedures, "uninitGenericTypeParamPtr");
@@ -29663,8 +30032,8 @@ func explicitNilGenericTypeParamPtr[T any]() {
             vec![(&SemanticValueKind::Null, ValueFlowKind::Local)]
         );
         assert_eq!(
-            local_converted_assignment_origins(tp_nil, direct_and_grouped_source, "tp"),
-            vec![&SemanticValueKind::Null]
+            local_assignment_sources(tp_nil, direct_and_grouped_source, "tp"),
+            vec![(&SemanticValueKind::Null, ValueFlowKind::Local)]
         );
     }
 
@@ -29675,9 +30044,6 @@ func explicitNilGenericTypeParamPtr[T any]() {
     fn parenthesized_nil_zero_types_resolve_without_type_declarations() {
         // The file declares no named types, so the alias-chain limit in
         // go_file_underlying_type is one step. Parentheses must not use it.
-        let backing_zero_flow = ValueFlowKind::BackingStore {
-            offset: BackingStoreOffset::Zero,
-        };
         let zero_type_def_paren_source = r#"package main
 
 import "example.com/missing"
@@ -29713,21 +30079,15 @@ func explicitNilParen() {
         let paren_nil = named_procedure(&paren_procs, "explicitNilParen");
         assert!(paren_uninit.gaps.is_empty(), "{:#?}", paren_uninit.gaps);
         assert!(paren_nil.gaps.is_empty(), "{:#?}", paren_nil.gaps);
-        for (name, expected_flow) in [
-            ("slice", backing_zero_flow),
-            ("ptr", ValueFlowKind::Local),
-            ("mapVal", backing_zero_flow),
-            ("fnVal", ValueFlowKind::Local),
-            ("chanVal", ValueFlowKind::Local),
-        ] {
+        for name in ["slice", "ptr", "mapVal", "fnVal", "chanVal"] {
             assert_eq!(
                 local_assignment_sources(paren_uninit, zero_type_def_paren_source, name),
-                vec![(&SemanticValueKind::Null, expected_flow)],
+                vec![(&SemanticValueKind::Null, ValueFlowKind::Local)],
                 "parenthesized `{name}` with zero type definitions should lower to Null"
             );
             assert_eq!(
-                local_converted_assignment_origins(paren_nil, zero_type_def_paren_source, name),
-                vec![&SemanticValueKind::Null]
+                local_assignment_sources(paren_nil, zero_type_def_paren_source, name),
+                vec![(&SemanticValueKind::Null, ValueFlowKind::Local)]
             );
         }
     }
@@ -29781,23 +30141,15 @@ func blankOnly() {
             local_assignment_sources(blank_only, source, "_").is_empty(),
             "blank declaration must not create local bindings"
         );
-        let backing_zero_flow = ValueFlowKind::BackingStore {
-            offset: BackingStoreOffset::Zero,
-        };
-        for (name, expected_flow) in [
-            ("a", backing_zero_flow),
-            ("b", backing_zero_flow),
-            ("ch", ValueFlowKind::Local),
-            ("fnVal", ValueFlowKind::Local),
-        ] {
+        for name in ["a", "b", "ch", "fnVal"] {
             assert_eq!(
                 local_assignment_sources(uninit, source, name),
-                vec![(&SemanticValueKind::Null, expected_flow)],
+                vec![(&SemanticValueKind::Null, ValueFlowKind::Local)],
                 "multi-name/blank binding `{name}` should lower to Null"
             );
             assert_eq!(
-                local_converted_assignment_origins(with_nil, source, name),
-                vec![&SemanticValueKind::Null]
+                local_assignment_sources(with_nil, source, name),
+                vec![(&SemanticValueKind::Null, ValueFlowKind::Local)]
             );
         }
         assert!(local_assignment_sources(uninit, source, "_").is_empty());

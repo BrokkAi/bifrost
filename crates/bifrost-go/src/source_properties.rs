@@ -351,6 +351,13 @@ impl<'source> GoSourcePropertyCollector<'source> {
         self.facts.callables.push(callable);
     }
 
+    pub(crate) fn add_linkname(
+        &mut self,
+        directive: brokk_bifrost_core::analyzer::go_facts::GoLinkname,
+    ) {
+        self.facts.linknames.push(directive);
+    }
+
     pub(crate) fn add_embedding(
         &mut self,
         owner: GoSourceTypeId,

@@ -889,7 +889,7 @@ fn earlier_package_target(
         &[crate::workspace_packages::PackageTargetKind],
         &[crate::tsconfig::ModulePathOrigin],
     ),
-    current: usize,
+    (current, selected): (usize, Option<&ProjectFile>),
     pass: ProbePass,
     failed: &mut Vec<FailedModuleProbe>,
 ) -> Result<Option<ProjectFile>, ()> {
@@ -908,15 +908,18 @@ fn earlier_package_target(
         if aliases.workspace_package_is_earlier_fallback(specifier, earlier, &bases[current]) {
             let exact =
                 kinds.get(index) == Some(&crate::workspace_packages::PackageTargetKind::ExactMap);
-            if let Some(target) =
-                probe_base_candidates(probe, earlier, pass, exact, origins[index], failed)?
-            {
-                return Ok(Some(target));
+            // An alternative that resolves to the selected file is that file;
+            // a distinct later alternative may still precede it.
+            match probe_base_candidates(probe, earlier, pass, exact, origins[index], failed)? {
+                Some(target) if Some(&target) == selected => continue,
+                Some(target) => return Ok(Some(target)),
+                None => {}
             }
             let language = ProjectFile::new(root, earlier).language();
             if (pass != ProbePass::Node10Types || language != Language::JavaScript)
                 && (pass != ProbePass::Node10JavaScript || language != Language::TypeScript)
                 && let Some(target) = probe.exact_target(root, earlier, origins[index])?
+                && Some(&target) != selected
             {
                 return Ok(Some(target));
             }
@@ -1213,7 +1216,7 @@ fn resolve_js_ts_module_specifier_pass(
                             module_specifier,
                             &bases[ordered_count..],
                             (&package_kinds, &origins[ordered_count..]),
-                            index - ordered_count,
+                            (index - ordered_count, None),
                             pass,
                             &mut failed,
                         )?
@@ -1236,17 +1239,25 @@ fn resolve_js_ts_module_specifier_pass(
             if is_package && file.language() != language && deferred_foreign.is_some() {
                 continue 'bases;
             }
+            // A foreign package file that is set aside below only competes if
+            // it finally wins, so its earlier alternatives are checked then.
+            let deferred = is_package
+                && file.language() != language
+                && pass != ProbePass::Node10JavaScript
+                && (pass != ProbePass::Modern
+                    || package_kinds.get(index - ordered_count)
+                        != Some(&crate::workspace_packages::PackageTargetKind::LegacyEntry));
             if is_package
+                && !deferred
                 && let Some(target) = earlier_package_target(
                     &probe,
                     module_specifier,
                     &bases[ordered_count..],
                     (&package_kinds, &origins[ordered_count..]),
-                    index - ordered_count,
+                    (index - ordered_count, Some(&file)),
                     pass,
                     &mut failed,
                 )?
-                && target != file
             {
                 return Ok(OrderedModuleResolution {
                     resolution: JsTsModuleResolution::Unanalyzed(UnanalyzedImportTarget {
@@ -1284,18 +1295,7 @@ fn resolve_js_ts_module_specifier_pass(
                     config_unavailable,
                 });
             }
-            if is_package && file.language() != language {
-                if pass == ProbePass::Node10JavaScript
-                    || (pass == ProbePass::Modern
-                        && package_kinds.get(index - ordered_count)
-                            == Some(&crate::workspace_packages::PackageTargetKind::LegacyEntry))
-                {
-                    return Ok(OrderedModuleResolution {
-                        resolution: JsTsModuleResolution::Resolved(vec![file]),
-                        failed,
-                        config_unavailable,
-                    });
-                }
+            if deferred {
                 if deferred_foreign.is_none() {
                     deferred_foreign = Some((index, file));
                 }
@@ -1374,7 +1374,22 @@ fn resolve_js_ts_module_specifier_pass(
         (Some(left), _, Some((_, right))) => (Some(left), Some(right)),
         (Some(left), _, None) => (Some(left), None),
         (None, Some((pi, left)), Some((fi, right))) if pi < fi => (Some(left), Some(right)),
-        (None, _, Some((_, right))) => (None, Some(right)),
+        (None, _, Some((index, right))) => {
+            // The set-aside foreign candidate wins only now, so only now can an
+            // earlier fallback alternative compete with it.
+            match earlier_package_target(
+                &probe,
+                module_specifier,
+                &bases[ordered_count..],
+                (&package_kinds, &origins[ordered_count..]),
+                (index - ordered_count, Some(&right)),
+                pass,
+                &mut failed,
+            )? {
+                Some(target) => (Some(target), Some(right)),
+                None => (None, Some(right)),
+            }
+        }
         (None, Some((_, left)), None) => (Some(left), None),
         (None, None, None) => (None, None),
     };

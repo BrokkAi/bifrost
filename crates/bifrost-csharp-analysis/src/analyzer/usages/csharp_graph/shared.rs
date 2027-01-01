@@ -440,7 +440,7 @@ impl<'a> CSharpEdgeResolver<'a> {
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> RootedUsageEdges
+    ) -> Option<RootedUsageEdges>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -460,7 +460,7 @@ impl<'a> CSharpEdgeResolver<'a> {
         token: QueryToken<'_>,
         callees: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdgeBuildResult<UsageEdges>
+    ) -> Option<UsageEdgeBuildResult<UsageEdges>>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -480,7 +480,7 @@ impl<'a> CSharpEdgeResolver<'a> {
         token: QueryToken<'_>,
         nodes: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdgeWeights
+    ) -> Option<UsageEdgeWeights>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -489,7 +489,7 @@ impl<'a> CSharpEdgeResolver<'a> {
             token,
             self.csharp,
             &self.files,
-            EdgeNodeDomain::Closed(nodes),
+            EdgeNodeDomain::Graph(nodes),
             keep_file,
         )
     }

@@ -209,6 +209,7 @@ pub(crate) fn select<'analyzer>(
         receiver_application,
         cancellation,
         None,
+        super::external_calls::MethodSite::Primary,
     )
 }
 
@@ -227,6 +228,7 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
     receiver_application: Option<&TypeRef>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
     explicit_self_cache: Option<&mut Option<Option<TypeRef>>>,
+    syntax: super::external_calls::MethodSite<'_>,
 ) -> Option<SelectedMember> {
     use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
     let uncancelled = analyzer.active_query_cancellation().unwrap_or_default();
@@ -259,7 +261,7 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
         .try_into()
         .expect("git2::Oid is 20 bytes");
     let tree = prepared.tree();
-    let function = crate::analyzer::rust::external_calls::call_path_for_site(tree, site)?;
+    let function = syntax.function(tree, site)?;
     let callee = brokk_bifrost_rust::structural::call_function_target(function);
     let method = brokk_bifrost_rust::structural::rust_method_call_parts(function);
     let terminal = method
@@ -614,9 +616,9 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
                 &mut modeled_block_imports,
             )?;
         }
-        let lexical = brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(
+        let lexical = brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_for_prepared_with(
             rust.inner.adapter().lexical_caches(),
-            source,
+            &prepared,
         );
         let visible = |candidate: &SemanticModelSymbol| {
             let imported = external_imports.iter().any(|import| {
@@ -2069,19 +2071,18 @@ fn inherent_callable_is_proven(
     {
         return false;
     }
-    let mut records = active.all_member_records_with_id(&record.id);
-    if records.open_for_language("rust").is_some() {
-        return false;
-    }
-    records.rows.any(|row| {
-        row.shard.manifest.semantic_sha256 == record.provenance.pack_digest
-            && row.record.owner == receiver.id
-            && row.record.implemented_trait.is_none()
-            && matches!(
-                row.record.member_kind,
-                MemberKind::Method | MemberKind::Function | MemberKind::Constructor
-            )
-    })
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+        rust_has_unconditional_member_record, rust_unconditional_owner_declaration,
+    };
+    rust_unconditional_owner_declaration(active, receiver).is_some()
+        && rust_has_unconditional_member_record(active, record, |row| {
+            row.owner == receiver.id
+                && row.implemented_trait.is_none()
+                && matches!(
+                    row.member_kind,
+                    MemberKind::Method | MemberKind::Function | MemberKind::Constructor
+                )
+        })
 }
 
 fn implementation_is_proven(

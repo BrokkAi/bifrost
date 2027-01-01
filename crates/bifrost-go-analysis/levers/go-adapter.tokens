@@ -39,3 +39,7 @@
 # #22824: a select receive header and its clause body share one lexical scope
 22824-go-select-clause-scope
 22745-go-repeated-method-has-no-target
+21745-go-operator-value-class
+19128-go-new-shadowed-value-operand
+# #13249: Go nil writes preserve declared facts without copying backing storage.
+13249-go-builtin-nil-binding

@@ -28,17 +28,33 @@ pub enum GoVersion {
 /// version) < `1.21rc1` < `1.21.0` < `1.21.1`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GoToolchainVersion {
-    major: u64,
-    minor: Option<u64>,
-    patch: Option<u64>,
-    prerelease: Option<(GoPrereleaseKind, u64)>,
+    major: Decimal,
+    minor: Decimal,
+    patch: Option<Decimal>,
+    kind: Box<str>,
+    ordinal: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum GoPrereleaseKind {
-    Alpha,
-    Beta,
-    Rc,
+// Go compares canonical decimal strings without a machine integer limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Decimal(Box<str>);
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.0.len(), &self.0).cmp(&(other.0.len(), &other.0))
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub(crate) fn numeric(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'))
 }
 
 impl GoVersion {
@@ -54,52 +70,45 @@ impl GoVersion {
 }
 
 impl GoToolchainVersion {
-    /// Accepts the `go1.21.0` spelling of a toolchain name as well.
+    /// Accept bare releases and go/version toolchain names. Only toolchain
+    /// names have a suffix introduced by the first hyphen.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let invalid = || format!("{text:?} is not a Go release version");
-        let number = |part: &str| {
-            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(invalid());
-            }
-            part.parse::<u64>().map_err(|_| invalid())
-        };
-        let version = text.strip_prefix("go").unwrap_or(text);
-        let mut parts = version.split('.');
-        let major = number(parts.next().expect("split yields one part"))?;
-        let Some(minor) = parts.next() else {
-            return Ok(Self {
-                major,
-                minor: None,
-                patch: None,
-                prerelease: None,
-            });
-        };
-        let patch = parts.next().map(number).transpose()?;
-        if parts.next().is_some() {
-            return Err(invalid());
-        }
-        let prerelease = [
-            ("alpha", GoPrereleaseKind::Alpha),
-            ("beta", GoPrereleaseKind::Beta),
-            ("rc", GoPrereleaseKind::Rc),
-        ]
-        .into_iter()
-        .find_map(|(label, kind)| {
-            minor
-                .split_once(label)
-                .map(|(minor, number)| (minor, kind, number))
+        let release = text.strip_prefix("go").map_or(text, |name| {
+            name.split_once('-').map_or(name, |(release, _)| release)
         });
-        let (minor, prerelease) = match prerelease {
-            // Go publishes prereleases only before the first patch release.
-            Some(_) if patch.is_some() => return Err(invalid()),
-            Some((minor, kind, ordinal)) => (minor, Some((kind, number(ordinal)?))),
-            None => (minor, None),
+        Self::parse_release(release).ok_or_else(|| format!("{text:?} is not a Go release version"))
+    }
+
+    /// internal/gover syntax, also used by cmd/go for godebug default.
+    pub(crate) fn parse_release(text: &str) -> Option<Self> {
+        let number = |part: &str| numeric(part).then(|| Decimal(part.into()));
+        let (major, rest) = text.split_once('.').unwrap_or((text, "0.0"));
+        let major = number(major)?;
+        let suffix = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let minor = number(&rest[..rest.len() - suffix.len()])?;
+        let (patch, kind, ordinal) = if suffix.is_empty() {
+            // Before 1.21 the language version denotes the initial release.
+            let patch = (minor < Decimal("21".into())).then(|| Decimal("0".into()));
+            (patch, "", None)
+        } else if let Some(patch) = suffix.strip_prefix('.') {
+            (Some(number(patch)?), "", None)
+        } else {
+            let kind = suffix.trim_end_matches(|c: char| c.is_ascii_digit());
+            if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            let ordinal = match &suffix[kind.len()..] {
+                "" => None,
+                digits => Some(number(digits)?),
+            };
+            (None, kind, ordinal)
         };
-        Ok(Self {
+        Some(Self {
             major,
-            minor: Some(number(minor)?),
+            minor,
             patch,
-            prerelease,
+            kind: kind.into(),
+            ordinal,
         })
     }
 }

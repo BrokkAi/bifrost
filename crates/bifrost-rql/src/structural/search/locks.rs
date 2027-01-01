@@ -1603,41 +1603,18 @@ fn lock_declaration(
     else {
         return Ok(None);
     };
-    // Admit the declaration file before resolving its locator, so the
-    // declaration and syntax index belong to the same request generation.
-    let foreign_source = if &file == procedure.file() {
-        None
-    } else {
-        request.visit_node()?;
-        let Some(source) = context.lock_admitted_source(&file) else {
-            return Ok(None);
-        };
-        Some(source)
-    };
-    let span = locator.anchor().span();
-    let target = (span.start_byte() as usize, span.end_byte() as usize);
-    let foreign_syntax;
-    let syntax = if &file == procedure.file() {
-        Some(local_syntax)
-    } else {
-        let Some((source, content)) = foreign_source else {
-            return Ok(None);
-        };
-        request.visit_pairs(source.len())?;
-        foreign_syntax = syntax_facts(context, &file, &source, content, request)?;
-        if foreign_syntax.0.index_unavailable {
-            return Ok(None);
-        }
-        Some(&foreign_syntax.0)
-    };
+    // Only the procedure's file is pinned to the revision that produced the
+    // member. A foreign locator carries no revision, so admitting its file
+    // now could silently select a replacement field at the same span.
+    if &file != procedure.file() {
+        return Ok(None);
+    }
     let (selected, reads) = crate::analyzer::i_analyzer::capture_query_reads(analyzer, || {
         super::dispatch::declaration_at_locator_charged(
             analyzer,
             locator,
             &file,
-            syntax
-                .map(|s| s.storage_declarations.as_slice())
-                .unwrap_or_default(),
+            &local_syntax.storage_declarations,
             |work| request.visit_pairs(work),
         )
     });
@@ -1660,13 +1637,13 @@ fn lock_declaration(
     else {
         return Ok(None);
     };
-    let storage = syntax.and_then(|syntax| {
-        syntax
-            .storage
-            .iter()
-            .find(|(range, _)| *range == target)
-            .map(|(_, storage)| *storage)
-    });
+    let span = locator.anchor().span();
+    let target = (span.start_byte() as usize, span.end_byte() as usize);
+    let storage = local_syntax
+        .storage
+        .iter()
+        .find(|(range, _)| *range == target)
+        .map(|(_, storage)| *storage);
     Ok(Some((
         unit.identifier().to_owned(),
         unit.fq_name(),
@@ -2432,6 +2409,98 @@ mod tests {
                 brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::ReuseRefused
             )
         );
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17369: stale foreign lock member selected the replacement field at the same span"
+    )]
+    #[test]
+    fn stale_foreign_lock_member_rejects_same_span_rename() {
+        use crate::analyzer::semantic::MemoryLocationKind;
+        const STATE: &str =
+            "pub struct State { pub lock: i32 } fn read(s: &State) -> i32 { s.lock }";
+        const CALLER: &str = "use crate::state::State; fn caller(s: &State) -> i32 { s.lock }";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("lib.rs", "mod state; mod caller;")
+            .file("state.rs", STATE)
+            .file("caller.rs", CALLER)
+            .build();
+        let state = project.file("state.rs");
+        let caller = project.file("caller.rs");
+        let cancellation = CancellationToken::default();
+        let build = || {
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            super::super::tests::ensure_test_semantic_ir(&workspace);
+            workspace
+        };
+        let materialize = |workspace: &WorkspaceAnalyzer, file: &ProjectFile, source: &str| {
+            let artifact = workspace
+                .materialize_program_semantics(
+                    file,
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .unwrap();
+            let proc = artifact.procedures().first().unwrap();
+            let member = proc
+                .memory_locations()
+                .iter()
+                .find_map(|location| match &location.kind {
+                    MemoryLocationKind::Field { member, .. } => Some(member.clone()),
+                    _ => None,
+                })
+                .expect("Rust field member");
+            let handle = artifact.procedure_handle(proc.id()).unwrap();
+            (
+                super::super::semantic::SemanticProcedureValue::fixture(
+                    handle,
+                    file.clone(),
+                    source,
+                ),
+                member,
+            )
+        };
+        let original = build();
+        let (read, member) = materialize(&original, &state, STATE);
+        let (_, actual) = materialize(&original, &caller, CALLER);
+        assert!(actual.is_artifact_independent_field());
+        let resolve =
+            |workspace: &WorkspaceAnalyzer,
+             procedure: &super::super::semantic::SemanticProcedureValue| {
+                let syntax = crate::analyzer::languages::language_support(Language::Rust)
+                    .unwrap()
+                    .lock_syntax_facts(procedure.source_text(), &mut |_| true);
+                let mut context = super::super::semantic::SemanticQueryContext::new(
+                    workspace,
+                    None,
+                    crate::structural::CodeQueryExecutionLimits::default().semantic,
+                );
+                let mut work =
+                    crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmBudget::default();
+                let mut request =
+                    crate::analyzer::semantic::cfg_algorithms::CfgAlgorithmRequest::new(
+                        &mut work,
+                        &cancellation,
+                    );
+                let selected =
+                    lock_declaration(&mut context, procedure, &member, &syntax, &mut request)
+                        .unwrap();
+                let diagnostics = context.take_diagnostics();
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                selected.map(|field| field.0)
+            };
+        assert_eq!(resolve(&original, &read).as_deref(), Some("lock"));
+        drop(original);
+        state
+            .write("pub struct State { pub gate: i32 } fn read(s: &State) -> i32 { s.gate }")
+            .unwrap();
+        let updated = build();
+        let (procedure, _) = materialize(&updated, &caller, CALLER);
+        // Simulate a foreign locator by pairing the old state.rs member with
+        // caller.rs instead of using its artifact-independent member.
+        assert_eq!(resolve(&updated, &procedure), None);
     }
 
     #[test]

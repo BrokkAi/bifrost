@@ -53,3 +53,7 @@
 22745-malformed-python-lowering
 # #22775: vars(obj) and dir(obj) with a positional argument no longer record a LocalFlow gap.
 22775-python-vars-dir-positional-arg
+# #22976: undecorated __new__ in a class body binds as a static method, so its first parameter is not a receiver.
+22976-python-implicit-static-new
+# #23626/#23558: local def, class, import and type alias statements establish their binding, and local identifier callees read it.
+23626-23558-python-decl-binding-and-callee-read

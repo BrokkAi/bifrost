@@ -3079,7 +3079,10 @@ pub enum AuthoredConcurrencyEffect {
 
 /// Whether summary effects declare execution that is not yet composed.
 /// Calls are conservative because their callee summaries are not composed.
-/// Escape is an ownership fact, not execution; its treatment is tracked by #21626.
+/// Escape is not execution: it says the value leaves to a terminal consumer.
+/// Heap analysis uses it to close a call gap, and taint treats it as inert.
+/// Summaries model routes back into the program with transfers, and callback
+/// execution with `partial`, never with `escape`.
 pub fn declares_unknown_execution(effects: &[AuthoredSummaryEffect]) -> bool {
     effects.iter().any(|effect| match effect {
         AuthoredSummaryEffect::UnknownCall { .. }

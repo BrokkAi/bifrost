@@ -8813,7 +8813,7 @@ fn list_function_sources_reports_refused_file() {
         (2, json!({"paths":["a.js"]}), 1, 0),
         (3, json!({"paths":["dist/b-min.js"]}), 0, 1),
         (4, json!({"paths":["a.js", "dist/b-min.js"]}), 1, 1),
-        (5, json!({}), 1, 0),
+        (5, json!({}), 1, 1),
     ] {
         let response = call_tool(
             &mut stdin,

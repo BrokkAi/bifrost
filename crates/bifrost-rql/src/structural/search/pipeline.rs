@@ -178,14 +178,43 @@ impl OccurrenceTargetSummary {
     }
 }
 
+// The execution cause alone cannot distinguish two failed reads (including
+// two deterministic content gaps). Keep exactly the bounded diagnostic text
+// that result assembly would have distinguished before grouping.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum OccurrenceGap {
+    Target(&'static str),
+    Selection,
+    TraceUnavailable,
+    TraceRead(brokk_bifrost_core::bounded_output::BoundedProse),
+}
+
+impl OccurrenceGap {
+    fn code(&self) -> CodeQueryDiagnosticCode {
+        match self {
+            Self::Target(_) => CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            _ => CodeQueryDiagnosticCode::ResolutionTraceIncomplete,
+        }
+    }
+
+    fn status(&self) -> &str {
+        match self {
+            Self::Target(status) => status,
+            Self::Selection => "candidate selection incomplete",
+            Self::TraceUnavailable => "candidate trace unavailable",
+            Self::TraceRead(_) => "incomplete after a failed read",
+        }
+    }
+}
+
 pub(super) type OccurrenceTargetGroups = BTreeMap<
-    (ProjectFile, &'static str, Option<DerivationExecutionCause>),
+    (ProjectFile, OccurrenceGap, Option<DerivationExecutionCause>),
     OccurrenceTargetSummary,
 >;
 
 pub(super) fn occurrence_target_gap_site(
     file: &ProjectFile,
-    status: &str,
+    gap: &OccurrenceGap,
     start_byte: usize,
     end_byte: usize,
     spelling: &str,
@@ -195,12 +224,19 @@ pub(super) fn occurrence_target_gap_site(
     let location = brokk_bifrost_rql_api::structural::results::gap_site_location(
         None, range, start_byte, end_byte,
     );
-    let cause = brokk_bifrost_core::bounded_prose!(
-        "occurrence target resolution is {status} at {}:{} for `{spelling}` ({})",
-        range.start_line,
-        range.start_column,
-        path.as_str()
-    );
+    // The display site retains lines, not columns. Keep the column before
+    // the bounded failure text so long reasons cannot merge same-line sites.
+    let cause = if let OccurrenceGap::TraceRead(message) = gap {
+        brokk_bifrost_core::bounded_prose!("{}:{}: {message}", range.start_line, range.start_column)
+    } else {
+        let status = gap.status();
+        brokk_bifrost_core::bounded_prose!(
+            "occurrence target resolution is {status} at {}:{} for `{spelling}` ({})",
+            range.start_line,
+            range.start_column,
+            path.as_str()
+        )
+    };
     GapSite::site(path, location, cause.as_str())
 }
 
@@ -208,14 +244,24 @@ pub(super) fn occurrence_target_group_bytes(
     groups: &OccurrenceTargetGroups,
     file: &ProjectFile,
 ) -> usize {
+    occurrence_target_group_bytes_with_prose(
+        groups,
+        file,
+        brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES.saturating_mul(2),
+    )
+}
+
+fn occurrence_target_group_bytes_with_prose(
+    groups: &OccurrenceTargetGroups,
+    file: &ProjectFile,
+    prose_bytes: usize,
+) -> usize {
     let path_bytes = rel_path_string(file).len();
     let group_bytes = btree_node_charge(groups)
         .saturating_add(file.retained_parts().2)
         .saturating_add(MAX_OCCURRENCE_SPELLING_BYTES);
     let retained_bytes = std::mem::size_of::<CodeQueryDiagnostic>()
-        .saturating_add(
-            brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES.saturating_mul(2),
-        )
+        .saturating_add(prose_bytes)
         .saturating_add(path_bytes.saturating_mul(2))
         .saturating_add(std::mem::size_of::<String>() + std::mem::size_of::<usize>())
         .saturating_add(UndecidedCallSites::allocation_overhead());
@@ -239,7 +285,7 @@ pub(super) fn record_occurrence_target_undecided(
         analyzer,
         diagnostics,
         reuse,
-        occurrences::target_status_label(&row.target),
+        OccurrenceGap::Target(occurrences::target_status_label(&row.target)),
         occurrence_target_execution_cause(row),
         None,
     )
@@ -254,7 +300,7 @@ pub(super) fn record_occurrence_gap(
     analyzer: &dyn IAnalyzer,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     reuse: &mut ReuseVerdict,
-    status: &'static str,
+    gap: OccurrenceGap,
     cause: Option<DerivationExecutionCause>,
     label: Option<&'static str>,
 ) -> bool {
@@ -276,15 +322,11 @@ pub(super) fn record_occurrence_gap(
         end_column: row.end_column,
     });
     GapCapture::record_gap_site(
-        if status == "candidate selection incomplete" || status == "candidate trace unavailable" {
-            CodeQueryDiagnosticCode::ResolutionTraceIncomplete
-        } else {
-            CodeQueryDiagnosticCode::SemanticAnalysisPartial
-        },
+        gap.code(),
         exact_range.as_ref().and_then(|exact| {
             occurrence_target_gap_site(
                 file,
-                status,
+                &gap,
                 range.start_byte,
                 range.end_byte,
                 spelling,
@@ -292,11 +334,18 @@ pub(super) fn record_occurrence_gap(
             )
         }),
     );
-    let key = (file.clone(), status, cause);
+    let key = (file.clone(), gap, cause);
     let group = if let Some(group) = groups.get_mut(&key) {
         group
     } else {
-        let bytes = occurrence_target_group_bytes(groups, file);
+        // The read reason moves from the key into the diagnostic at flush.
+        // Only late-formatted groups need the worst-case prose allowance.
+        let bytes = match &key.1 {
+            OccurrenceGap::TraceRead(message) => {
+                occurrence_target_group_bytes_with_prose(groups, file, message.capacity())
+            }
+            _ => occurrence_target_group_bytes(groups, file),
+        };
         let mut reservation = MemoryReservation::new(memory_budget.clone());
         if let Err(exceeded) = reserve_query_bytes(seed_cache, &mut reservation, bytes) {
             push_memory_budget_diagnostic(
@@ -338,8 +387,7 @@ pub(super) fn record_certified_python_selection_gap(
     cause: Option<DerivationExecutionCause>,
     label: Option<&'static str>,
 ) -> bool {
-    let status = "candidate selection incomplete";
-    let key = (row.file.clone(), status, cause);
+    let key = (row.file.clone(), OccurrenceGap::Selection, cause);
     let (previous, previous_reservations) = groups.get_mut(&key).map_or_else(
         || (Some(BTreeSet::new()), MemoryReservation::empty()),
         |g| {
@@ -357,7 +405,7 @@ pub(super) fn record_certified_python_selection_gap(
         analyzer,
         diagnostics,
         reuse,
-        status,
+        OccurrenceGap::Selection,
         cause,
         label,
     ) {
@@ -396,7 +444,15 @@ pub(super) fn flush_occurrence_target_sites(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     reuse: &mut ReuseVerdict,
 ) {
-    while let Some(((file, status, cause), group)) = groups.pop_first() {
+    while let Some(((file, gap, cause), group)) = groups.pop_first() {
+        let status = gap.status();
+        let code = gap.code();
+        let selection = matches!(gap, OccurrenceGap::Selection);
+        let read_gap = matches!(gap, OccurrenceGap::TraceRead(_));
+        let file_language = matches!(
+            gap,
+            OccurrenceGap::Selection | OccurrenceGap::TraceUnavailable
+        );
         if cause.is_some() {
             // dual-write: reuse
             analyzer.mark_execution_dependent();
@@ -418,7 +474,7 @@ pub(super) fn flush_occurrence_target_sites(
                     end_byte: end,
                 })
         });
-        let message = match group.primary {
+        let target_message = || match group.primary {
             Some((_, _, range)) if group.observations == 1 && group.unplaced_observations == 0 => {
                 brokk_bifrost_core::bounded_prose!(
                     "occurrence target resolution is {status} at {}:{} for `{}` ({path})",
@@ -462,7 +518,9 @@ pub(super) fn flush_occurrence_target_sites(
                 }
             }
         };
-        let message = if status == "candidate selection incomplete" {
+        let message = if let OccurrenceGap::TraceRead(reason) = gap {
+            reason
+        } else if selection {
             let class = match cause {
                 None => "content",
                 Some(DerivationExecutionCause::Cancelled) => "operational:cancelled",
@@ -500,18 +558,19 @@ pub(super) fn flush_occurrence_target_sites(
                     group.unplaced_observations
                 )
             }
-        } else if status == "candidate trace unavailable" {
+        } else if matches!(gap, OccurrenceGap::TraceUnavailable) {
             brokk_bifrost_core::bounded_prose!(
-                "resolution candidate trace unavailable for occurrence; {message}"
+                "resolution candidate trace unavailable for occurrence; {}",
+                target_message()
             )
         } else {
-            message
+            target_message()
         };
         let proof = group
             .certified_spans
             .filter(|spans| {
                 !spans.is_empty()
-                    && status == "candidate selection incomplete"
+                    && selection
                     && matches!(cause, None | Some(DerivationExecutionCause::Provider))
                     && crate::analyzer::common::language_for_file(&file) == Language::Python
             })
@@ -529,7 +588,7 @@ pub(super) fn flush_occurrence_target_sites(
         // discard the grouped diagnostic's duplicate display observation.
         let display_capture = brokk_bifrost_rql_api::structural::results::GapSiteCapture::enter();
         let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-            origin_paths: if cause.is_none() {
+            origin_paths: if cause.is_none() && !read_gap {
                 DiagnosticOriginPaths::single_file(&file)
             } else {
                 DiagnosticOriginPaths::Global
@@ -543,18 +602,10 @@ pub(super) fn flush_occurrence_target_sites(
             incompleteness: cause.map_or(Incompleteness::Content, Incompleteness::Operational),
             related: Vec::new(),
             source,
-            code: if status == "candidate selection incomplete"
-                || status == "candidate trace unavailable"
-            {
-                CodeQueryDiagnosticCode::ResolutionTraceIncomplete
-            } else {
-                CodeQueryDiagnosticCode::SemanticAnalysisPartial
-            },
+            code,
             impact: CodeQueryDiagnosticImpact::Incomplete,
             branch: Vec::new(),
-            language: if status == "candidate selection incomplete"
-                || status == "candidate trace unavailable"
-            {
+            language: if file_language {
                 crate::analyzer::common::language_for_file(&file).config_label()
             } else {
                 "workspace"
@@ -9176,6 +9227,13 @@ fn apply_pipeline_step_general<'a>(
         }
         let mut control_expansions = None;
         let mut control_expansion_subject = None;
+        let trace_gaps = row_relations::TraceReadReporter {
+            groups: &mut occurrence_target_groups,
+            memory_budget,
+            seed_cache,
+            diagnostics,
+            reuse,
+        };
         let expansions = match (&row.value, step) {
             (PipelineValue::ConfigurationFact(value), QueryStep::ConfigurationAbsence(filter)) => {
                 configuration_absence::expansions(
@@ -11853,7 +11911,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
-                    diagnostics,
+                    trace_gaps,
                 )
             }
             (
@@ -12007,7 +12065,7 @@ fn apply_pipeline_step_general<'a>(
                     cancellation,
                     &mut row_exhausted,
                     producer_unknown.as_deref_mut(),
-                    diagnostics,
+                    trace_gaps,
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::OverloadSelection) => {
@@ -12017,7 +12075,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
-                    diagnostics,
+                    trace_gaps,
                 )
             }
             (PipelineValue::Occurrence(value), QueryStep::MemberSelection) => {
@@ -12027,7 +12085,7 @@ fn apply_pipeline_step_general<'a>(
                     &value.row,
                     cancellation,
                     &mut row_exhausted,
-                    diagnostics,
+                    trace_gaps,
                 )
             }
             (PipelineValue::Declaration(declaration), QueryStep::EdgesOf(filter)) => {
@@ -15510,7 +15568,7 @@ mod issue_22034_budget_tests {
             &analyzer,
             &mut diagnostics,
             &mut reuse,
-            "ordinary",
+            OccurrenceGap::Target("ordinary"),
             None,
             None
         ));

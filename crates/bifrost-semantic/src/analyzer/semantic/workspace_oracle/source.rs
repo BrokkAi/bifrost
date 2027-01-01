@@ -690,6 +690,9 @@ fn source_value_candidates(
             let Some(mapping) = procedure.source_mapping(value.source) else {
                 continue;
             };
+            if mapping.kind != crate::analyzer::semantic::SourceMappingKind::Exact {
+                continue;
+            }
             let span = mapping.locator.anchor().span();
             if !span_contains_range(span, range) {
                 continue;

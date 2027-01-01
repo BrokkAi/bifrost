@@ -40,6 +40,7 @@ const MAX_NESTED_SUMMARIES: usize = 256;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static REASON_CAP: Cell<usize> = const { Cell::new(MAX_REASONS) };
     /// The nested-summary cap, lowered by a test to reach it.
     pub(super) static NESTED_SUMMARY_CAP: Cell<usize> = const { Cell::new(MAX_NESTED_SUMMARIES) };
     /// The intermediate row allowance, lowered by a test to reach it.
@@ -47,6 +48,8 @@ thread_local! {
     /// Test hook: a call with one proven target is entered through that target
     /// twice, as two dispatch targets.
     pub(super) static ENTER_TARGET_TWICE: Cell<bool> = const { Cell::new(false) };
+    pub(super) static BINDING_EVENTS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Test hook: every pairing of a caller route with an actual is a contradiction.
     pub(super) static FORCE_CONTRADICTION: Cell<bool> = const { Cell::new(false) };
     /// Test hook: every call's dispatch has an open of its own.
@@ -158,6 +161,15 @@ struct Entered {
     bindings: Vec<GuardedPathBinding>,
     /// Why the transfer into this callee is only partly proven.
     partial: Option<String>,
+}
+
+#[cfg(test)]
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if ENTER_TARGET_TWICE.get() && !self.bindings.is_empty() {
+            BINDING_EVENTS.with_borrow_mut(|events| events.push("drop"));
+        }
+    }
 }
 
 /// What resolving one call gave.
@@ -424,7 +436,7 @@ impl Walk<'_, '_, '_, '_> {
         let mut refused = Vec::new();
         resolved.entered.retain(|target| {
             let bytes = bindings_bytes(&target.bindings);
-            let kept = self.engine.charge(bytes) && !refuse_binding_charge();
+            let kept = !refuse_binding_charge() && self.engine.charge(bytes);
             if kept {
                 working.hold(bytes);
             } else {
@@ -438,7 +450,7 @@ impl Walk<'_, '_, '_, '_> {
             self.report_cut(report, Cut::Retention, procedure);
             for name in refused {
                 resolved.opens.push((
-                    GuardedPathOpenKind::CalleeNotEntered,
+                    GuardedPathOpenKind::BudgetExceeded,
                     format!("the bindings of {name} could not be retained"),
                 ));
             }
@@ -453,8 +465,10 @@ impl Walk<'_, '_, '_, '_> {
             .expect("the call resolved");
         // Each entered target stands alone: it gives its own composed rows, or its
         // own open row with its own reasons, whatever the other targets gave.
-        let multi = resolved.entered.len() > 1;
-        for (ordinal, target) in resolved.entered.iter().enumerate() {
+        let targets = resolved.entered.len();
+        let multi = targets > 1;
+        for (ordinal, target) in resolved.entered.into_iter().enumerate() {
+            let target = &target;
             // The previous target is done: its bindings are not held any more.
             working.release_before(ordinal);
             let key = target.procedure.handle.durable_key();
@@ -712,7 +726,7 @@ impl Walk<'_, '_, '_, '_> {
             self.report_omitted_reasons(report, procedure, omitted);
             unit_opens.extend(route_reasons);
             // The draft itself is the last row only for the last target.
-            let last = ordinal + 1 == resolved.entered.len();
+            let last = ordinal + 1 == targets;
             if out.len() == before {
                 // Every pairing of this target was a contradiction: this route has
                 // no origin through it. Anything else unproven keeps the row open.
@@ -840,25 +854,29 @@ impl Walk<'_, '_, '_, '_> {
         if self.interrupted(report) {
             return None;
         }
-        // What the discovery as a whole could not prove: on every row.
-        let mut shared = Reasons::default();
-        shared.add_all(
-            plan.seed_opens
-                .iter()
-                .map(|(kind, detail)| (*kind, detail.as_str())),
-        );
         // Callers outside the workspace are not enumerated, so a procedure they
         // can call is never reported complete.
-        if let Some(reason) = self.externally_callable(procedure) {
+        let external = self.externally_callable(procedure);
+        if let Some(reason) = &external {
             report.typed(
                 CodeQueryDiagnosticCode::CallRelationCandidatesOmitted,
                 Incompleteness::Content,
                 brokk_bifrost_core::bounded_prose!("value-transfers: IncompleteCallers: {reason}"),
             );
-            shared.add(GuardedPathOpenKind::IncompleteCallers, &reason);
         }
-        let (shared, omitted, _) = shared.finish();
-        self.report_omitted_reasons(report, procedure, omitted);
+        // Each chain already includes the seed gaps. Cap its entire discovery
+        // once, including any recursive edge and external callers. Only an
+        // unexpanded entry needs the seed gaps on their own.
+        let discovery = |report: &mut Report<'_>, opens: &[(GuardedPathOpenKind, String)]| {
+            let mut reasons = Reasons::default();
+            reasons.add_all(opens.iter().map(|(kind, detail)| (*kind, detail.as_str())));
+            if let Some(reason) = &external {
+                reasons.add(GuardedPathOpenKind::IncompleteCallers, reason);
+            }
+            let (kept, omitted, _) = reasons.finish();
+            self.report_omitted_reasons(report, procedure, omitted);
+            kept
+        };
         let port = match formal {
             Some(index) => ContractPort::Formal { index },
             None => ContractPort::Receiver,
@@ -886,7 +904,7 @@ impl Walk<'_, '_, '_, '_> {
             self.exhausted.set(Some(Cut::Retention));
             out.cut = out.cut.or(Some(Cut::Retention));
             self.report_cut(report, Cut::Retention, procedure);
-            let mut opens = shared;
+            let mut opens = discovery(report, &plan.seed_opens);
             opens.push((
                 GuardedPathOpenKind::BudgetExceeded,
                 "the bindings of the callers could not be retained".to_owned(),
@@ -896,7 +914,7 @@ impl Walk<'_, '_, '_, '_> {
         working.hold(held);
         for (ordinal, (edge, chain_opens)) in edges.iter().enumerate() {
             // The discovery's gaps and this chain's own, on this caller's rows only.
-            let edge_shared: Vec<_> = shared.iter().chain(chain_opens.iter()).cloned().collect();
+            let edge_shared = discovery(report, chain_opens);
             let caller = {
                 let mut guard = self.engine.account.semantic.borrow_mut();
                 plan.arena.live(&mut guard, procedure, edge.caller)
@@ -1035,7 +1053,7 @@ impl Walk<'_, '_, '_, '_> {
             }
         }
         // No caller row: the entry value stays.
-        out.is_empty().then_some(shared)
+        out.is_empty().then(|| discovery(report, &plan.seed_opens))
     }
 
     /// The rows one caller edge gives. `false` ends the walk (a cap, a refusal
@@ -1299,17 +1317,15 @@ impl Walk<'_, '_, '_, '_> {
                     .to_owned(),
             );
         }
-        let mut ancestor = node.parent();
-        while let Some(parent) = ancestor {
-            if parent.kind() == "impl_item" {
-                return parent.child_by_field_name("trait").map(|_| {
-                    "the procedure implements a trait: callers through the trait outside the workspace are not enumerated"
-                        .to_owned()
-                });
-            }
-            ancestor = parent.parent();
+        let body = brokk_bifrost_rust::syntax::parent_outside_attributes(node)?;
+        let owner = body.parent()?;
+        if owner.kind() != "impl_item" || owner.child_by_field_name("body") != Some(body) {
+            return None;
         }
-        None
+        owner.child_by_field_name("trait").map(|_| {
+            "the procedure implements a trait: callers through the trait outside the workspace are not enumerated"
+                .to_owned()
+        })
     }
 
     /// The one budget stop for reasons a row did not list: how many were left out.
@@ -1320,17 +1336,18 @@ impl Walk<'_, '_, '_, '_> {
         omitted: usize,
     ) {
         if omitted > 0 {
+            let cap = reason_cap();
             report.budget(
                 CodeQueryDiagnosticCode::ExecutionBudgetExhausted,
                 budget_prose!(
-                    "value-transfers kept the first {MAX_REASONS} reasons a route stays open and left {omitted} more out"
+                    "value-transfers kept the first {cap} reasons a route stays open and left {omitted} more out"
                 ),
                 exhausted_root(
                     rel_path_string(procedure.file()),
                     procedure.wire_id(),
                     "guarded_paths/contradiction_reasons",
-                    MAX_REASONS,
-                    MAX_REASONS,
+                    cap,
+                    cap,
                 ),
             );
         }
@@ -1642,6 +1659,14 @@ const ROUTE_FOLD_GAP: &str = "route_fold_across_calls: a decision folded in a ca
 /// The most distinct reasons one open row lists for contradicted routes.
 const MAX_REASONS: usize = 16;
 
+fn reason_cap() -> usize {
+    #[cfg(test)]
+    let cap = REASON_CAP.get();
+    #[cfg(not(test))]
+    let cap = MAX_REASONS;
+    cap
+}
+
 /// Distinct reasons a route stays open, kept as they are found: a reason seen
 /// before is not cloned again, and past the cap they are only counted.
 #[derive(Default)]
@@ -1664,7 +1689,7 @@ impl Reasons {
         {
             return;
         }
-        if self.kept.len() >= MAX_REASONS {
+        if self.kept.len() >= reason_cap() {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             (kind as u8, detail).hash(&mut hasher);
@@ -1728,6 +1753,10 @@ impl<'x, 'w, 'a, 's, 'q> Working<'x, 'w, 'a, 's, 'q> {
         for bytes in self.held.iter_mut().take(ordinal) {
             let bytes = std::mem::take(bytes);
             if bytes > 0 {
+                #[cfg(test)]
+                if ENTER_TARGET_TWICE.get() {
+                    BINDING_EVENTS.with_borrow_mut(|events| events.push("refund"));
+                }
                 self.walk.engine.account.release(bytes);
             }
         }

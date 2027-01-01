@@ -6,6 +6,58 @@ pub use brokk_bifrost_store_api::workspace_inputs::metadata_ancestor_directories
 /// Canonical JVM package family languages shared with store nominal package rules.
 #[doc(hidden)]
 pub const JVM_PACKAGE_LANGUAGES: &[Language] = &[Language::Java, Language::Kotlin, Language::Scala];
+
+/// The result of one configuration read. Keep the original error for
+/// strict consumers and the classified cause for unavailable evidence.
+#[doc(hidden)]
+pub enum ConfigurationInputRead<T> {
+    Present(T),
+    Absent,
+    Oversized(usize),
+    Failed(UnavailableConfigurationCause, std::io::Error),
+}
+
+impl<T> ConfigurationInputRead<T> {
+    /// Capture needs the bytes, while a currentness check needs only the OID.
+    /// The caller supplies the authority and reads once under the same limit.
+    #[doc(hidden)]
+    pub fn classify(
+        support: Option<&dyn crate::language_support::StoreLanguageSupport>,
+        file: &brokk_bifrost_core::analyzer::ProjectFile,
+        read: impl FnOnce(Option<usize>) -> std::io::Result<Option<T>>,
+    ) -> Self {
+        let path = file.rel_path();
+        let max = support.and_then(|s| s.configuration_input_max_bytes(path));
+        match read(max) {
+            Ok(Some(value)) => Self::Present(value),
+            Ok(None) => Self::Oversized(max.expect("only a bounded read can refuse oversize")),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && support.is_some_and(|s| s.retains_absent_configuration_input(path)) =>
+            {
+                Self::Absent
+            }
+            Err(error) => Self::Failed(UnavailableConfigurationCause::from_io_error(&error), error),
+        }
+    }
+}
+
+/// Read a selected configuration snapshot under the capture bound.
+/// Keep the length check even for a provider that returns an oversized body.
+#[doc(hidden)]
+pub fn read_configuration_snapshot(
+    provider: &dyn brokk_bifrost_core::analyzer::project::Project,
+    file: &brokk_bifrost_core::analyzer::ProjectFile,
+    max: Option<usize>,
+) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>> {
+    match max {
+        Some(limit) => Ok(provider
+            .read_file_snapshot_limited(file, limit)?
+            .filter(|snapshot| snapshot.bytes().len() <= limit)),
+        None => provider.read_file_snapshot(file).map(Some),
+    }
+}
+
 /// Exact input bytes retained independently of source extraction or Cargo parsing.
 #[derive(Clone)]
 #[doc(hidden)]
@@ -769,6 +821,66 @@ pub struct RustCargoConfigurationCapture {
     >,
 }
 
+/// Returns sorted unique workspace-relative paths and stable omission reasons.
+/// A reason is [`listing_omission_reason_text`] of the listing row, or
+/// [`NON_EXACT_LISTING_OMISSION_REASON`] for a path without an exact key,
+/// recorded at its nearest exact ancestor ('' is the workspace root).
+pub type ConfigurationListingSelector = fn(
+    &dyn brokk_bifrost_core::analyzer::project::Project,
+    &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+) -> Vec<(String, String)>;
+
+/// The stored reason of an omission whose path has no exact key.
+pub const NON_EXACT_LISTING_OMISSION_REASON: &str = "non_exact_path";
+
+/// The stored text of a listing omission reason. The text is the codec of
+/// `workspace_configuration_listing_omissions.reason`; [`listing_omission_reason_is_known`]
+/// decodes it.
+pub fn listing_omission_reason_text(
+    reason: brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+) -> &'static str {
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+    match reason {
+        Reason::Unknown => "unknown",
+        Reason::NotSupplied => "not_supplied",
+        Reason::WalkError => "walk_error",
+        Reason::NonUtf8GitPath => "non_utf8_git_path",
+        Reason::Symlink => "symlink",
+        Reason::SymlinkToDirectory => "symlink_to_directory",
+        Reason::DanglingSymlink => "dangling_symlink",
+        Reason::UnreadableSymlink => "unreadable_symlink",
+        Reason::SymlinkToNonRegular => "symlink_to_non_regular",
+        Reason::NonRegular => "non_regular",
+        Reason::NonUtf8Name => "non_utf8_name",
+        Reason::NonUtf8Directory => "non_utf8_directory",
+        Reason::BoundedTree => "bounded_tree",
+        Reason::NotSelected => "not_selected",
+    }
+}
+
+/// Whether `text` is a reason [`listing_omission_reason_text`] or
+/// [`NON_EXACT_LISTING_OMISSION_REASON`] can store.
+pub fn listing_omission_reason_is_known(text: &str) -> bool {
+    matches!(
+        text,
+        "non_exact_path"
+            | "unknown"
+            | "not_supplied"
+            | "walk_error"
+            | "non_utf8_git_path"
+            | "symlink"
+            | "symlink_to_directory"
+            | "dangling_symlink"
+            | "unreadable_symlink"
+            | "symlink_to_non_regular"
+            | "non_regular"
+            | "non_utf8_name"
+            | "non_utf8_directory"
+            | "bounded_tree"
+            | "not_selected"
+    )
+}
+
 /// Configuration capture for one selected revision: the exact retained bytes
 /// plus, for a language that opts in, the paths that were unavailable.
 #[derive(Clone, Default)]
@@ -778,6 +890,7 @@ pub struct WorkspaceConfigurationCapture {
     pub inputs: Vec<WorkspaceConfigurationInput>,
     /// Sorted by path, deduplicated, and disjoint from `inputs`.
     pub unavailable: Vec<UnavailableConfigurationInput>,
+    pub listing_omissions: Vec<(String, String)>,
 }
 
 impl WorkspaceConfigurationCapture {

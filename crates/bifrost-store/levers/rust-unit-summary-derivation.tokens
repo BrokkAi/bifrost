@@ -99,8 +99,11 @@
 # #14643: a foreign name behind a public conditional binding is open, so certificates change for unchanged inputs.
 14643-rust-conditional-binding-gap
 
+# #14969: another workspace's rustflags --extern opens the crates it builds, so extern_prelude_open changes for unchanged inputs.
+14969-dependent-workspace-extern-premise
 # #16938: a `..` after a name in a `#[path]` or `include!` literal, or out of an inline module directory, may follow a directory link, so the module target is unproven for unchanged inputs.
 16938-certified-directory-links
 # #22915: a rustflags @file argument or [profile] rustflags may supply --extern, so the extern prelude opens and certificates change for unchanged inputs.
 22915-rust-cargo-argfile-profile-rustflags
 5320-trait-endpoint-owner-module
+22743-rust-include-module-directory

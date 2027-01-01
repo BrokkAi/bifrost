@@ -1187,6 +1187,18 @@ pub(crate) fn validate_component(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// The access mode of a lookup-only directory handle. Such a handle is only
+/// searched with `openat` and examined with `fstat`, never listed or read, so
+/// it needs no read permission and a search-only (`0111`) directory stays
+/// traversable. Other Unix targets have no mount identity for a contained
+/// root (`mount_and_policy`), so they keep the plain read mode.
+#[cfg(target_os = "linux")]
+pub(crate) const LOOKUP_DIRECTORY_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+pub(crate) const LOOKUP_DIRECTORY_ACCESS: libc::c_int = libc::O_SEARCH;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) const LOOKUP_DIRECTORY_ACCESS: libc::c_int = libc::O_RDONLY;
+
 #[cfg(unix)]
 mod native {
     use super::*;
@@ -1461,7 +1473,6 @@ mod native {
         Ok(Dir::from_std_file(file))
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn open_root_lookup(root: &Path) -> io::Result<Dir> {
         let path = std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(
@@ -1473,7 +1484,7 @@ mod native {
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                LOOKUP_DIRECTORY_ACCESS | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -1481,12 +1492,6 @@ mod native {
         }
         // SAFETY: open returned a new, owned descriptor.
         Ok(Dir::from_std_file(unsafe { File::from_raw_fd(fd) }))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) fn open_root_lookup(root: &Path) -> io::Result<Dir> {
-        // On non-Linux Unix, unreadable search-only roots fail closed (#21040).
-        open_root(root)
     }
 
     pub(super) fn open_child(dir: &Dir, name: &OsStr, _: ParentLookupPolicy) -> io::Result<Dir> {
@@ -1498,12 +1503,7 @@ mod native {
         name: &OsStr,
         _: ParentLookupPolicy,
     ) -> io::Result<Dir> {
-        #[cfg(target_os = "linux")]
-        let flags = libc::O_PATH;
-        // On non-Linux Unix, unreadable search-only directories fail closed (#21040).
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::O_RDONLY;
-        open_child_with_flags(dir, name, flags)
+        open_child_with_flags(dir, name, LOOKUP_DIRECTORY_ACCESS)
     }
 
     fn open_child_with_flags(dir: &Dir, name: &OsStr, flags: libc::c_int) -> io::Result<Dir> {

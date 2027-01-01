@@ -25,6 +25,15 @@ pub(super) struct PythonMethodReceiverEvidence {
     pub(super) no_args_with_decorator: Option<bool>,
 }
 
+/// What a method's receiver evidence takes from the class that owns it. Every
+/// method of the class shares it; deriving it for each one made a class with
+/// many methods quadratic, and its hierarchy most of a rule's time (#23259).
+pub(super) struct OwnerClassEvidence {
+    /// Whether the class is a metaclass, and whether it is a Zope interface.
+    membership: HierarchyDecision<(Option<bool>, Option<bool>)>,
+    body_callees: HashSet<String>,
+}
+
 pub(super) fn receiver_evidence(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
@@ -149,24 +158,49 @@ pub(super) fn receiver_evidence(
         None if matches!(name, "__new__" | "__init_subclass__" | "__class_getitem__") => "class",
         None => "instance",
     };
-    let membership = owner_hierarchy_membership(
-        analyzer,
-        environment_cache,
-        &owner,
-        class,
-        source,
-        cancellation,
-        diagnostics,
-    );
-    let used_in_class_body =
-        class_body_uses_function(analyzer, &declaration.unit, body, source, cancellation);
+    let owner_class = match environment_cache.python_owner_class(analyzer, &owner) {
+        Some(known) => known,
+        None => {
+            let reported = diagnostics.len();
+            let evidence = Arc::new(OwnerClassEvidence {
+                membership: owner_hierarchy_membership(
+                    analyzer,
+                    environment_cache,
+                    &owner,
+                    class,
+                    source,
+                    cancellation,
+                    diagnostics,
+                ),
+                body_callees: class_body_callees(
+                    analyzer,
+                    owner.source(),
+                    body,
+                    &python_source,
+                    cancellation,
+                ),
+            });
+            // Keep only an answer that is the same for every method: not one
+            // cut short, nor one whose diagnostics a reuse would leave out.
+            if !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && diagnostics.len() == reported
+            {
+                environment_cache.keep_python_owner_class(analyzer, owner, Arc::clone(&evidence));
+            }
+            evidence
+        }
+    };
 
     PythonMethodReceiverEvidence {
-        hierarchy_premises: membership.premises,
+        hierarchy_premises: owner_class.membership.premises.clone(),
         kind: Some(kind),
-        owner_is_metaclass: membership.value.0,
-        owner_is_zope_interface: membership.value.1,
-        used_in_class_body,
+        owner_is_metaclass: owner_class.membership.value.0,
+        owner_is_zope_interface: owner_class.membership.value.1,
+        used_in_class_body: Some(
+            owner_class
+                .body_callees
+                .contains(declaration.unit.declaration_id().as_str()),
+        ),
         no_args_with_decorator: Some(no_args_with_decorator),
     }
 }
@@ -352,13 +386,16 @@ fn assignment_writes_method_name(left: Node<'_>, source: &str, method_name: &str
     false
 }
 
-fn class_body_uses_function(
+/// The workspace declarations that calls and decorators run by a class body
+/// resolve to, by declaration identity.
+fn class_body_callees(
     analyzer: &dyn IAnalyzer,
-    declaration: &CodeUnit,
+    file: &ProjectFile,
     class_body: Node<'_>,
-    source: &str,
+    python_source: &super::python_rule_facts::PythonSourceFile,
     cancellation: Option<&CancellationToken>,
-) -> Option<bool> {
+) -> HashSet<String> {
+    let mut callees = HashSet::default();
     let mut stack = named_children(class_body);
     while let Some(node) = stack.pop() {
         if matches!(
@@ -367,23 +404,23 @@ fn class_body_uses_function(
         ) {
             continue;
         }
-        if node.kind() == "call"
-            && let Some(function) = node.child_by_field_name("function")
-            && resolves_to_declaration(analyzer, declaration, source, function, cancellation)
-        {
-            return Some(true);
-        }
-        if node.kind() == "decorator"
-            && let Some(expression) = node.named_child(0)
-            && decorator_callee(expression).is_some_and(|callee| {
-                resolves_to_declaration(analyzer, declaration, source, callee, cancellation)
-            })
-        {
-            return Some(true);
+        let callee = match node.kind() {
+            "call" => node.child_by_field_name("function"),
+            "decorator" => node.named_child(0).and_then(decorator_callee),
+            _ => None,
+        };
+        if let Some(callee) = callee {
+            callees.extend(workspace_declaration_at(
+                analyzer,
+                file,
+                python_source.shared_text(),
+                callee,
+                cancellation,
+            ));
         }
         stack.extend(named_children(node));
     }
-    Some(false)
+    callees
 }
 
 fn decorator_callee(mut expression: Node<'_>) -> Option<Node<'_>> {
@@ -650,22 +687,32 @@ fn resolves_to_declaration(
     node: Node<'_>,
     cancellation: Option<&CancellationToken>,
 ) -> bool {
+    workspace_declaration_at(
+        analyzer,
+        declaration.source(),
+        Arc::from(source),
+        node,
+        cancellation,
+    )
+    .is_some_and(|identity| identity == declaration.declaration_id().as_str())
+}
+
+/// The identity of the workspace declaration `node` resolves to.
+fn workspace_declaration_at(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: Arc<str>,
+    node: Node<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Option<String> {
     let request = DefinitionLookupRequest {
-        file: declaration.source().clone(),
+        file: file.clone(),
         line: None,
         column: None,
         start_byte: Some(node.start_byte()),
         end_byte: Some(node.end_byte()),
     };
-    resolve_value_identity_with_source(
-        analyzer,
-        request,
-        declaration.source().clone(),
-        Arc::<str>::from(source),
-        cancellation,
-    )
-    .is_some_and(|identity| {
-        identity.kind == ResolvedValueIdentityKind::WorkspaceDeclaration
-            && identity.identity == declaration.declaration_id().as_str()
-    })
+    resolve_value_identity_with_source(analyzer, request, file.clone(), source, cancellation)
+        .filter(|identity| identity.kind == ResolvedValueIdentityKind::WorkspaceDeclaration)
+        .map(|identity| identity.identity)
 }

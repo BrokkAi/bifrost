@@ -356,6 +356,16 @@ pub trait LanguageKnowledge: Send + Sync {
         false
     }
 
+    /// Whether a class-shaped declaration is a type that owns the
+    /// declarations and references written in it. A class-shaped unit that
+    /// is a runtime value bound in its enclosing scope, such as a Python PEP
+    /// 695 alias (a `TypeAliasType` object, not a class), is owned by that
+    /// scope like any other member, so owner classification never asks for
+    /// its class hierarchy.
+    fn class_unit_owns_itself(&self, _unit: &CodeUnit) -> bool {
+        true
+    }
+
     /// Publish the established local-binding diagnostic for a proven native
     /// lexical binding that has no indexed declaration unit.
     fn native_local_binding_diagnostic(&self) -> bool {

@@ -249,12 +249,24 @@ fn generation_source_apis_agree() {
         "absent",
         "listed_unindexed",
         "missing_odb",
+        "multiroot_odb",
+        "anchor_odb",
     ] {
         for pinned in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("workspace");
             let late = matches!(case, "absent" | "listed_unindexed");
-            let file = ProjectFile::new(&root, if late { "Late.java" } else { "Example.java" });
+            let child = matches!(case, "multiroot_odb" | "anchor_odb");
+            let rel = if child {
+                "second/Example.java"
+            } else if late {
+                "Late.java"
+            } else {
+                "Example.java"
+            };
+            let file = ProjectFile::new(&root, rel);
+            let checkout = file.abs_path().parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&checkout).unwrap();
             if late {
                 std::fs::write(root.join("Example.java"), b"class Example {}\n").unwrap();
             }
@@ -266,10 +278,16 @@ fn generation_source_apis_agree() {
             if !late {
                 std::fs::write(file.abs_path(), original).unwrap();
             }
-            let repo = if matches!(case, "odb" | "binary" | "missing_odb") {
-                let repo = git2::Repository::init(&root).unwrap();
+            let repo = if child || matches!(case, "odb" | "binary" | "missing_odb") {
+                let repo = git2::Repository::init(&checkout).unwrap();
+                // The anchor is a repository too, and only it holds the blob.
+                let holder = if case == "anchor_odb" {
+                    git2::Repository::init(&root).unwrap()
+                } else {
+                    git2::Repository::open(&checkout).unwrap()
+                };
                 if case != "missing_odb" {
-                    repo.blob(original).unwrap();
+                    holder.blob(original).unwrap();
                 }
                 Some(repo)
             } else {
@@ -279,7 +297,15 @@ fn generation_source_apis_agree() {
                 inner: TestProject::new(&root, Language::Java),
                 unreadable: std::sync::atomic::AtomicBool::new(false),
             });
-            let mut analyzer = TreeSitterAnalyzer::new(project.clone(), JavaAdapter);
+            let input: Arc<dyn Project> = if child {
+                use brokk_bifrost_core::analyzer::project::MultiRootProject;
+                let first = root.join("first");
+                git2::Repository::init(&first).unwrap();
+                Arc::new(MultiRootProject::new([first, checkout.clone()]).unwrap())
+            } else {
+                project.clone()
+            };
+            let mut analyzer = TreeSitterAnalyzer::new(input, JavaAdapter);
             let expected_oid = git2::Oid::hash_object(git2::ObjectType::Blob, original).unwrap();
             let oid = if late {
                 assert_eq!(analyzer.live_snapshot().oid_for_path(&file), None);
@@ -326,10 +352,12 @@ fn generation_source_apis_agree() {
                     oid
                 );
             }
-            if matches!(
-                case,
-                "unavailable" | "deleted" | "unreadable" | "missing_odb"
-            ) {
+            if child
+                || matches!(
+                    case,
+                    "unavailable" | "deleted" | "unreadable" | "missing_odb"
+                )
+            {
                 analyzer.clear_retained_file_states_for_test();
             }
             if case == "retained" {
@@ -342,6 +370,7 @@ fn generation_source_apis_agree() {
                     .unwrap();
             }
             match case {
+                _ if child => std::fs::write(file.abs_path(), b"class Changed {}\n").unwrap(),
                 "odb" | "retained" | "unavailable" | "lossy" | "missing_odb" => {
                     std::fs::write(file.abs_path(), b"class Changed {}\n").unwrap()
                 }
@@ -467,7 +496,7 @@ fn generation_source_apis_agree() {
                 check_failure(&scope, "unbounded");
             }
             let base_file = analyzer.file_source(&file);
-            if matches!(case, "odb" | "retained") {
+            if matches!(case, "odb" | "retained" | "multiroot_odb" | "anchor_odb") {
                 assert_eq!(base_file.as_deref(), Some("class Before {}\n"));
             } else if matches!(case, "unavailable" | "missing_odb") {
                 assert_eq!(base_file, None);
@@ -1255,4 +1284,66 @@ fn runtime_footprint_dirty_scan_is_not_cached() {
     assert!(!reads.channels().store_failed);
     assert_eq!(reads.keys().len(), 1);
     assert_eq!(reads.unattributed_reads(), 0);
+}
+
+#[test]
+#[hardwon("#22587: a warm runtime result skipped the blocked footprint inventory")]
+fn blocked_replay_rescans_the_footprint_of_a_cached_runtime_result() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::capture_query_reads;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        SemanticBudget, SemanticOutcome, SemanticRequest, ir::ProcedureKind,
+    };
+    use brokk_bifrost_core::analyzer::project_reads::without_project_reads;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+
+    let project = InlineTestProject::new()
+        .file("app.js", "function read() { return 1; }")
+        .file("other.js", "const marker = 0;")
+        .build();
+    let workspace = project.certified_workspace_analyzer(Default::default());
+    let cancel = CancellationToken::default();
+    let artifact = workspace
+        .materialize_program_semantics(
+            &project.file("app.js"),
+            &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancel),
+        )
+        .unwrap()
+        .available_value()
+        .cloned()
+        .unwrap();
+    let function = artifact
+        .procedures()
+        .iter()
+        .find(|p| p.kind() == ProcedureKind::Function)
+        .unwrap();
+    let procedure = artifact.procedure_handle(function.id()).unwrap();
+    let oracle = workspace.semantic_oracle_provider();
+    let query = || {
+        capture_query_reads(workspace.analyzer(), || {
+            let mut budget = SemanticBudget::default();
+            let result = oracle
+                .runtime_reads_for_procedure(
+                    &procedure,
+                    &mut SemanticRequest::new(&mut budget, &cancel),
+                )
+                .unwrap();
+            let SemanticOutcome::Complete { work, .. } = result else {
+                panic!("expected a closed runtime result: {result:?}");
+            };
+            work
+        })
+    };
+    let (cold, cold_reads) = without_project_reads(query);
+    assert!(cold_reads.unattributed_reads() > 0);
+    let (fill, fill_reads) = query();
+    assert_eq!(fill.procedures, 1);
+    assert_eq!(fill_reads.unattributed_reads(), 0);
+    let (hit, _) = query();
+    assert_eq!(hit.procedures, 0);
+    let (blocked, reads) = without_project_reads(query);
+    assert_eq!(reads.unattributed_reads(), cold_reads.unattributed_reads());
+    assert_eq!(blocked.procedures, cold.procedures);
+    assert_eq!(blocked.source_bytes, cold.source_bytes);
+    assert_eq!(query().0, hit);
 }

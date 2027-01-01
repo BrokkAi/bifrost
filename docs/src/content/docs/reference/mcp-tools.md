@@ -501,7 +501,7 @@ Build a caller-to-callee reference graph.
 
 | Argument | Type | Required | Default | Bounds | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `paths` | array of strings | No | Every workspace declaration is a root | - | Files, directories, or globs whose declarations are graph roots. |
+| `paths` | array of strings | No | The whole workspace is rooted | - | Files, directories, or globs whose declarations are graph roots. |
 | `depth` | integer | No | `1` | 1 or more | Outbound hops expanded from the roots. Without `paths`, depth 1 is the complete workspace graph. |
 | `include_tests` | boolean | No | `false` | - | Include references in test files. |
 
@@ -538,6 +538,15 @@ caller-to-callee hops from those roots. The graph still resolves referenced
 files as needed, so a narrow path or depth does not make resolution cost
 proportional to a changed line range. `usage_graph` is not an inbound fan-in
 query; use `scan_usages_by_location` for caller questions.
+
+Roots and nodes are non-synthetic class and callable declarations, plus a
+Java module descriptor's file scope. Fields and other declarations are not
+graph nodes, so references to them never appear as edges and `complete` makes
+no claim about them. Use `scan_usages_by_location` for a field. Unless
+`include_tests` is true, test files supply no outgoing references, and a test
+file selected by `paths` supplies no roots; without `paths`, test-file
+declarations can still appear as nodes. Check `incomplete_reasons` and
+`file_notes` for files the graph left out.
 
 Scope: optional `scope_obligations` lists `{code, message}` assumptions relative
 to which the graph is complete. These are not incompleteness reasons. Python
@@ -627,6 +636,14 @@ The inventory follows the analyzer's callable declarations. Rust block-local
 functions currently have native analysis facts but no declaration projection,
 so they are included within their enclosing function's source rather than
 returned as separate records.
+
+For Rust, `fq_name` and `is_test` come from a walk of each Cargo target's
+module tree over indexed source, so the inventory answers without preparing
+Rust resolution. A file whose mount the walk cannot decide has no records and
+is reported incomplete: an undecided `cfg`, a module with two candidate files,
+or a file mounted by `#[path]` or `include!` from a file no Cargo target
+compiles. `is_test` is null when the walk cannot decide whether a file is test
+code.
 
 ### analyze_diff
 
@@ -1158,7 +1175,18 @@ Return the indexed workspace's fast file-to-file dependency graph in one
 call. This is the coarse direct file graph (imports and structured direct
 file dependencies), not the exact symbol-level `usage_graph`.
 
-This tool takes no arguments and returns the whole indexed workspace.
+Omit `paths` for the whole indexed workspace. Otherwise pass a non-empty
+array of non-empty strings. Use exact workspace-relative keys from
+`files` or directory names.
+For example, `{"paths":["src/","main.py"]}` selects files under `src` and
+`main.py`. A trailing slash selects only descendants. Without it, the exact
+key also matches. Use `.` for all files. Relative keys are literal, with no
+glob expansion or basename lookup. Absolute paths are rejected.
+
+Only selected files appear in `files`. All their outgoing edges are included,
+even when the target is outside the selection. An unmatched selector makes
+the result incomplete while preserving valid matches. Workspace-wide
+coverage gaps still apply to scoped calls.
 
 Output: `files`, `edges` (`from`, `to`), `complete`, and `incomplete`
 when non-empty. `files` includes isolates with no edges, so a zero-edge

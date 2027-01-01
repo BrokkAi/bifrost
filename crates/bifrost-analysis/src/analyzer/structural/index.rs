@@ -50,7 +50,8 @@ use std::time::Instant;
 // from the PY14-PY21 lane. Version 11 separately added origin/master vocabulary
 // and polynomial Python regex-risk postings (#4324); version 12 combines them.
 // Version 13 separates normalized node cardinality from node-and-role work (#5297).
-pub const STRUCTURAL_INDEX_REPRESENTATION_VERSION: u32 = 14;
+// Version 15 posts resolution-decided selections as possible calls (#22850).
+pub const STRUCTURAL_INDEX_REPRESENTATION_VERSION: u32 = 15;
 const MAX_INDEX_FILES: usize = 1_000_000;
 const MAX_INDEX_FACT_NODES: u64 = 100_000_000;
 const MAX_INDEX_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -1419,6 +1420,18 @@ fn build_index(
     share_bytes: u64,
     content_identity: WorkspaceContentIdentity,
 ) -> Result<(SnapshotStructuralIndex, StructuralIndexBuildMetrics), BuildFailure> {
+    // Resolution only runs during verification. Post the same possible call
+    // kind in both the ordinary and combined kind/name indexes.
+    let selection_calls = crate::analyzer::languages::has_resolution_decided_applications(
+        provider.structural_language(),
+    );
+    let is_selection = |kind| selection_calls && kind == NormalizedKind::FieldAccess;
+    let posting_kinds = |primary, secondary: Option<NormalizedKind>| {
+        let alias = is_selection(primary) && secondary != Some(NormalizedKind::Call);
+        std::iter::once(primary)
+            .chain(secondary)
+            .chain(alias.then_some(NormalizedKind::Call))
+    };
     let mut max_retained_bytes = base_retained_bytes;
     let mut unread_retained_bytes = 0u64;
     let started = Instant::now();
@@ -1662,7 +1675,7 @@ fn build_index(
                     fact: fact_id as u32,
                 };
                 file_fact_kinds.push((node.kind, node.secondary_kind));
-                for kind in node.kinds() {
+                for kind in posting_kinds(node.kind, node.secondary_kind) {
                     push_posting(
                         &mut kind_rows,
                         kind,
@@ -1720,12 +1733,20 @@ fn build_index(
                 // exactly as the call's own name posting does.
                 let spelled_callee = facts.spelled_callee_name(fact_id as u32);
                 for target in facts.roles(fact_id as u32) {
-                    if supports_exact_role_name_posting(target.role) {
+                    let alias = if is_selection(node.kind) {
+                        target.role.selection_call_role()
+                    } else {
+                        None
+                    };
+                    for role in std::iter::once(target.role)
+                        .chain(alias)
+                        .filter(|&role| supports_exact_role_name_posting(role))
+                    {
                         let effective_name = target
                             .name
                             .or_else(|| target.node.and_then(|node| facts.node(node).name));
                         let value = match spelled_callee.as_deref() {
-                            Some(spelled) if target.role == Role::Callee => Some(spelled),
+                            Some(spelled) if role == Role::Callee => Some(spelled),
                             _ => effective_name.map(|name| name.text(facts.source())),
                         };
                         if let Some(value) = value {
@@ -1744,7 +1765,7 @@ fn build_index(
                             push_posting(
                                 &mut role_rows,
                                 RolePostingKey {
-                                    role: target.role,
+                                    role,
                                     value: value.into(),
                                     keyword: false,
                                 },
@@ -1833,7 +1854,7 @@ fn build_index(
                 return Err(cancelled_failure(started, metrics));
             }
             let (primary, secondary) = fact_kinds[address.file as usize][address.fact as usize];
-            for kind in std::iter::once(primary).chain(secondary) {
+            for kind in posting_kinds(primary, secondary) {
                 *counts_by_kind.entry(kind).or_default() += 1;
             }
         }
@@ -1847,7 +1868,7 @@ fn build_index(
                 return Err(cancelled_failure(started, metrics));
             }
             let (primary, secondary) = fact_kinds[address.file as usize][address.fact as usize];
-            for kind in std::iter::once(primary).chain(secondary) {
+            for kind in posting_kinds(primary, secondary) {
                 push_posting(
                     &mut rows_by_kind,
                     kind,

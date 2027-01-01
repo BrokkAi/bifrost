@@ -236,6 +236,11 @@ impl PythonReverseView {
             // The selected environment is the certainty boundary. Runtime path
             // mutation and unacquired external providers are query obligations,
             // not missing proof for each selected-environment binding.
+            if kind == "python_source_admission_refused" {
+                // Surfaces through the manifest-unknown supplier index only;
+                // refusal alone does not establish that the file imports anything.
+                continue;
+            }
             if kind == "python_manifest_unknown" {
                 let has_imports = serde_json::from_str::<serde_json::Value>(&detail)
                     .ok()
@@ -297,7 +302,7 @@ impl PythonReverseView {
         for row in conn.prepare_cached("SELECT DISTINCT members.rel_path,site.dense_id,imports.state FROM python_unit_summary_imports imports JOIN resolution_unit_summary_members members ON members.summary_id=imports.summary_id AND members.member_ordinal=imports.member_ordinal JOIN temp.selected_unit_member_mounts selected ON selected.summary_id=members.summary_id AND selected.member_ordinal=members.member_ordinal CROSS JOIN temp.surface_dense site ON site.blob_id=selected.blob_id AND site.id_space=1 AND site.surface_ordinal=imports.import_surface_ordinal WHERE imports.summary_id=?1 AND imports.state='relative_context_open' ORDER BY members.rel_path,site.dense_id")?
             .query_map([summary], |row| Ok((row.get::<_,String>(0)?,row.get::<_,u32>(1)?,row.get::<_,String>(2)?)))? {
             let (caller, site, state) = row?;
-            let (completion, label) = super::python_demand::import_route_obligation(&operation.ready, summary, &caller, site, &state)?;
+            let (completion, label) = super::python_demand::import_route_obligation(&operation.ready, summary, &caller, site, &state, &[])?;
             obligations.push(PythonReverseObligation { completion, label, caller:Some(caller), coverage:PythonReverseCoverage::CandidatesAndEnumeration });
         }
         // The source-owned reference inventory is the certainty boundary for every
@@ -864,11 +869,113 @@ impl PythonReverseHooks<'_, '_, '_> {
                 blob: row.get(4)?,
                 site: row.get(5)?,
                 parameter: row.get(6)?,
+                result_slot: None,
                 classes: Vec::new(),
                 exhaustive: false,
             });
         }
+        if !self.cancellation.is_cancelled() {
+            self.call_result_reads(request, bare_read, &mut reads)?;
+        }
         Ok(reads)
+    }
+
+    /// A receiver that is a call result has no reference of its own. The
+    /// callee's TargetCallableResultType projection names its result slot.
+    fn call_result_reads(
+        &self,
+        request: &PythonReverseRequest<'_>,
+        bare_read: i64,
+        reads: &mut Vec<ReflectiveRead>,
+    ) -> Result<()> {
+        let mut statement = self.conn().prepare_cached(
+            "SELECT mounts.persisted_relative_path, op.name_site, op.mount, op.blob, value.site
+             FROM temp.python_reverse_operations op
+             JOIN temp.selected_resolution_mounts mounts ON mounts.mount_ordinal=op.mount
+             JOIN python_member_type_slots value
+               ON value.blob_id=op.blob AND value.slot=op.receiver_slot
+             WHERE op.name_kind=2 AND op.effect=0 AND op.receiver_reference IS NULL
+               AND NOT EXISTS (SELECT 1 FROM resolution_semantic_sites semantic
+                               WHERE semantic.blob_id=op.blob AND semantic.source_site=value.site
+                                 AND semantic.semantic_role='reference')
+             ORDER BY op.mount, op.operation",
+        )?;
+        let mut callee = self.conn().prepare_cached(
+            "SELECT obligation.callee_reference, obligation.result_slot
+             FROM resolution_semantic_catalog call
+             JOIN resolution_call_obligations obligation
+               ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
+             JOIN resolution_binding_projections projection
+               ON projection.blob_id=obligation.blob_id
+              AND projection.reference=obligation.callee_reference
+              AND projection.output_slot=obligation.result_slot AND projection.kind=2
+             WHERE call.blob_id=?1 AND likelihood(call.identity_digest=?2,0.000001)",
+        )?;
+        // The callee is a parameter whose only writers are Parameter events.
+        let mut parameter = self.conn().prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM resolution_semantic_sites semantic
+                 JOIN resolution_sites site ON site.blob_id=semantic.blob_id
+                   AND site.site=semantic.source_site AND site.site_kind=?3
+                 JOIN resolution_binding_observations obs ON obs.blob_id=site.blob_id
+                   AND obs.reference=site.site
+                 JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=site.blob_id
+                   AND lookup.semantic_key=semantic.semantic_key
+                 JOIN resolution_identities name ON name.id=lookup.identity_id
+                 JOIN resolution_binding_slots local ON local.blob_id=site.blob_id
+                   AND local.scope=obs.execution_scope AND local.name=name.spelling
+                   AND local.whole_scope
+                 WHERE semantic.blob_id=?1 AND semantic.semantic_key=?2
+                   AND EXISTS (SELECT 1 FROM resolution_binding_events
+                               WHERE blob_id=?1 AND slot=local.slot)
+                   AND NOT EXISTS (SELECT 1 FROM resolution_binding_events
+                                   WHERE blob_id=?1 AND slot=local.slot AND kind<>0))",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let path = row.get::<_, String>(0)?;
+            if request.scope.is_some_and(|scope| {
+                !scope.allows(&ProjectFile::new(
+                    self.operation.ready.project.root(),
+                    &path,
+                ))
+            }) {
+                continue;
+            }
+            let (mount, blob, call_site): (u32, i64, u32) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            let digest = crate::analyzer::resolution::call_semantic_identity(
+                ResolutionSiteId::new(call_site),
+            )
+            .fragment_local_digest();
+            let Some((callee_key, result_slot)) = callee
+                .query_row(params![blob, digest.as_slice()], |row| {
+                    Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            reads.push(ReflectiveRead {
+                locator: SelectedSemanticLocator::new(
+                    "python",
+                    path,
+                    ResolutionSiteId::new(row.get(1)?),
+                    LoweredSemanticRole::Reference,
+                ),
+                reference: SemanticId::local(mount, callee_key),
+                blob,
+                site: call_site,
+                parameter: parameter
+                    .query_row(params![blob, callee_key, bare_read], |row| row.get(0))?,
+                result_slot: Some(result_slot),
+                classes: Vec::new(),
+                exhaustive: false,
+            });
+        }
+        Ok(())
     }
 
     /// Add the receivers whose class selects the target under an unknown name:
@@ -953,12 +1060,16 @@ impl PythonReverseHooks<'_, '_, '_> {
                             else {
                                 return Ok(false);
                             };
-                            let mut cells = false;
-                            for &target in answer.binding().targets() {
-                                if super::python_members::is_class(&selected.ready, target)? {
-                                    read.classes.push(target);
-                                } else {
-                                    cells = true;
+                            // The binding of a callee names the callable, not its result.
+                            use brokk_bifrost_core::analyzer::resolution_facts::BindingProjectionKind;
+                            let mut cells = read.result_slot.is_some();
+                            if read.result_slot.is_none() {
+                                for &target in answer.binding().targets() {
+                                    if super::python_members::is_class(&selected.ready, target)? {
+                                        read.classes.push(target);
+                                    } else {
+                                        cells = true;
+                                    }
                                 }
                             }
                             // An assigned name binds to its own cell. Its value
@@ -968,6 +1079,13 @@ impl PythonReverseHooks<'_, '_, '_> {
                                 .projections()
                                 .iter()
                                 .filter(|projection| projection.reference() == read.reference)
+                                .filter(|projection| {
+                                    read.result_slot.is_none_or(|slot| {
+                                        projection.kind()
+                                            == BindingProjectionKind::TargetCallableResultType
+                                            && projection.output_slot().local_key() == Some(slot)
+                                    })
+                                })
                                 .flat_map(|projection| {
                                     answer.projected_frontiers().iter().filter(|frontier| {
                                         frontier.slot() == projection.output_slot()
@@ -984,6 +1102,9 @@ impl PythonReverseHooks<'_, '_, '_> {
                                         )?
                                     {
                                         read.classes.push(ty.identity());
+                                    } else if read.result_slot.is_some() {
+                                        // An instance or non-class value is not a class set.
+                                        values_complete = false;
                                     }
                                 }
                             }
@@ -1032,6 +1153,7 @@ impl PythonReverseHooks<'_, '_, '_> {
                                     .entry(read.locator.clone())
                                     .or_insert_with(|| PythonReverseReceiver {
                                         reference: read.reference,
+                                        call_result: read.result_slot.is_some(),
                                         owners: Vec::new(),
                                     })
                                     .owners
@@ -1177,6 +1299,7 @@ impl PythonReverseHooks<'_, '_, '_> {
                             .entry(locator)
                             .or_insert_with(|| PythonReverseReceiver {
                                 reference: SemanticId::local(mount.ordinal().get(), semantic),
+                                call_result: false,
                                 owners: Vec::new(),
                             })
                             .owners
@@ -1199,6 +1322,9 @@ struct ReflectiveRead {
     blob: i64,
     site: u32,
     parameter: bool,
+    // The receiver is the result of the call whose callee is `reference`; the
+    // value is that call's result slot.
+    result_slot: Option<u32>,
     classes: Vec<SemanticId>,
     // The classes are every value the receiver can have.
     exhaustive: bool,
@@ -1213,6 +1339,8 @@ struct Reflection {
 
 struct PythonReverseReceiver {
     reference: SemanticId,
+    // `reference` is a callee. Its binding says nothing about the receiver.
+    call_result: bool,
     owners: Vec<SemanticId>,
 }
 impl ReverseNominationHooks for PythonReverseHooks<'_, '_, '_> {
@@ -1806,6 +1934,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 mount.persisted_relative_path(),
                 site,
                 &state,
+                &[],
             )?;
             let ResolutionCompletion::Incomplete(reasons) = evidence else {
                 unreachable!()
@@ -2301,6 +2430,89 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(Some(disjoint))
     }
 
+    /// Refused source files that any in-scope Python caller may consult, directly
+    /// or through admitted modules it imports. A refused file can rename or
+    /// star-export any target, and reverse nomination cannot see through it, so
+    /// such a caller's references are not a complete inventory. The walk is
+    /// target- and name-insensitive. It starts only at in-scope callers, so a
+    /// refused file that no in-scope caller reaches leaves the scope complete
+    /// (#13970). Intermediate modules may be out of scope.
+    fn python_refused_reach(
+        &self,
+        view: &PythonReverseView,
+        scope: Option<&UsageScanScope<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        use crate::analyzer::store::selected_read::{
+            SelectedRead,
+            queries::python::{PythonImportModules, PythonImportModulesKey},
+        };
+        let index = &view.gaps.manifest_unknown;
+        if index.refused.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unit: [u8; 32] = view
+            .context
+            .unit
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::corrupt("invalid Python unit key"))?;
+        let rows = SelectedRead::with_inventory(
+            &self.ready.inventory,
+            self.ready.analyzer,
+            self.ready.read_reuse,
+            self.ready.selected_read_cache.clone(),
+        )
+        .selection::<PythonImportModules>(&PythonImportModulesKey {
+            summary: view.summary,
+            unit,
+        })?;
+        let mut imports = HashMap::<&str, Vec<&str>>::default();
+        for (path, module) in rows.iter() {
+            imports.entry(path).or_default().push(module);
+        }
+        // Admitted members as possible suppliers, with the same generous
+        // root-suffix, package-head and child-module match as refused files.
+        let members = super::python_demand::ManifestUnknownIndex::new(
+            imports.keys().map(|path| (*path).to_owned()),
+        );
+        let mut visited = HashSet::<&str>::default();
+        let mut pending = imports
+            .keys()
+            .copied()
+            .filter(|path| {
+                scope.is_none_or(|scope| {
+                    scope.allows(&ProjectFile::new(self.ready.project.root(), path))
+                })
+            })
+            .collect::<Vec<_>>();
+        visited.extend(pending.iter().copied());
+        let mut expanded = HashSet::<&str>::default();
+        let mut reached = std::collections::BTreeSet::new();
+        while let Some(path) = pending.pop() {
+            if cancel.is_cancelled() {
+                // An interrupted walk proves nothing: name every refused file.
+                let mut all = index.refused.iter().cloned().collect::<Vec<_>>();
+                all.sort_unstable();
+                return Ok(all);
+            }
+            for module in imports.get(path).into_iter().flatten() {
+                if !expanded.insert(module) {
+                    continue;
+                }
+                reached.extend(index.refused_matching_paths(module));
+                for next in members.matching_paths(module) {
+                    if let Some((next, _)) = imports.get_key_value(next)
+                        && visited.insert(next)
+                    {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        Ok(reached.into_iter().map(str::to_owned).collect())
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn python_reverse_operation(
         &self,
@@ -2423,6 +2635,7 @@ impl SelectedResolutionOperation<'_, '_> {
             unavailable: Vec::new(),
             unprocessed: Vec::new(),
         };
+        let refused_reach = self.python_refused_reach(&view, request.scope, cancel)?;
         let mut reflection = None;
         for (target_index, target) in targets.iter().enumerate() {
             view.validate_current_use(self, cancel)?;
@@ -2644,13 +2857,17 @@ impl SelectedResolutionOperation<'_, '_> {
             // reverse lookup does not nominate (r6_two_hop_scope_probe).
             // Filtering would claim false completeness; see #22180.
             triggered.extend(view.manifest_unknown_importers.iter().map(String::as_str));
+            triggered.extend(refused_reach.iter().map(String::as_str));
             if !triggered.is_empty() {
                 answer.complete = false;
-                answer.obligations.extend(
-                    triggered
-                        .into_iter()
-                        .map(|path| format!("python_manifest_unknown:{path}")),
-                );
+                answer.obligations.extend(triggered.into_iter().map(|path| {
+                    let kind = if view.gaps.manifest_unknown.refused.contains(path) {
+                        "python_source_admission_refused"
+                    } else {
+                        "python_manifest_unknown"
+                    };
+                    format!("{kind}:{path}")
+                }));
             }
             // Required contexts are selected before checking surviving hits,
             // including admitted callers with no ordinary references.
@@ -3070,10 +3287,16 @@ impl PythonReverseLifecycle<'_, '_, '_> {
             return Ok(LabelOwnerMatch::Open);
         };
         if candidates
+            .first
             .iter()
             .any(|target| self.targets.contains(target))
         {
             Ok(LabelOwnerMatch::Matches)
+        } else if candidates
+            .declared
+            .is_none_or(|declared| declared.iter().any(|target| self.targets.contains(target)))
+        {
+            Ok(LabelOwnerMatch::Open)
         } else {
             Ok(LabelOwnerMatch::Excluded)
         }
@@ -3720,7 +3943,7 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                             match operation.resolve_reference_by_demand(semantic, provider)? {
                                 FactDemandResolution::Ready(answer) => {
                                     let answer = self.constructions.project(locator, *answer);
-                                    let (named_argument, possible_classes, callee_complete) = super::python_demand::project_python_named_argument(
+                                    let (named_argument, possible_classes, callee_complete, _) = super::python_demand::project_python_named_argument(
                                         &self.operation.ready, operation, provider, semantic,
                                         self.summary, self.cancellation, self.session, mutations,
                                     )?;
@@ -3735,7 +3958,8 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                                 crate::analyzer::resolution::NamedArgumentLabelRead::Found(label) => Some(
                                                     self.label_owner_match(operation, provider, semantic, &label.spelling, &possible_classes, callee_complete)?,
                                                 ),
-                                                _ => None,
+                                                crate::analyzer::resolution::NamedArgumentLabelRead::Cancelled => Some(LabelOwnerMatch::Open),
+                                                crate::analyzer::resolution::NamedArgumentLabelRead::Missing => None,
                                             }
                                         }
                                         _ => None,
@@ -3754,7 +3978,7 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         Some(super::native_units::SelectedNativeNamedArgument::Incomplete(_)) => {
                                             let open = matches!(
                                                 label_owner,
-                                                Some(LabelOwnerMatch::Matches | LabelOwnerMatch::Open)
+                                                Some(LabelOwnerMatch::Matches | LabelOwnerMatch::Open) | None
                                             );
                                             (open, (!open).then_some(false))
                                         }
@@ -3769,7 +3993,8 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                     // open namespaces and unresolved guards. An unacquired
                                     // provider alone can leave temporal regions open;
                                     // that openness belongs to the environment obligation.
-                                    if answer.binding().targets().is_empty()
+                                    if !receiver.is_some_and(|receiver| receiver.call_result)
+                                        && answer.binding().targets().is_empty()
                                         && let [selected] = external.as_slice()
                                         && selected.boundary_is_unique
                                         && selected.identity_is_unique
@@ -3783,7 +4008,7 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         external_receiver_excluded = true;
                                     }
 
-                                    if let Some(receiver) = receiver {
+                                    if let Some(receiver) = receiver.filter(|receiver| !receiver.call_result) {
                                         debug_assert_eq!(semantic, receiver.reference);
                                     if answer.binding().completion() == &ResolutionCompletion::Complete
                                         && let [target] = answer.binding().targets()

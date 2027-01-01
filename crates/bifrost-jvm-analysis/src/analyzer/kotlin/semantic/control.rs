@@ -450,6 +450,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         builder, node, entry, when_true, when_false, scope, stack,
                     );
                 };
+                // `!x` calls `x.not()`, which only `kotlin.Boolean` provides
+                // intrinsically. Any other operand is an opaque decision on
+                // the whole `!x`, so expression lowering reports the missing
+                // call at its own point instead of swapping the operand's
+                // outcomes as if the negation were intrinsic.
+                if !self.is_kotlin_boolean_result(operand) {
+                    return self.opaque_condition(
+                        builder, node, entry, when_true, when_false, scope, stack,
+                    );
+                }
                 stack.push(Work::Condition {
                     node: operand,
                     entry,
@@ -608,7 +618,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// negated guard is the same guard with its outcome swapped rather than a
     /// decision of its own. [`Self::condition`] already peels both by
     /// recursion, so this loop only matters on the fallback paths that reach
-    /// [`Self::opaque_condition`] with a wrapper still attached.
+    /// [`Self::opaque_condition`] with a wrapper still attached. A `!` whose
+    /// operand is not proven `kotlin.Boolean` may call a user `not()`, so it
+    /// is not normalizable.
     fn normalize_condition(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -629,6 +641,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     let Some(inner) = unary_operand(cursor) else {
                         return Ok(None);
                     };
+                    if !self.is_kotlin_boolean_result(inner) {
+                        return Ok(None);
+                    }
                     cursor = inner;
                 }
                 _ => break,
@@ -992,7 +1007,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapSubject::Point,
                     SemanticCapability::Calls,
                     SemanticGapKind::Unsupported,
-                    "infix and operator-convention calls are not yet call sites",
+                    OPERATOR_CONVENTION_GAP,
                 )?;
             }
         } else if !is_structured_operation(node.kind()) {
@@ -1132,6 +1147,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     }
 
     fn is_supported_scalar_operation(&self, node: Node<'tree>) -> bool {
+        if node.kind() == "prefix_expression" && has_token(node, "!") {
+            return unary_operand(node)
+                .is_some_and(|operand| self.is_kotlin_boolean_result(operand));
+        }
         if !matches!(node.kind(), "comparison_expression" | "equality_expression") {
             return false;
         }
@@ -1173,6 +1192,40 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 scalar,
                 operator,
             )
+    }
+
+    /// Whether `node` is proven to evaluate to `kotlin.Boolean`, so `!node`
+    /// is the intrinsic `Boolean.not()` rather than a user operator.
+    ///
+    /// Comparison, equality, type and membership checks, and the logical
+    /// operators produce `kotlin.Boolean` whatever their operands are, and a
+    /// literal is always `kotlin.Boolean`. A name needs the lexical scalar
+    /// proof. Everything else, including calls and member reads, is unproven.
+    ///
+    /// A nested `!` is unproven too, even over a proven operand: every level
+    /// of a negation chain asks this question, so looking through the chain
+    /// would make lowering quadratic. `!!b` therefore keeps one conservative
+    /// gap at its outer negation.
+    fn is_kotlin_boolean_result(&self, node: Node<'tree>) -> bool {
+        let source = self.prepared.source();
+        let mut cursor = node;
+        loop {
+            match cursor.kind() {
+                "parenthesized_expression" => match first_named_child(cursor) {
+                    Some(inner) => cursor = inner,
+                    None => return false,
+                },
+                "comparison_expression"
+                | "equality_expression"
+                | "conjunction_expression"
+                | "disjunction_expression"
+                | "check_expression" => return true,
+                _ => {
+                    return boolean_literal_value(source, cursor).is_some()
+                        || self.scalar_type(cursor) == Some(KotlinScalarType::Boolean);
+                }
+            }
+        }
     }
 
     fn compound_integer_offset(
@@ -4241,6 +4294,8 @@ pub(in crate::analyzer::kotlin::semantic) fn kotlin_range_has_first_iteration(
     }
 }
 
+const OPERATOR_CONVENTION_GAP: &str = "infix and operator-convention calls are not yet call sites";
+
 /// Operations Kotlin resolves through an operator convention: a member call the
 /// source never spells.
 fn is_operator_convention(node: Node<'_>, source: &str) -> bool {
@@ -4254,7 +4309,12 @@ fn is_operator_convention(node: Node<'_>, source: &str) -> bool {
         "prefix_expression" | "postfix_expression" => {
             has_token(node, "++")
                 || has_token(node, "--")
-                || (has_token(node, "-") && kotlin_integer_literal_value(node, source).is_none())
+                || has_token(node, "!")
+                || ((has_token(node, "-") || has_token(node, "+"))
+                    && kotlin_integer_literal_value(node, source).is_none()
+                    // A sign directly over a Double or Float literal is that
+                    // type's own member operator.
+                    && !unary_operand(node).is_some_and(|operand| operand.kind() == "real_literal"))
         }
         "check_expression" => has_token(node, "in"),
         _ => false,

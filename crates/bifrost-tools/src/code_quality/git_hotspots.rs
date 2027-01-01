@@ -3,6 +3,9 @@
 //! brokk-core's `CodeQualityTools.analyzeGitHotspots` byte-for-byte.
 
 use crate::code_quality::ReportLines;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use crate::code_quality::cyclomatic_complexities_for_file;
 
@@ -247,7 +250,11 @@ fn analyze_report(
     let mut history_errors = Vec::new();
     let mut commits_truncated = false;
 
+    let cancellation = current_query_cancellation();
     for (examined_commits, oid) in walker.enumerate() {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if examined_commits >= max_commits {
             commits_truncated = true;
             break;
@@ -287,6 +294,7 @@ fn analyze_report(
 
     let mut candidates = stats_by_file
         .into_iter()
+        .take_while(|_| !query_stop_observed(cancellation.as_ref()))
         .filter(|(file, _)| {
             brokk_bifrost_analysis::path_utils::project_path_present(
                 analyzer.project(),
@@ -309,6 +317,7 @@ fn analyze_report(
     }
     let files = candidates
         .into_iter()
+        .take_while(|_| !query_stop_observed(cancellation.as_ref()))
         .filter_map(|(file, stats)| create_file_info(analyzer, file, stats))
         .collect();
 
@@ -413,7 +422,11 @@ fn process_commit(
         apply_rename_detection_with_fallback,
     )?;
 
-    for project_file in changed_files {
+    let cancellation = current_query_cancellation();
+    for (index, project_file) in changed_files.into_iter().enumerate() {
+        if index.is_multiple_of(256) && query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let stats = stats_by_file.entry(project_file).or_default();
         stats.churn += 1;
         *stats.author_counts.entry(email.clone()).or_insert(0) += 1;
@@ -443,7 +456,11 @@ where
     let diff = diff_commit_to_parent(repo, commit).map_err(|err| err.message().to_string())?;
     let diff = finalize_diff(repo, commit, diff)?;
     let mut files = Vec::new();
-    for delta in diff.deltas() {
+    let cancellation = current_query_cancellation();
+    for (index, delta) in diff.deltas().enumerate() {
+        if index.is_multiple_of(256) && query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let Some(path) = delta_path(&delta) else {
             continue;
         };

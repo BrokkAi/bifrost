@@ -90,6 +90,7 @@ pub(crate) const VALID_UNTIL_TABLES: &[(&str, bool)] = &[
     ("rust_workspace_manifest_versions", true),
     ("workspace_file_versions", true),
     ("workspace_source_refusals", true),
+    ("workspace_configuration_listing_omissions", true),
     ("workspace_unavailable_configuration_inputs", true),
 ];
 
@@ -124,6 +125,7 @@ pub(crate) const WORKSPACE_REVISIONS_FK_TABLES: &[(&str, bool)] = &[
     ("workspace_revision_incarnations", true),
     ("workspace_selected_set_completeness", true),
     ("workspace_source_refusals", true),
+    ("workspace_configuration_listing_omissions", true),
     ("workspace_unavailable_configuration_inputs", true),
 ];
 
@@ -890,6 +892,11 @@ fn rollback_language_to_predecessor_in_tx(
     for &(table, has_lang) in VALID_UNTIL_TABLES {
         // Only a language that opts in ever holds rows here, so no other
         // language runs a statement against the relation.
+        if table == "workspace_configuration_listing_omissions"
+            && !super::workspace_inputs::tracks_listing_omissions(lang)
+        {
+            continue;
+        }
         if table == "workspace_unavailable_configuration_inputs"
             && !super::workspace_inputs::tracks_unavailable_configuration(lang)
         {

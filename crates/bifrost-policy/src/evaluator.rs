@@ -2849,7 +2849,8 @@ fn retain_incomplete_summary_diagnostic(
                 | StableAnchorUnavailable
                 | WithoutFlowUnknown
                 | StaleWorkspaceMembership
-                | DeclaredInconclusive => None,
+                | DeclaredInconclusive
+                | MayProofIncomplete => None,
             };
             Some((*reason, PolicyDiagnosticExecutionCause::Known(cause)))
         })
@@ -5428,7 +5429,18 @@ fn adapt_query_diagnostics(
         bool,
         String,
     )> = Vec::new();
+    // A query diagnostic is one occurrence however many seed units raised
+    // it: each unit of a sliced run repeats a diagnostic that the whole run
+    // raises once (#21077). Only the public identity and incompleteness are
+    // read below, and a unit product persists both, so fresh, replayed and
+    // whole runs count alike.
+    let mut raised = HashMap::<&CodeQueryDiagnostic, Vec<_>>::new();
     for original in query_diagnostics {
+        let causes = raised.entry(original).or_default();
+        if causes.contains(&&original.incompleteness) {
+            continue;
+        }
+        causes.push(&original.incompleteness);
         // Source evidence must not split the existing selector/reason identity
         // or consume diagnostic-count or related-location admission budgets.
         let refusal = is_call_binding_refusal(original);

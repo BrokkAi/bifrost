@@ -2070,29 +2070,13 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release<'a>(
     }
     let activation = workspace.into();
     let workspace = activation.workspace();
-    let source = activation.staged_catalog_source();
-    let capability = activation.staged_catalog_capability();
-    let can_retry = workspace_publication_kind(selected_ecosystems)
-        == super::workspace::DependencyPackPublicationKind::Full
-        && discovery_handoff.is_none();
-    let mut discovery_handoff = discovery_handoff;
-    let mut attempt = 0;
-    let result = loop {
-        if cancellation.is_cancelled() || activation.cancellation().is_cancelled() {
-            break Err(CatalogError::Cancelled.into());
-        }
-        activation.begin_selection();
-        let result = (|| {
-            if attempt > 0 {
-                if let Some(source) = &source {
-                    activation.remember_catalog_source(Arc::clone(source))?;
-                }
-                if let Some(capability) = &capability {
-                    activation.retain_catalog_capability(Arc::clone(capability))?;
-                }
-            }
-            catalog
-        .with_activation_publication(|receipt| {
+    let result = with_workspace_publication_retry(
+        &activation,
+        catalog,
+        cancellation,
+        selected_ecosystems,
+        discovery_handoff,
+        |receipt, discovery_handoff| {
             activation
                 .ensure_workspace_source(
                     catalog,
@@ -2118,14 +2102,56 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release<'a>(
                                 explicit_release_selection,
                                 cancellation,
                                 selected_ecosystems,
-                                discovery_handoff.take(),
+                                discovery_handoff,
                             )
                         },
                     )
                 })
-        })
-        .map_err(WorkspaceActivationError::from)
-        .and_then(|result| result)
+        },
+    );
+    if let Err(error) = &result {
+        activation.setup_failed(error);
+    }
+    result
+}
+
+// Replay only whole selections. The handoff is an optional discovery cache:
+// consume it once, then use normal discovery under each fresh receipt.
+// Finish each attempt (including lease release) before opening another receipt.
+fn with_workspace_publication_retry<T>(
+    activation: &super::workspace::SemanticModelActivationTransaction<'_>,
+    catalog: &SemanticPackCatalog,
+    cancellation: &crate::CancellationToken,
+    selected_ecosystems: &[DependencyPackEcosystem],
+    discovery_handoff: Option<super::workspace::StagedDependencyDiscoveryHandoff>,
+    mut operation: impl FnMut(
+        &ActivationPublicationReceipt<'_>,
+        Option<super::workspace::StagedDependencyDiscoveryHandoff>,
+    ) -> Result<T, WorkspaceActivationError>,
+) -> Result<T, WorkspaceActivationError> {
+    let source = activation.staged_catalog_source();
+    let capability = activation.staged_catalog_capability();
+    let can_retry = workspace_publication_kind(selected_ecosystems)
+        == super::workspace::DependencyPackPublicationKind::Full;
+    let mut discovery_handoff = discovery_handoff;
+    let mut attempt = 0;
+    loop {
+        if cancellation.is_cancelled() || activation.cancellation().is_cancelled() {
+            break Err(CatalogError::Cancelled.into());
+        }
+        activation.begin_selection();
+        let result = (|| {
+            if attempt > 0 {
+                if let Some(source) = &source {
+                    activation.remember_catalog_source(Arc::clone(source))?;
+                }
+                if let Some(capability) = &capability {
+                    activation.retain_catalog_capability(Arc::clone(capability))?;
+                }
+            }
+            catalog.with_activation_publication(|receipt| {
+                operation(receipt, discovery_handoff.take())
+            })?
         })();
         if result.is_err()
             && (cancellation.is_cancelled() || activation.cancellation().is_cancelled())
@@ -2147,12 +2173,7 @@ pub fn activate_selected_workspace_semantic_sources_in_catalog_for_release<'a>(
             continue;
         }
         break result;
-    };
-
-    if let Err(error) = &result {
-        activation.setup_failed(error);
     }
-    result
 }
 
 fn workspace_publication_kind(
@@ -2449,10 +2470,14 @@ pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_rel
         return Err(CatalogError::Cancelled.into());
     }
     let activation = workspace.into();
-    activation.begin_selection();
     let workspace = activation.workspace();
-    let result = catalog
-        .with_activation_publication(|receipt| {
+    let result = with_workspace_publication_retry(
+        &activation,
+        catalog,
+        cancellation,
+        selected_ecosystems,
+        None,
+        |receipt, _| {
             activation
                 .ensure_workspace_source(
                     catalog,
@@ -2482,10 +2507,8 @@ pub fn activate_selected_installed_workspace_semantic_sources_in_catalog_for_rel
                         },
                     )
                 })
-        })
-        .map_err(WorkspaceActivationError::from)
-        .and_then(|result| result);
-
+        },
+    );
     if let Err(error) = &result {
         activation.setup_failed(error);
     }
@@ -2592,20 +2615,33 @@ fn activate_selected_installed_workspace_semantic_sources_in_catalog_owned(
                 .into(),
             selected_ecosystems,
         );
-        let installed = transaction.activate_installed_dependency_packs_with_inputs_in_publication(
-            receipt,
-            &effective_config,
-            &ecosystems,
-            DependencyPackWorkspaceContext {
-                catalog,
-                persistence: None,
-                activation: &activation.request,
-                limits: DependencyPackLimits::default(),
-                cancellation,
-            },
-            Some(&activation),
-            publication_kind,
-        );
+        let installed = match transaction
+            .activate_installed_dependency_packs_with_inputs_in_publication(
+                receipt,
+                &effective_config,
+                &ecosystems,
+                DependencyPackWorkspaceContext {
+                    catalog,
+                    persistence: None,
+                    activation: &activation.request,
+                    limits: DependencyPackLimits::default(),
+                    cancellation,
+                },
+                Some(&activation),
+                publication_kind,
+            ) {
+            Ok(installed) => installed,
+            // Only a whole selection is replayed by the caller; a subset
+            // keeps the refusal call-local with its ecosystem outcomes.
+            Err(refusal)
+                if publication_kind == super::workspace::DependencyPackPublicationKind::Full =>
+            {
+                return Err(WorkspaceActivationError::Catalog(refusal.error));
+            }
+            Err(refusal) => {
+                transaction.installed_refusal_outcome(activation.request.limits, refusal)
+            }
+        };
         Ok(Some(InstalledWorkspacePacksActivation {
             activation: WorkspacePacksActivation {
                 activation_read: transaction.read(),
@@ -3762,7 +3798,7 @@ pub(crate) mod tests {
         *counts.entry(catalog.root().to_owned()).or_default() += 1;
     }
 
-    fn bootstrap_intrinsic_fixtures(
+    pub(crate) fn bootstrap_intrinsic_fixtures(
         catalog: &SemanticPackCatalog,
         _coverage: &ReleaseCoverage,
     ) -> Result<SemanticModelCatalogBootstrapOutcome, String> {

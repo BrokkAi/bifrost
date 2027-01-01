@@ -351,6 +351,16 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0612-16378-reference-mutability.sql"),
         foreign_key_precheck: None,
     },
+    CacheMigration {
+        version: 617,
+        sql: include_str!("../migrations/cache/0617-22728-go-linknames.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 623,
+        sql: include_str!("../migrations/cache/0623-23185-workspace-configuration-listing-omissions.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -376,8 +386,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    65, 229, 47, 154, 199, 164, 199, 29, 196, 68, 44, 235, 155, 250, 9, 166, 182, 204, 74, 66, 130,
-    231, 52, 12, 120, 184, 24, 59, 67, 170, 160, 144,
+    11, 134, 214, 193, 195, 13, 131, 134, 244, 15, 11, 172, 202, 98, 88, 105, 26, 118, 10, 35, 50,
+    164, 251, 19, 69, 107, 196, 181, 215, 134, 190, 20,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.

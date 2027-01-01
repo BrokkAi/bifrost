@@ -419,6 +419,11 @@ declaration is complete when:
   object counts only when it names the attribute exactly or by prefix. A
   computed name on an unknown object is a query obligation, as it is for methods.
 
+A keyword argument of a class-constructor call applies this replacement rule
+to `__init__` and `__new__` over every class it visits: a write that may replace
+either one leaves the keyword unresolved, whichever initializer it would
+otherwise bind.
+
 A setter such as `x.__setattr__`, or a dictionary such as `x.__dict__`, that
 leaves its expression counts as a computed-name write to `x`. A call such as
 `x.__setattr__(a, b)` counts as a write to both `x` and `a`, because `x` may be
@@ -961,11 +966,10 @@ on-demand imports together with implicit `java.lang`. The enclosing member
 type tier walks the enclosing classes from the innermost outward; for each
 class it checks the declared member types and then the member types the class
 inherits from its workspace supertypes before moving to the next outer class.
-Nearer supertype declarations hide farther ones (JLS 8.5) — including a
-declaration in a more specific supertype hiding a same-named declaration that
-also reaches the class along a less specific path — a private or
-otherwise inaccessible member type is not inherited, two inherited candidates
-that survive hiding make the name ambiguous, and a workspace supertype
+A declaration hides farther declarations only along its own path (JLS 8.5).
+A private or otherwise inaccessible declaration still hides its ancestors
+but is not inherited. Multiple paths to one declaration count once, distinct
+inherited declarations make the name ambiguous, and a workspace supertype
 spelling that cannot be resolved stops the lookup as incomplete instead of
 falling through to an import. A class's own `extends` / `implements` /
 `permits` clause is outside its inherited scope, so header names resolve

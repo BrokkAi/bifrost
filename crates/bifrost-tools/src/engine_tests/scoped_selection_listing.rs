@@ -24,13 +24,16 @@ use brokk_bifrost_store::analyzer::store::{
     GenerationId, WorkspaceId, WorkspaceSnapshotId, rust_source_listing_derivation_identity,
 };
 
+#[cfg(unix)]
+use brokk_bifrost_test_macros::hardwon;
+
 use crate::inline_project::InlineTestProject;
 
 use WorkspaceFileOmissionReason as Reason;
 
 /// Every reason. The match has no wildcard, so a new reason fails to compile
 /// here until the parity below states it.
-const ALL_REASONS: [Reason; 13] = [
+const ALL_REASONS: [Reason; 14] = [
     Reason::Unknown,
     Reason::NotSupplied,
     Reason::WalkError,
@@ -44,6 +47,7 @@ const ALL_REASONS: [Reason; 13] = [
     Reason::NonUtf8Directory,
     Reason::BoundedTree,
     Reason::NotSelected,
+    Reason::SymlinkToNonRegular,
 ];
 
 #[test]
@@ -63,7 +67,18 @@ fn every_reason_is_listed() {
             Reason::NonUtf8Directory => 10,
             Reason::BoundedTree => 11,
             Reason::NotSelected => 12,
+            Reason::SymlinkToNonRegular => 13,
         }
+    }
+    use brokk_bifrost_analysis::analyzer::store::{
+        listing_omission_reason_is_known, listing_omission_reason_text,
+    };
+    for reason in ALL_REASONS {
+        let stored = listing_omission_reason_text(reason);
+        assert!(
+            listing_omission_reason_is_known(stored),
+            "{reason:?}: {stored}"
+        );
     }
     let indexes = ALL_REASONS.map(index);
     assert_eq!(indexes, std::array::from_fn(|i| i), "{ALL_REASONS:?}");
@@ -452,4 +467,66 @@ fn scoped_workspace_verdicts_do_not_depend_on_unknown_versus_not_selected() {
         );
     }
     assert_eq!(incomplete, FIXTURES.len());
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#22577: a symlink to a special file lost its distinct listing omission reason")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect the persisted Go listing omission across store reopen"
+)]
+fn go_work_symlink_to_non_regular_survives_store_reopen() {
+    let project = InlineTestProject::new()
+        .file("go.mod", "module example.test/m\n\ngo 1.22\n")
+        .file("main.go", "package main\n\nfunc main() {}\n")
+        .build();
+    let _socket = std::os::unix::net::UnixListener::bind(project.root().join("sock")).unwrap();
+    // A root go.work is probed directly. A nested one exercises listing evidence.
+    std::fs::create_dir(project.root().join("nested")).unwrap();
+    std::os::unix::fs::symlink("../sock", project.root().join("nested/go.work")).unwrap();
+
+    let build_and_read = || {
+        let workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+            project.certified_project_dyn(),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        if let Some(error) = workspace.source_publication_error() {
+            panic!("Go publication failed: {error}");
+        }
+        assert!(
+            workspace
+                .analyzer()
+                .analyzed_files()
+                .contains(&project.file("main.go"))
+        );
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        store
+            .read_conn()
+            .unwrap()
+            .query_row(
+                "SELECT workspace_id, generation, valid_from, reason
+                 FROM workspace_configuration_listing_omissions
+                 WHERE lang='go' AND rel_path='nested/go.work' AND valid_until IS NULL",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let row = build_and_read();
+    assert_eq!(row.3, "symlink_to_non_regular");
+
+    // The first workspace has dropped. Replacing the Go listing on reopen
+    // decodes the existing open omissions and retains the original interval.
+    assert_eq!(build_and_read(), row);
 }

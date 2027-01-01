@@ -9,3 +9,7 @@
 11570-slice2b-derivation-identity
 12904-go-conflicting-subject-stable-key
 11173-p1-3-go-xtest-tested-package
+# #23150: Go unit summaries hash and store package gap codes, not evidence.
+23150-go-unit-summary-gap-code-projection
+# #20433: Go alias exports select only type identities and order ties by stable content.
+20433-go-alias-type-target

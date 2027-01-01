@@ -1555,20 +1555,21 @@ impl<'a> GoNativePointRequest<'a> {
             }
             Err(error) => return Err(error),
         };
-        let Some(context) = (&*self.operation as &dyn GoSelectedOperation<'_>)
-            .go_context_for_file(&self.base_profile, &path)?
+        let context = (&*self.operation as &dyn GoSelectedOperation<'_>)
+            .go_context_for_file(&self.base_profile, &path)?;
+        if cancellation.is_cancelled() || self.opening_cancellation.is_cancelled() {
+            return Ok(BoundedResolution::Cancelled {
+                work: Default::default(),
+            });
+        }
+        let Some(context) =
+            context.filter(|context| context.context_id == prepared.context.demand.context_id)
         else {
             return Ok(BoundedResolution::Complete {
                 value: None,
                 work: Default::default(),
             });
         };
-        if context.context_id != prepared.context.demand.context_id {
-            return Ok(BoundedResolution::Complete {
-                value: None,
-                work: Default::default(),
-            });
-        }
         let locator = SelectedSemanticLocator::for_reference_range(
             "go",
             &path,
@@ -1618,6 +1619,15 @@ impl<'a> GoNativePointRequest<'a> {
         let Some(selected) = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_context_for_file(&self.base_profile, &path)?
         else {
+            #[cfg(test)]
+            super::cancel_at("diagnostic_context");
+            if cancellation.is_cancelled() || self.opening_cancellation.is_cancelled() {
+                return Err(
+                    brokk_bifrost_analysis::analyzer::store::StoreError::cancelled(
+                        "Go import diagnostic cancelled",
+                    ),
+                );
+            }
             return Ok(None);
         };
         (&*self.operation as &dyn GoSelectedOperation<'_>).go_import_diagnostic_view(
@@ -1835,7 +1845,7 @@ impl<'a> GoNativePointRequest<'a> {
             Ok(GoReverseCandidateOutcome::Cancelled)
         );
         let rename_cancelled = (&*self.operation as &dyn GoSelectedOperation<'_>)
-            .go_rename_conflict(&rename_context, target, &[], "Changed", caller)
+            .go_rename_conflict(&rename_context, target, &[], &[], "Changed", caller)
             .is_err_and(|error| error.is_cancelled());
         let confirmed = (&mut *self.operation as &mut dyn GoSelectedOperation<'_>)
             .confirm_go_reverse_candidates_with_memo_callback(
@@ -2141,12 +2151,17 @@ impl<'a> GoNativePointRequest<'a> {
         >,
         cancellation: &CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<GoNativePointRequestOpen<'a>> {
-        Self::bind_to_file(Self::open_forward(go, overlay, cancellation)?, file)
+        Self::bind_to_file(
+            Self::open_forward(go, overlay, cancellation)?,
+            file,
+            cancellation,
+        )
     }
 
     fn bind_to_file(
         opened: GoNativePointRequestOpen<'a>,
         file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        cancellation: &CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<GoNativePointRequestOpen<'a>> {
         if let GoNativePointRequestOpen::Ready(request) = &opened {
             let path = brokk_bifrost_core::path_utils::rel_path_string(file);
@@ -2154,6 +2169,11 @@ impl<'a> GoNativePointRequest<'a> {
                 .go_context_for_file(&request.base_profile, &path)?
                 .is_none()
             {
+                #[cfg(test)]
+                super::cancel_at("bind_context");
+                if cancellation.is_cancelled() || request.opening_cancellation.is_cancelled() {
+                    return Ok(GoNativePointRequestOpen::Cancelled);
+                }
                 return Ok(GoNativePointRequestOpen::Unavailable {
                     kind: "native_context_unavailable",
                     message: format!("selected Go context has no workspace source {path}"),
@@ -2173,7 +2193,7 @@ impl<'a> GoNativePointRequest<'a> {
         >,
         cancellation: &CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<GoNativePointRequestOpen<'a>> {
-        Self::bind_to_file(Self::open(go, overlay, cancellation)?, file)
+        Self::bind_to_file(Self::open(go, overlay, cancellation)?, file, cancellation)
     }
 
     /// The selected operation and Go context the unit-summary differential test
@@ -3310,6 +3330,14 @@ impl<'a> GoNativePointRequest<'a> {
         let slot = match selected {
             Ok(Some(slot)) => slot,
             Ok(None) => return unknown(),
+            Err(error) if error.is_cancelled() => {
+                self.go.inner.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                );
+                return BoundedResolution::Cancelled {
+                    work: Default::default(),
+                };
+            }
             Err(error) => {
                 record_native_point_failure(query.analyzer, error);
                 return unknown();
@@ -3481,6 +3509,14 @@ impl<'a> GoNativePointRequest<'a> {
                 .go_point_expression_value_slot_at(&path, start, end, &cancellation)
             {
                 Ok(slot) => slot,
+                Err(error) if error.is_cancelled() => {
+                    self.go.inner.record_query_incomplete(
+                        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                    );
+                    return BoundedResolution::Cancelled {
+                        work: ReceiverAnalysisWork::default(),
+                    };
+                }
                 Err(error) => {
                     let (kind, message) = record_native_point_failure(query.analyzer, error);
                     return BoundedResolution::Complete {
@@ -4703,10 +4739,6 @@ impl<'a> GoNativePointRequest<'a> {
             };
         }
         let path = brokk_bifrost_core::path_utils::rel_path_string(query.file);
-        let source_refusals = self
-            .files
-            .get(&path)
-            .map_or_else(Vec::new, |file| file.context.source_import_refusals.clone());
         let selected_role =
             match &native {
                 BoundedResolution::Complete {
@@ -4764,7 +4796,7 @@ impl<'a> GoNativePointRequest<'a> {
             self.go,
             self.overlay.clone(),
             selected_imports,
-            source_refusals,
+            self.files.get(&path),
             selected_role,
             native,
         );
@@ -5493,9 +5525,7 @@ fn finish_go_definition_resolution(
         Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
     >,
     selected_imports: Vec<GoSelectedExternalImport>,
-    source_refusals: Vec<
-        brokk_bifrost_analysis::analyzer::store::go_package_context::GoSourceImportRefusal,
-    >,
+    file_context: Option<&GoPointFileContext>,
     operand_role: GoCallOperandRole,
     native: BoundedResolution<(DefinitionLookupOutcome, Option<GoNativeDefinitionEvidence>)>,
 ) -> BoundedResolution<GoNativeDefinitionResolution> {
@@ -5727,7 +5757,7 @@ fn finish_go_definition_resolution(
                                     query_with_tree,
                                     go,
                                     &external_session,
-                                    &source_refusals,
+                                    file_context.map_or(&[], |file| &file.context.source_import_refusals),
                                 )
                             })
                         } else {
@@ -5772,6 +5802,8 @@ fn finish_go_definition_resolution(
                             query_with_tree,
                             &external_session,
                         )
+                        // For placed callers only the selected store can establish build membership.
+                        && (file_context.is_none() || call_outcome.definitions.is_empty())
                     {
                         outcome = call_outcome;
                         outcome.reference.get_or_insert_with(|| query.site.clone());

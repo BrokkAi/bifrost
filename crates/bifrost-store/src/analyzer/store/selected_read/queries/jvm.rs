@@ -1,7 +1,10 @@
 //! Registered jvm selected queries.
-use super::super::{NonEmpty, SelectedDependency};
+use super::super::{
+    NonEmpty, RecordedContent, SelectedDependency, SelectedRead, SelectedReadError,
+};
 use crate::analyzer::Language;
 use crate::analyzer::store::resolution_prepare::resolution_rows::namespace_from_code;
+use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +25,33 @@ CROSS JOIN main.jvm_selected_source_root_files AS r
 WHERE ?2 IS NULL AND f.context_id=?1 AND f.rel_path=?3
 )
 ORDER BY project_id, role
+"#;
+
+/// The package whose selected witness files are wanted.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct JvmSubpackageProbe {
+    pub package: String,
+}
+
+/// The selected JVM files that declare exactly the probed package, as (mount
+/// ordinal, file version). Only files with complete metadata whose content
+/// package is the probed package count, so a persisted file and the same file
+/// as an unsaved overlay agree. A package known only through deeper packages
+/// has no witness here and its lookup stays unacquired. The arms are disjoint
+/// on whether the mount has a file version; the reader sorts the rows.
+pub const JVM_SUBPACKAGE_WITNESSES_SQL: &str = r#"
+SELECT mounted.mount_ordinal, mounted.file_version_id
+FROM main.workspace_file_package_rows AS package INDEXED BY idx_workspace_file_package_rows_name
+CROSS JOIN temp.selected_resolution_mounts AS mounted ON mounted.file_version_id=package.file_version_id
+CROSS JOIN main.blob_meta AS meta ON meta.blob_id=mounted.blob_id
+WHERE package.package_name=?1 AND meta.is_complete=1 AND meta.content_package=?1
+  AND mounted.storage_language IN ('java','kotlin','scala')
+UNION ALL
+SELECT mounted.mount_ordinal, mounted.file_version_id
+FROM temp.selected_resolution_mounts AS mounted
+JOIN main.blob_meta AS meta ON meta.blob_id=mounted.blob_id AND meta.is_complete=1
+WHERE mounted.file_version_id IS NULL AND mounted.storage_language IN ('java','kotlin','scala')
+  AND meta.content_package=?1
 "#;
 
 /// One name-keyed reverse gap probe: the gaps of the selected mounts of one
@@ -132,6 +162,23 @@ CROSS JOIN main.resolution_additional_definition_namespaces AS extra
   ON extra.blob_id=mount.blob_id AND extra.definition_semantic_key=member.value->>1
 "#;
 
+// An empty prefix list denotes the default package only for a published
+// Scala declaration. A missing bridge or declaration leaves ownership unknown.
+pub const SCALA_PACKAGE_MEMBER_OWNERS_SQL: &str = r#"
+SELECT member.definition_key, COALESCE((
+    SELECT prefix.prefix FROM main.source_scala_declaration_lexical_prefixes prefix
+    WHERE prefix.blob_id=decl.blob_id AND prefix.declaration_id=decl.declaration_id
+    ORDER BY prefix.ordinal DESC LIMIT 1
+), '')
+FROM main.source_fact_manifests manifest
+CROSS JOIN main.resolution_package_members member ON member.blob_id=manifest.blob_id
+CROSS JOIN main.source_native_declaration_bridges bridge
+  ON bridge.blob_id=member.blob_id AND bridge.source_site=member.source_site
+CROSS JOIN main.source_scala_declarations decl
+  ON decl.blob_id=bridge.blob_id AND decl.declaration_id=bridge.declaration_id
+WHERE manifest.blob_id=?1 AND manifest.publication_state='complete'
+"#;
+
 selected_queries! {
     selection JvmSourceSet {
         params: JvmSourceSetProbe, answer: Vec<(i64, String)>,
@@ -147,6 +194,25 @@ selected_queries! {
         bytes: |answer: &Vec<(i64, String)>| answer.iter().map(|(_, role)| std::mem::size_of::<(i64, String)>() + role.len()).sum(),
         params_bytes: |params: &JvmSourceSetProbe| std::mem::size_of::<JvmSourceSetProbe>() + params.path.len(),
         contract: |_: &JvmSourceSetProbe, _: &Vec<(i64, String)>| NonEmpty::one(SelectedDependency::Scope {
+            languages: vec![Language::Java, Language::Kotlin, Language::Scala].into_boxed_slice(),
+        })
+    }
+    selection JvmSubpackageWitnesses {
+        params: JvmSubpackageProbe, answer: Vec<(u32, Option<i64>)>,
+        sql: JVM_SUBPACKAGE_WITNESSES_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, params: &JvmSubpackageProbe| {
+            let mut rows = statement.query([&params.package])?;
+            let mut witnesses = Vec::new();
+            while let Some(row) = rows.next()? {
+                witnesses.push((row.get(0)?, row.get(1)?));
+            }
+            witnesses.sort_unstable();
+            witnesses.dedup();
+            Ok(witnesses)
+        },
+        bytes: |answer: &Vec<(u32, Option<i64>)>| answer.len() * std::mem::size_of::<(u32, Option<i64>)>(),
+        params_bytes: |params: &JvmSubpackageProbe| std::mem::size_of::<JvmSubpackageProbe>() + params.package.len(),
+        contract: |_: &JvmSubpackageProbe, _: &Vec<(u32, Option<i64>)>| NonEmpty::one(SelectedDependency::Scope {
             languages: vec![Language::Java, Language::Kotlin, Language::Scala].into_boxed_slice(),
         })
     }
@@ -234,4 +300,54 @@ selected_queries! {
             languages: params.languages.clone().into_boxed_slice(),
         })
     }
+    selection ScalaPackageMemberOwners {
+        params: RecordedContent, answer: HashMap<u32, String>,
+        sql: SCALA_PACKAGE_MEMBER_OWNERS_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, content: &RecordedContent| {
+            let mut rows = statement.query([content.mount.blob_id])?;
+            let mut owners = HashMap::default();
+            let mut conflicts = HashSet::default();
+            while let Some(row) = rows.next()? {
+                let key = row.get::<_, u32>(0)?;
+                let package = row.get::<_, String>(1)?;
+                use std::collections::hash_map::Entry;
+                match owners.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(package);
+                    }
+                    Entry::Occupied(entry) if entry.get() != &package => {
+                        conflicts.insert(key);
+                    }
+                    Entry::Occupied(_) => {}
+                }
+            }
+            for key in conflicts {
+                owners.remove(&key);
+            }
+            Ok(owners)
+        },
+        bytes: |answer: &HashMap<u32, String>| {
+            answer.capacity() * std::mem::size_of::<(u32, String)>()
+                + answer.values().map(String::capacity).sum::<usize>()
+        },
+        params_bytes: |content: &RecordedContent| std::mem::size_of::<RecordedContent>()
+            + content.mount.path.len() + content.receipt_bytes,
+        contract: |content: &RecordedContent, _: &HashMap<u32, String>|
+            NonEmpty::one(super::common::dependency(&content.mount)),
+        cache_in_memo: false
+    }
+}
+
+/// Owners of bridged package members of a Scala mount. An empty string proves
+/// the default package (a Scala declaration without prefixes). Absent keys,
+/// including unbridged members, have unknown ownership.
+pub(crate) fn scala_package_member_owners(
+    read: &SelectedRead<'_>,
+    ordinal: u32,
+) -> Result<HashMap<u32, String>, SelectedReadError> {
+    let content = read.mount_content_by_ordinal(ordinal)?;
+    if content.mount.language != Language::Scala {
+        return Ok(HashMap::default());
+    }
+    read.selection::<ScalaPackageMemberOwners>(&content)
 }

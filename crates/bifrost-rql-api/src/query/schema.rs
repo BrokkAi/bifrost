@@ -2853,7 +2853,7 @@ rql_forms! {
         class: Wrapper,
         shape: CrossDomainRequirement,
         signature: "(require-both :code query :configuration query)",
-        description: "Require a programming-code query and a configuration query to both produce rows. Returns each contributing row tagged with its own domain, only when both are satisfied, and never pairs a code row with a configuration row. An empty side that was incomplete keeps the answer incomplete.",
+        description: "Require a programming-code or dependency-evidence query and a configuration query to both produce rows. Returns each contributing row tagged with its own domain, only when both are satisfied, and never pairs a code row with a configuration row. A dependency row is a code row that carries dependency_id; its presence does not prove which project owns the configuration. An input that was incomplete keeps the answer incomplete.",
     }
     ConfigurationKey {
         labels: ["configuration-key", "configuration_key"],
@@ -3938,7 +3938,7 @@ json_fields! {
     ConfigurationFacts { label: "configuration_facts", shape: ConfigurationFactsFilter, signature: "\"configuration_facts\": { \"formats\": [...], \"node_kinds\": [...], \"roles\": [...], \"scalar_kinds\": [...], \"keys\": [...], \"values\": [...], \"values_ignore_case\": [...], \"value_regex\": \"pattern\", \"value_lt\": \"number\", \"value_le\": \"number\", \"value_gt\": \"number\", \"value_ge\": \"number\", \"xml_parent_keys\": [...], \"xml_preceding_sibling_keys\": [...], \"xml_sibling_attribute_keys\": [...], \"xml_sibling_attribute_values\": [...], \"xml_sibling_attribute_values_ignore_case\": [...], \"xml_reference_source_keys\": [...], \"xml_reference_target_keys\": [...], \"xml_reference_target_element_keys\": [...], \"xml_reference_target_child_keys\": [...], \"xml_peer_element_keys\": [...], \"xml_peer_attribute_keys\": [...], \"xml_peer_child_keys\": [...], \"xml_peer_min_shared_children\": 3, \"routes\": [...], \"fact_ordinals\": [...], \"provenances\": [...], \"completenesses\": [...] }", description: "Seed authored configuration-document facts with exact key/value, XML structural relations, same-document references, peer child-set comparisons, route, node, provenance, and document-completeness constraints. Unsupported formats and recovered documents remain typed diagnostics instead of becoming clean empty answers." }
     CallReachability { label: "call_reachability", shape: CallReachability, signature: "call_reachability: { sources: query, sinks: query, depth?: positive-integer }", description: "Source-root static call reachability with correlated positive path certificates and typed incomplete coverage." }
     Correlate { label: "correlate", shape: CrossDomainCorrelation, signature: "\"correlate\": { \"relation\": { \"configuration_key\": { \"documents\": [\"path\", ...] } }, \"code\": { query }, \"configuration\": { query } }", description: "Use a registered structural relation to pair input evidence, retaining dependency witnesses whenever mitigation cannot be proved." }
-    RequireBoth { label: "require_both", shape: CrossDomainRequirement, signature: "\"require_both\": { \"code\": { query }, \"configuration\": { query } }", description: "Require a programming-code query and a configuration query to both produce rows, without pairing them." }
+    RequireBoth { label: "require_both", shape: CrossDomainRequirement, signature: "\"require_both\": { \"code\": { query }, \"configuration\": { query } }", description: "Require a programming-code or dependency-evidence query and a configuration query to both produce rows, without pairing them." }
 }
 
 /// Every source a query plan can name, in the order the decoder reports them.
@@ -4138,7 +4138,7 @@ json_fields! {
     CrossDomainField,
     ALL_CROSS_DOMAIN_FIELDS,
     Relation { label: "relation", shape: CrossDomainRelation, signature: "\"relation\": { \"configuration_key\": { \"documents\": [\"path\", ...] } }", description: "The registered structural relation that pairs evidence or retains an unmitigated dependency witness. Only correlate takes a relation." }
-    Code { label: "code", shape: Query, signature: "\"code\": { query }", description: "The programming-code input query, or dependency_evidence input for dependency-configuration." }
+    Code { label: "code", shape: Query, signature: "\"code\": { query }", description: "The programming-code input query. dependency-configuration requires dependency_evidence rows instead, and require_both accepts either." }
     Configuration { label: "configuration", shape: Query, signature: "\"configuration\": { query }", description: "The configuration_fact input query." }
 }
 

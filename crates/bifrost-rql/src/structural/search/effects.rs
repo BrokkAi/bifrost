@@ -29,6 +29,7 @@
 mod compose;
 
 use super::dispatch::{DispatchBoundaryClass, DispatchCompleteness, DispatchProof};
+use super::flow_state::projection_incompleteness;
 use super::*;
 use crate::analyzer::semantic_model::overlay::{
     ModelMembersState, ModelOwnerAnswer, ModelProvider, ModelProviderSelection, ModelSymbolRef,
@@ -265,6 +266,7 @@ pub(super) struct AssignmentRelationValue {
     pub(super) coverage: EffectCoverage,
     pub(super) reason: Option<&'static str>,
     pub(super) reason_codes: Vec<String>,
+    pub(super) open_cause: Option<DerivationExecutionCause>,
     pub(super) open_reasons: Vec<CodeQueryWriteLivenessOpenReason>,
     pub(super) replacement_events: Vec<brokk_bifrost_flow_api::flow_state::StateEventRow>,
     pub(super) read_event: Option<brokk_bifrost_flow_api::flow_state::StateEventRow>,
@@ -801,6 +803,8 @@ fn cached_java_lambda_result_use(
     value
 }
 
+type MethodRanges = Arc<brokk_bifrost_jvm::scala::imports::ScalaNativeMethods>;
+
 type DispatchAnswerWithCause = (Arc<super::dispatch::DispatchSiteAnswer>, Incompleteness);
 
 #[derive(Debug)]
@@ -845,6 +849,7 @@ pub(super) struct EffectTraversalCache {
         CaptureScopedMemo<HashMap<crate::analyzer::Language, JsTsObligationTargets>>,
     reports: CaptureScopedMemo<HashMap<String, Arc<ProcedureEffectReport>>>,
     facts: CaptureScopedMemo<HashMap<ProjectFile, Option<Arc<FileFacts>>>>,
+    scala_native_methods: HashMap<ProjectFile, (Option<MethodRanges>, Incompleteness)>,
     rust_static_const_initializer_calls: HashMap<ProjectFile, RustInitializerCalls>,
     result_member_call_shapes: CaptureScopedMemo<Option<ResultMemberCallShapeWindow>>,
     result_use_indexes: CaptureScopedMemo<Option<ResultUseIndexWindow>>,
@@ -908,7 +913,11 @@ struct ResultMemberCallShapeWindow {
 struct ResultUseIndexWindow {
     file: ProjectFile,
     artifact: std::sync::Weak<crate::analyzer::semantic::SemanticArtifact>,
-    indexes: HashMap<(crate::analyzer::semantic::ProcedureId, u64), Option<Arc<ResultUseIndex>>>,
+    /// A refusal keeps the cause it was refused with.
+    indexes: HashMap<
+        (crate::analyzer::semantic::ProcedureId, u64),
+        Result<Arc<ResultUseIndex>, DerivationExecutionCause>,
+    >,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1112,8 +1121,17 @@ pub(super) fn result_subject_use_expansions<'a>(
     else {
         return open(Outcome::Incomplete, "result_subject_flow_state_unavailable");
     };
-    let Some(index) = model_cache.result_use_index(semantic, file, procedure, derivation) else {
-        return open(stopped(), "result_subject_use_index_unavailable");
+    let index = match model_cache.result_use_index(semantic, file, procedure, derivation) {
+        Ok(index) => index,
+        Err(DerivationExecutionCause::Cancelled) => {
+            return open(Outcome::Cancelled, "result_subject_use_index_unavailable");
+        }
+        Err(_) => {
+            return open(
+                Outcome::BudgetExhausted,
+                "result_subject_use_index_unavailable",
+            );
+        }
     };
     let Some(source) = model_cache.exact_source(analyzer, file) else {
         return open(Outcome::Incomplete, "result_subject_source_unavailable");
@@ -2969,6 +2987,52 @@ impl EffectTraversalCache {
         })
     }
 
+    fn scala_native_methods(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+    ) -> Option<MethodRanges> {
+        let (ranges, cause) = self
+            .scala_native_methods
+            .entry(file.clone())
+            .or_insert_with(|| {
+                if !source.contains("native") {
+                    return (
+                        Some(Arc::new(
+                            brokk_bifrost_jvm::scala::imports::ScalaNativeMethods::Candidates(
+                                HashSet::default(),
+                            ),
+                        )),
+                        Incompleteness::Content,
+                    );
+                }
+                match crate::analyzer::usages::get_definition::parse_tree_for_language_outcome(
+                    file,
+                    Language::Scala,
+                    source,
+                ) {
+                    Ok(tree) => (
+                        tree.and_then(|tree| {
+                            brokk_bifrost_jvm::scala::imports::native_method_ranges(
+                                tree.root_node(),
+                                source,
+                            )
+                        })
+                        .map(Arc::new),
+                        Incompleteness::Content,
+                    ),
+                    Err(cause) => (None, Incompleteness::Operational(cause)),
+                }
+            });
+        if cause.execution_cause().is_some() {
+            // dual-write: self.reuse
+            analyzer.mark_execution_dependent();
+            self.reuse.join_in(EXECUTION_DEPENDENT);
+        }
+        ranges.clone()
+    }
+
     /// Exact Rust calls whose nearest enclosing executable context is a
     /// `static_item` or `const_item` initializer. Such expressions are
     /// evaluated independently of the function that lexically contains a
@@ -3379,7 +3443,7 @@ impl EffectTraversalCache {
         file: &ProjectFile,
         procedure: &crate::analyzer::semantic::ProcedureHandle,
         derivation: &crate::structural::flow_state::FlowStateDerivation,
-    ) -> Option<Arc<ResultUseIndex>> {
+    ) -> Result<Arc<ResultUseIndex>, DerivationExecutionCause> {
         let Self {
             result_use_indexes, ..
         } = self;
@@ -3399,18 +3463,16 @@ impl EffectTraversalCache {
             }
 
             let key = (procedure.id(), derivation.generation);
-            if result_use_indexes
+            if let Some(cached) = result_use_indexes
                 .as_ref()
-                .is_some_and(|window| window.indexes.contains_key(&key))
+                .and_then(|window| window.indexes.get(&key))
+                .cloned()
             {
-                if !semantic.charge_consumer_traversal(file, 0, operation) {
-                    return None;
-                }
-                return result_use_indexes
-                    .as_ref()
-                    .and_then(|window| window.indexes.get(&key))
-                    .cloned()
-                    .flatten();
+                // A cached refusal answers with its own cause, before a later
+                // cancellation could be charged in its place.
+                let index = cached?;
+                semantic.charge_consumer_traversal_cause(file, 0, operation)?;
+                return Ok(index);
             }
 
             let semantics = procedure.semantics();
@@ -3420,9 +3482,7 @@ impl EffectTraversalCache {
                 // upper bound before inspecting event contents.
                 for point in semantics.points() {
                     let steps = point.events.len().saturating_add(1).saturating_mul(2);
-                    if !semantic.charge_consumer_traversal(file, steps, operation) {
-                        return None;
-                    }
+                    semantic.charge_consumer_traversal_cause(file, steps, operation)?;
                 }
                 let remaining_steps = semantics
                     .call_sites()
@@ -3437,14 +3497,12 @@ impl EffectTraversalCache {
                     .saturating_add(semantics.memory_locations().len())
                     .saturating_add(semantics.gaps().len())
                     .saturating_add(derivation.events.len());
-                if !semantic.charge_consumer_traversal(file, remaining_steps, operation) {
-                    return None;
-                }
+                semantic.charge_consumer_traversal_cause(file, remaining_steps, operation)?;
                 let index = Arc::new(build_result_use_index(procedure, derivation));
                 // Cancellation can race with the synchronous structured walk.
                 semantic
-                    .charge_consumer_traversal(file, 0, operation)
-                    .then_some(index)
+                    .charge_consumer_traversal_cause(file, 0, operation)
+                    .map(|()| index)
             })();
             result_use_indexes
                 .as_mut()
@@ -3453,6 +3511,19 @@ impl EffectTraversalCache {
                 .insert(key, available.clone());
             available
         })
+    }
+
+    /// The refusal cause of [`Self::result_use_index`], for tests outside this module.
+    #[cfg(test)]
+    pub(super) fn result_use_index_refusal(
+        &mut self,
+        semantic: &mut SemanticQueryContext<'_>,
+        file: &ProjectFile,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        derivation: &crate::structural::flow_state::FlowStateDerivation,
+    ) -> Option<DerivationExecutionCause> {
+        self.result_use_index(semantic, file, procedure, derivation)
+            .err()
     }
 
     fn replace_modeled_call_target_window(
@@ -4463,7 +4534,10 @@ pub(super) fn call_result_contract_expansions<'a>(
                     cache,
                     diagnostics,
                     &outcome.file,
-                    EffectDerivationCoverage::new(guards.coverage, dispatch_incompleteness),
+                    EffectDerivationCoverage::new(
+                        guards.coverage,
+                        guards.incompleteness.combine(dispatch_incompleteness),
+                    ),
                 );
             }
             pipeline_expansion(PipelineValue::CallResultContract(Box::new(
@@ -8217,7 +8291,7 @@ fn validate_result_contract_value_uses<'a>(
             cache,
             diagnostics,
             &value.file,
-            EffectDerivationCoverage::new(validation.coverage, Incompleteness::Content),
+            EffectDerivationCoverage::new(validation.coverage, validation.incompleteness),
         );
     }
     validation
@@ -8775,6 +8849,14 @@ pub(super) fn nilness_operation_expansions<'a>(
     stop_if_cancelled!();
     let mut source_loads =
         HashMap::<_, (crate::analyzer::semantic::ProgramPointId, bool)>::default();
+    // Go ++ and -- load the operand as an expression, with a separate
+    // location ID. The statement's IntegerOffset consumes that exact load
+    // and its result is stored through the same base and member or address.
+    // Match the offset and store at the same statement span so an explicit
+    // assignment such as *p = *p + 1 retains both accesses.
+    let mut offset_inputs = HashMap::default();
+    let mut loaded_places =
+        HashMap::<_, (crate::analyzer::semantic::ProgramPointId, bool)>::default();
     let mut deref_value_uses = HashSet::default();
     for point in semantics.points() {
         checkpoint!();
@@ -8789,9 +8871,35 @@ pub(super) fn nilness_operation_expansions<'a>(
             ) {
                 deref_value_uses.insert((point.id, event.source));
             }
-            if let SemanticEffect::MemoryLoad { location, .. } = event.effect
+            if let SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::IntegerOffset { .. },
+                source,
+                target,
+            } = event.effect
                 && let Some(span) = source_span(event.source)
             {
+                offset_inputs
+                    .entry((target, span))
+                    .or_insert_with(Vec::new)
+                    .push(source);
+            }
+            if let SemanticEffect::MemoryLoad {
+                location,
+                result,
+                kind,
+            } = event.effect
+                && let Some(span) = source_span(event.source)
+            {
+                if matches!(
+                    kind,
+                    MemoryAccessKind::Field | MemoryAccessKind::Dereference
+                ) && let Some(place) = semantics.memory_location(location)
+                {
+                    loaded_places
+                        .entry((result, &place.kind))
+                        .and_modify(|(first, other)| *other |= *first != point.id)
+                        .or_insert((point.id, false));
+                }
                 source_loads
                     .entry((location, span))
                     .and_modify(|(first, other)| *other |= *first != point.id)
@@ -8806,18 +8914,38 @@ pub(super) fn nilness_operation_expansions<'a>(
             #[cfg(test)]
             nilness_test_cancel("discovery");
             checkpoint!();
-            if let SemanticEffect::MemoryStore { kind, location, .. } = event.effect {
+            if let SemanticEffect::MemoryStore {
+                kind,
+                location,
+                value,
+            } = event.effect
+            {
                 let use_kind = match kind {
                     MemoryAccessKind::Dereference => Some(ResultContractUseKind::Dereference),
                     MemoryAccessKind::Field => Some(ResultContractUseKind::Field),
                     _ => None,
                 };
-                if let (Some(use_kind), Some(span)) = (use_kind, source_span(event.source))
-                    && source_loads
+                if let (Some(use_kind), Some(span)) = (use_kind, source_span(event.source)) {
+                    let distinct_load = |(first, other): &(_, bool)| *first != point.id || *other;
+                    if source_loads
                         .get(&(location, span))
-                        .is_some_and(|(first, other)| *first != point.id || *other)
-                {
-                    compound_store_accesses.insert((point.id, use_kind));
+                        .is_some_and(distinct_load)
+                    {
+                        compound_store_accesses.insert((point.id, use_kind));
+                    } else if let Some(inputs) = offset_inputs.get(&(value, span))
+                        && let Some(place) = semantics.memory_location(location)
+                    {
+                        for old in inputs {
+                            checkpoint!();
+                            if loaded_places
+                                .get(&(*old, &place.kind))
+                                .is_some_and(distinct_load)
+                            {
+                                compound_store_accesses.insert((point.id, use_kind));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if receiver_preparations.contains(&(point.id, event_index)) {
@@ -10118,6 +10246,7 @@ fn open_result_contract_failure_use_expansions(
     call_shapes_by_range: Option<&ResultMemberCallShapesByRange>,
     condition_result_ordinal: u32,
     condition_value: Option<crate::analyzer::semantic::ValueId>,
+    incompleteness: Incompleteness,
     message: &'static str,
 ) -> Vec<PipelineExpansion> {
     record_result_contract_incomplete(
@@ -10125,7 +10254,7 @@ fn open_result_contract_failure_use_expansions(
         cache,
         diagnostics,
         &value.file,
-        EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+        EffectDerivationCoverage::new(EffectCoverage::Open, incompleteness),
         message,
     );
     if !filter.accepts(
@@ -10198,12 +10327,13 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
     else {
         return Vec::new();
     };
-    let results = semantic.call_results_at_source(
+    let lookup = semantic.call_results_at_source_with_cause(
         &value.file,
         value.range,
         &value.site_id,
         &value.site_ast_id,
     );
+    let results = lookup.as_deref().unwrap_or_default();
     let result = results
         .iter()
         .find(|result| result.ordinal == contract.result_ordinal as usize);
@@ -10219,7 +10349,10 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             cache,
             diagnostics,
             &value.file,
-            EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+            EffectDerivationCoverage::new(
+                EffectCoverage::Open,
+                lookup.err().unwrap_or(Incompleteness::Content),
+            ),
             "failure-arm projection did not identify a result procedure",
         );
         return Vec::new();
@@ -10238,6 +10371,7 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             call_shapes.as_deref(),
             condition_result_ordinal,
             condition_value,
+            Incompleteness::Content,
             "failure-arm projection did not identify both contract results",
         );
     };
@@ -10253,24 +10387,29 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             call_shapes.as_deref(),
             condition_result_ordinal,
             condition_value,
+            Incompleteness::Content,
             "failure-arm projection found contract results in different procedures",
         );
     }
     let procedure = condition.handle.procedure();
-    let Ok(materialized) = semantic.materialized_outcome(&value.file) else {
-        return open_result_contract_failure_use_expansions(
-            analyzer,
-            cache,
-            diagnostics,
-            filter,
-            value,
-            procedure,
-            None,
-            call_shapes.as_deref(),
-            condition_result_ordinal,
-            Some(condition.value),
-            "failure-arm projection could not materialize semantic state",
-        );
+    let materialized = match semantic.materialized_outcome(&value.file) {
+        Ok(state) => state,
+        Err(err) => {
+            return open_result_contract_failure_use_expansions(
+                analyzer,
+                cache,
+                diagnostics,
+                filter,
+                value,
+                procedure,
+                None,
+                call_shapes.as_deref(),
+                condition_result_ordinal,
+                Some(condition.value),
+                err.cause(),
+                "failure-arm projection could not materialize semantic state",
+            );
+        }
     };
     let file_state = flow_state_cache.for_materialized_procedure(
         workspace,
@@ -10295,26 +10434,30 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             call_shapes.as_deref(),
             condition_result_ordinal,
             Some(condition.value),
+            projection_incompleteness(&file_state, None),
             "failure-arm projection could not derive flow state",
         );
     };
-    let Some(result_use_index) =
-        cache.result_use_index(semantic, &value.file, procedure, derivation)
-    else {
-        return open_result_contract_failure_use_expansions(
-            analyzer,
-            cache,
-            diagnostics,
-            filter,
-            value,
-            procedure,
-            Some(derivation),
-            call_shapes.as_deref(),
-            condition_result_ordinal,
-            Some(condition.value),
-            "failure-arm projection could not index structured result uses",
-        );
-    };
+    let result_use_index =
+        match cache.result_use_index(semantic, &value.file, procedure, derivation) {
+            Ok(index) => index,
+            Err(cause) => {
+                return open_result_contract_failure_use_expansions(
+                    analyzer,
+                    cache,
+                    diagnostics,
+                    filter,
+                    value,
+                    procedure,
+                    Some(derivation),
+                    call_shapes.as_deref(),
+                    condition_result_ordinal,
+                    Some(condition.value),
+                    Incompleteness::Operational(cause),
+                    "failure-arm projection could not index structured result uses",
+                );
+            }
+        };
     let semantic_model_overlay = value
         .modeled_target
         .as_ref()
@@ -10361,6 +10504,7 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             call_shapes.as_deref(),
             condition_result_ordinal,
             Some(condition.value),
+            projection_incompleteness(&file_state, Some(derivation)),
             "failure-arm projection did not establish an exact condition edge",
         );
     }
@@ -10497,7 +10641,10 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
             cache,
             diagnostics,
             &value.file,
-            EffectDerivationCoverage::new(EffectCoverage::Open, Incompleteness::Content),
+            EffectDerivationCoverage::new(
+                EffectCoverage::Open,
+                projection_incompleteness(&file_state, Some(derivation)),
+            ),
             "failure-arm value provenance remained open",
         );
     }
@@ -10505,6 +10652,7 @@ pub(super) fn result_contract_failure_use_expansions<'a>(
 }
 
 struct ResultContractSuccessGuards {
+    incompleteness: Incompleteness,
     edges: Vec<crate::analyzer::semantic::ControlEdgeHandle>,
     possible_edges: Vec<crate::analyzer::semantic::ControlEdgeHandle>,
     condition_candidate_success_edges: Vec<crate::analyzer::semantic::ControlEdgeHandle>,
@@ -10522,8 +10670,9 @@ struct ResultContractSuccessGuards {
 }
 
 impl ResultContractSuccessGuards {
-    fn unknown() -> Self {
+    fn unknown(incompleteness: Incompleteness) -> Self {
         Self {
+            incompleteness,
             edges: Vec::new(),
             possible_edges: Vec::new(),
             condition_candidate_success_edges: Vec::new(),
@@ -10573,31 +10722,36 @@ fn result_contract_success_guards<'a>(
     selected_callable: Option<&ModelSymbolRef>,
     contract: &CompiledResultContract,
 ) -> ResultContractSuccessGuards {
-    let results = semantic.call_results_at_source(file, range, site_id, site_ast_id);
+    let results =
+        match semantic.call_results_at_source_with_cause(file, range, site_id, site_ast_id) {
+            Ok(results) => results,
+            Err(cause) => return ResultContractSuccessGuards::unknown(cause),
+        };
     let Some(result) = results
         .iter()
         .find(|result| result.ordinal == contract.result_ordinal as usize)
     else {
-        return ResultContractSuccessGuards::unknown();
+        return ResultContractSuccessGuards::unknown(Incompleteness::Content);
     };
     let condition = if let Some(condition_result_ordinal) = contract.condition_result_ordinal {
         let Some(condition) = results
             .iter()
             .find(|result| result.ordinal == condition_result_ordinal as usize)
         else {
-            return ResultContractSuccessGuards::unknown();
+            return ResultContractSuccessGuards::unknown(Incompleteness::Content);
         };
         Some(condition)
     } else {
         None
     };
     if condition.is_some_and(|condition| result.handle != condition.handle) {
-        return ResultContractSuccessGuards::unknown();
+        return ResultContractSuccessGuards::unknown(Incompleteness::Content);
     }
 
     let procedure = result.handle.procedure();
-    let Ok(materialized) = semantic.materialized_outcome(file) else {
-        return ResultContractSuccessGuards::unknown();
+    let materialized = match semantic.materialized_outcome(file) {
+        Ok(state) => state,
+        Err(err) => return ResultContractSuccessGuards::unknown(err.cause()),
     };
     let file_state = flow_state_cache.for_materialized_procedure(
         workspace,
@@ -10611,12 +10765,14 @@ fn result_contract_success_guards<'a>(
         .iter()
         .find(|candidate| candidate.procedure == procedure.id())
     else {
-        return ResultContractSuccessGuards::unknown();
+        return ResultContractSuccessGuards::unknown(projection_incompleteness(&file_state, None));
     };
-    let Some(result_use_index) =
-        model_cache.result_use_index(semantic, file, procedure, derivation)
-    else {
-        return ResultContractSuccessGuards::unknown();
+    let result_use_index = match model_cache.result_use_index(semantic, file, procedure, derivation)
+    {
+        Ok(index) => index,
+        Err(cause) => {
+            return ResultContractSuccessGuards::unknown(Incompleteness::Operational(cause));
+        }
     };
     let semantic_model_overlay = modeled_target
         .filter(|target| target.language == "go")
@@ -10636,7 +10792,7 @@ fn result_contract_success_guards<'a>(
         &model_cache.go_binding_types,
         cancellation,
     );
-    result_contract_success_guards_for_values(
+    let mut guards = result_contract_success_guards_for_values(
         semantic,
         procedure,
         derivation,
@@ -10646,7 +10802,9 @@ fn result_contract_success_guards<'a>(
         contract,
         None,
         assignment_conversion_proof,
-    )
+    );
+    guards.incompleteness = projection_incompleteness(&file_state, Some(derivation));
+    guards
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10757,6 +10915,7 @@ fn result_contract_success_guards_for_values(
     possible_edges.sort_unstable_by_key(|edge| edge.id());
     possible_edges.dedup_by_key(|edge| edge.id());
     ResultContractSuccessGuards {
+        incompleteness: Incompleteness::Content,
         edges,
         possible_edges,
         condition_candidate_success_edges,
@@ -11103,6 +11262,7 @@ fn result_success_guard_subject(
 }
 
 struct ResultContractUseValidation {
+    incompleteness: Incompleteness,
     use_count: usize,
     unguarded_use_count: Option<usize>,
     status: &'static str,
@@ -11118,6 +11278,13 @@ struct ValidatedResultUse {
 }
 
 impl ResultContractUseValidation {
+    fn unavailable(incompleteness: Incompleteness) -> Self {
+        Self {
+            incompleteness,
+            ..Self::unknown(0)
+        }
+    }
+
     fn known(use_count: usize, unguarded_use_count: usize) -> Self {
         Self {
             use_count,
@@ -11130,6 +11297,7 @@ impl ResultContractUseValidation {
                 "violated"
             },
             coverage: EffectCoverage::Exhaustive,
+            incompleteness: Incompleteness::Content,
             uses: Vec::new(),
         }
     }
@@ -11140,6 +11308,7 @@ impl ResultContractUseValidation {
             unguarded_use_count: None,
             status: "unknown",
             coverage: EffectCoverage::Open,
+            incompleteness: Incompleteness::Content,
             uses: Vec::new(),
         }
     }
@@ -11152,6 +11321,7 @@ impl ResultContractUseValidation {
             unguarded_use_count: Some(unguarded_use_count),
             status: "violated",
             coverage: EffectCoverage::Open,
+            incompleteness: Incompleteness::Content,
             uses: Vec::new(),
         }
     }
@@ -13561,7 +13731,11 @@ fn validate_result_contract_uses<'a>(
     acquisition_coverage: EffectCoverage,
     projected_success_guard_edges: &[crate::analyzer::semantic::ControlEdgeLocator],
 ) -> ResultContractUseValidation {
-    let results = semantic.call_results_at_source(file, range, site_id, site_ast_id);
+    let results =
+        match semantic.call_results_at_source_with_cause(file, range, site_id, site_ast_id) {
+            Ok(results) => results,
+            Err(cause) => return ResultContractUseValidation::unavailable(cause),
+        };
     let Some(result) = results
         .iter()
         .find(|result| result.ordinal == contract.result_ordinal as usize)
@@ -13592,8 +13766,9 @@ fn validate_result_contract_uses<'a>(
     else {
         return ResultContractUseValidation::unknown(0);
     };
-    let Ok(materialized) = semantic.materialized_outcome(file) else {
-        return ResultContractUseValidation::unknown(0);
+    let materialized = match semantic.materialized_outcome(file) {
+        Ok(state) => state,
+        Err(err) => return ResultContractUseValidation::unavailable(err.cause()),
     };
     // Every ordinary result-use proof is intraprocedural. Derive the parent
     // procedure first and pay for the complete file only if this exact result
@@ -13613,13 +13788,19 @@ fn validate_result_contract_uses<'a>(
         .iter()
         .find(|candidate| candidate.procedure == procedure.id())
     else {
-        return ResultContractUseValidation::unknown(0);
+        return ResultContractUseValidation::unavailable(projection_incompleteness(
+            &procedure_state,
+            None,
+        ));
     };
-    let Some(result_use_index) =
-        model_cache.result_use_index(semantic, file, procedure, derivation)
-    else {
-        return ResultContractUseValidation::unknown(0);
+    let result_use_index = match model_cache.result_use_index(semantic, file, procedure, derivation)
+    {
+        Ok(index) => index,
+        Err(cause) => {
+            return ResultContractUseValidation::unavailable(Incompleteness::Operational(cause));
+        }
     };
+    let mut incompleteness = projection_incompleteness(&procedure_state, Some(derivation));
     let semantic_model_overlay = modeled_target
         .filter(|target| target.language == "go")
         .and_then(|_| semantic.semantic_model_overlay());
@@ -14290,20 +14471,25 @@ fn validate_result_contract_uses<'a>(
                 cancellation,
             )
         });
-        let Some(child_derivation) = file_state
+        let child_derivation = file_state
             .procedures
             .iter()
-            .find(|candidate| candidate.procedure == capture.target)
-        else {
+            .find(|candidate| candidate.procedure == capture.target);
+        incompleteness =
+            incompleteness.combine(projection_incompleteness(file_state, child_derivation));
+        let Some(child_derivation) = child_derivation else {
             capture_use_enumeration_open = true;
             continue;
         };
-        let Some(child_use_index) =
-            model_cache.result_use_index(semantic, file, &child_handle, child_derivation)
-        else {
-            capture_use_enumeration_open = true;
-            continue;
-        };
+        let child_use_index =
+            match model_cache.result_use_index(semantic, file, &child_handle, child_derivation) {
+                Ok(index) => index,
+                Err(cause) => {
+                    incompleteness = incompleteness.combine(Incompleteness::Operational(cause));
+                    capture_use_enumeration_open = true;
+                    continue;
+                }
+            };
         let captured_reads = child_derivation
             .events
             .iter()
@@ -14546,11 +14732,14 @@ fn validate_result_contract_uses<'a>(
         &result_relevant_values.iter().copied().collect::<Vec<_>>(),
     );
     let observed_use_count = use_guard_points.len();
+    let finish = |mut validation: ResultContractUseValidation,
+                  verdicts: &[ResultUseGuardVerdict]| {
+        validation.incompleteness = incompleteness;
+        attach_observed_result_uses(validation, &observed_uses, &required_uses, verdicts)
+    };
     if !guard_projection_matches {
-        return attach_observed_result_uses(
+        return finish(
             ResultContractUseValidation::unknown(observed_use_count),
-            &observed_uses,
-            &required_uses,
             &vec![ResultUseGuardVerdict::Unknown; required_uses.len()],
         );
     }
@@ -14576,6 +14765,7 @@ fn validate_result_contract_uses<'a>(
         || !result_observations_complete;
     let observed_guard_classification_open = use_guard_classification_open.iter().any(|open| *open);
     let ResultContractSuccessGuards {
+        incompleteness: _,
         edges: success_guard_edges,
         possible_edges: _,
         condition_candidate_success_edges,
@@ -14645,7 +14835,7 @@ fn validate_result_contract_uses<'a>(
                 }
             })
             .collect::<Vec<_>>();
-        return attach_observed_result_uses(validation, &observed_uses, &required_uses, &verdicts);
+        return finish(validation, &verdicts);
     }
     if use_guard_points.is_empty() {
         let validation = if observation_enumeration_open || observed_guard_classification_open {
@@ -14653,7 +14843,7 @@ fn validate_result_contract_uses<'a>(
         } else {
             ResultContractUseValidation::known(0, 0)
         };
-        return attach_observed_result_uses(validation, &observed_uses, &required_uses, &[]);
+        return finish(validation, &[]);
     }
 
     // A direct guard that already protects every use is a complete proof. Do
@@ -14694,7 +14884,7 @@ fn validate_result_contract_uses<'a>(
                 }
             })
             .collect::<Vec<_>>();
-        return attach_observed_result_uses(validation, &observed_uses, &required_uses, &verdicts);
+        return finish(validation, &verdicts);
     }
 
     let normal_return_calls = if condition_identity_open || condition_discarded {
@@ -14761,7 +14951,7 @@ fn validate_result_contract_uses<'a>(
                 }
             })
             .collect::<Vec<_>>();
-        return attach_observed_result_uses(validation, &observed_uses, &required_uses, &verdicts);
+        return finish(validation, &verdicts);
     }
     if success_guard_edges.is_empty()
         && normal_return_calls.is_empty()
@@ -14795,12 +14985,7 @@ fn validate_result_contract_uses<'a>(
                     }
                 })
                 .collect::<Vec<_>>();
-            return attach_observed_result_uses(
-                validation,
-                &observed_uses,
-                &required_uses,
-                &verdicts,
-            );
+            return finish(validation, &verdicts);
         }
         let unguarded = use_precedes_guard_subject_reads
             .iter()
@@ -14827,20 +15012,13 @@ fn validate_result_contract_uses<'a>(
             } else {
                 ResultContractUseValidation::violated_open(use_guard_points.len(), unguarded)
             };
-            return attach_observed_result_uses(
-                validation,
-                &observed_uses,
-                &required_uses,
-                &verdicts,
-            );
+            return finish(validation, &verdicts);
         }
         // Preserve candidate-local uncertainty on the row. The caller also
         // lowers run completion because a later relational filter can remove
         // this row and otherwise turn an unproved negative into a clean run.
-        return attach_observed_result_uses(
+        return finish(
             ResultContractUseValidation::unknown(use_guard_points.len()),
-            &observed_uses,
-            &required_uses,
             &vec![ResultUseGuardVerdict::Unknown; required_uses.len()],
         );
     }
@@ -14940,7 +15118,7 @@ fn validate_result_contract_uses<'a>(
         } else {
             ResultContractUseValidation::known(use_guard_points.len(), unguarded)
         };
-    attach_observed_result_uses(validation, &observed_uses, &required_uses, &guard_verdicts)
+    finish(validation, &guard_verdicts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16411,6 +16589,7 @@ struct SiteArm {
 
 /// The context-free walk of one procedure body.
 struct WalkedProcedure {
+    body_certainty: EffectCertainty,
     unit: EffectUnitKey,
     depth: usize,
     /// The one semantic procedure every matching call context of the body
@@ -16696,6 +16875,31 @@ impl EffectGraphBuilder {
             None
         };
 
+        // The native implementation is unmodeled. Keep written body sites
+        // as possible evidence because annotation resolution is conservative.
+        let native_candidate = crate::analyzer::common::language_for_file(&file) == Language::Scala
+            && inputs
+                .cache
+                .scala_native_methods(analyzer, &file, facts.source())
+                .is_none_or(|methods| {
+                    procedure_body_span.as_ref().map_or_else(
+                        || {
+                            body_spans
+                                .iter()
+                                .any(|span| methods.may_be_native((span.start_byte, span.end_byte)))
+                        },
+                        |span| methods.may_be_native((span.start, span.end)),
+                    )
+                });
+        let body_certainty = if native_candidate {
+            self.graph.procedures[node]
+                .local_gaps
+                .push(EffectReason::CalleeUnmodeled);
+            EffectCertainty::Possible
+        } else {
+            EffectCertainty::Definite
+        };
+
         let mut call_nodes = facts
             .nodes()
             .iter()
@@ -16733,6 +16937,7 @@ impl EffectGraphBuilder {
         )
         .is_some_and(|support| support.honors_receiver_hypotheses());
         let mut walked = WalkedProcedure {
+            body_certainty,
             unit: unit_key.clone(),
             depth,
             procedure: None,
@@ -16819,7 +17024,7 @@ impl EffectGraphBuilder {
                                 caller: node,
                                 callee,
                                 site_id: site.site_id.clone(),
-                                certainty: arm.certainty,
+                                certainty: arm.certainty.meet(body_certainty),
                                 execution_timing: arm.execution_timing,
                             });
                         }
@@ -16847,7 +17052,7 @@ impl EffectGraphBuilder {
                         caller: node,
                         callee,
                         site_id: site.site_id.clone(),
-                        certainty: arm.certainty,
+                        certainty: arm.certainty.meet(body_certainty),
                         execution_timing: arm.execution_timing,
                     });
                 }
@@ -17191,7 +17396,11 @@ impl EffectGraphBuilder {
         let procedure = self.walked[walked_index].procedure.clone();
         let diagnostics_start = inputs.diagnostics.len();
         let mut gap_evidence = GapEvidence::default();
+        let body_certainty = self.walked[walked_index].body_certainty;
         let mut gaps = Vec::new();
+        if body_certainty == EffectCertainty::Possible {
+            gaps.push(EffectReason::CalleeUnmodeled);
+        }
         let mut kept_sites = Vec::new();
         for site_index in 0..self.walked[walked_index].sites.len() {
             let site = &self.walked[walked_index].sites[site_index];
@@ -17293,7 +17502,7 @@ impl EffectGraphBuilder {
                         caller: node,
                         callee: target,
                         site_id: site_id.clone(),
-                        certainty: arm.certainty,
+                        certainty: arm.certainty.meet(body_certainty),
                         execution_timing: arm.execution_timing,
                     });
                 }
@@ -17306,7 +17515,7 @@ impl EffectGraphBuilder {
                         caller: node,
                         callee,
                         site_id: site_id.clone(),
-                        certainty: arm.certainty,
+                        certainty: arm.certainty.meet(body_certainty),
                         execution_timing: arm.execution_timing,
                     });
                 }
@@ -20299,6 +20508,90 @@ func inspect(input *item) (result int) {
             None,
             "candidate-local uncertainty keeps the exact operation open"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23691: a refused call-result lookup became a file-local content gap in the guard projection"
+    )]
+    fn result_contract_source_call_stop_is_operational() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", "package main\nfunc target() (int, error) { return 1, nil }\nfunc f() { _, _ = target() }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("main.go");
+        let shape = test_result_contract_shape(&workspace, &file, "target");
+        let site = &shape.report.outcome;
+        crate::structural::search::tests::ensure_test_semantic_ir(&workspace);
+        for (max_retained_bytes, code, cause) in [
+            (
+                1,
+                CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+                DerivationExecutionCause::Budget,
+            ),
+            (
+                CodeQuerySemanticLimits::default().max_retained_bytes,
+                CodeQueryDiagnosticCode::Cancelled,
+                DerivationExecutionCause::Cancelled,
+            ),
+        ] {
+            let token = CancellationToken::default();
+            let mut semantic = SemanticQueryContext::new(
+                &workspace,
+                Some(&token),
+                CodeQuerySemanticLimits {
+                    max_retained_bytes,
+                    ..Default::default()
+                },
+            );
+            if cause == DerivationExecutionCause::Cancelled {
+                // Cancel between materialization and source-call index construction.
+                assert!(
+                    semantic
+                        .materialized_outcome(&file)
+                        .expect("artifact")
+                        .available_value()
+                        .is_some()
+                );
+                token.cancel();
+            }
+            let mut cache = EffectTraversalCache::default();
+            let guards = result_contract_success_guards(
+                workspace.analyzer(),
+                &workspace,
+                &mut semantic,
+                &mut cache,
+                &mut FlowStateTraversalCache::default(),
+                Some(&token),
+                &file,
+                site.range,
+                &site.site_id,
+                &site.site_ast_id,
+                None,
+                None,
+                &bound_contract(false).contract,
+            );
+            let expected = Incompleteness::Operational(cause);
+            assert!(
+                semantic
+                    .take_diagnostics()
+                    .iter()
+                    .any(|d| d.code == code && d.incompleteness == expected)
+            );
+            let mut diagnostics = Vec::new();
+            record_result_contract_guard_coverage(
+                workspace.analyzer(),
+                &mut cache,
+                &mut diagnostics,
+                &file,
+                EffectDerivationCoverage::new(guards.coverage, guards.incompleteness),
+            );
+            let [guard] = diagnostics.as_slice() else {
+                panic!("{diagnostics:#?}")
+            };
+            assert_eq!(guard.incompleteness, expected);
+            assert_eq!(guard.origin_paths, DiagnosticOriginPaths::Global);
+        }
     }
 
     fn bound_contract(fresh_allocation: bool) -> BoundResultContract {

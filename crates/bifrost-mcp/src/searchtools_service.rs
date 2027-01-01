@@ -677,6 +677,9 @@ mod workspace_semantic_model_configuration_tests {
     /// Bootstrap registration is process-wide. Run `test_name` again in a child
     /// process so its provider cannot collide with the recording provider of
     /// release_coverage_tests, including when libtest runs both in one process.
+    /// Tests that install an `IsolatedIgnoreHome` also run here: it swaps the
+    /// process-wide `HOME` and Git config variables, which sibling tests read
+    /// without its lock when they capture ignore-input receipts (#20217).
     /// Returns true in the parent, which has then already checked the child.
     fn rerun_in_isolated_bootstrap_child(test_name: &str) -> bool {
         const CHILD: &str = "BIFROST_TEST_ISOLATED_BOOTSTRAP_CHILD";
@@ -1503,6 +1506,12 @@ mod workspace_semantic_model_configuration_tests {
         "#13500: a fallback model locator kept its old binding when its file gained the declaration"
     )]
     fn fallback_model_locator_rebinds_persisted_go_policy_products() {
+        // The persisted unit products below include semantic work, and the
+        // call-dispatch outcome cache drops its retained bytes when the
+        // process-wide input epoch moves during a batch. Sibling tests
+        // publish models in the same libtest process, so pin this thread's
+        // epoch to keep the incremental and cold work comparable (#23331).
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::packs_document::{
             activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
         };
@@ -2397,6 +2406,11 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn semantic_model_update_without_activation_context_is_pending() {
+        if rerun_in_isolated_bootstrap_child(
+            "semantic_model_update_without_activation_context_is_pending",
+        ) {
+            return;
+        }
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         use crate::analyzer::semantic_model::SemanticModelOverlayRead;
         let (temp, analyzer) = workspace(WORKSPACE_PACK);
@@ -6526,6 +6540,11 @@ mod workspace_semantic_model_configuration_tests {
     /// retained snapshot is republished instead of acquired again.
     #[test]
     fn unrecorded_incompleteness_rediscovers_and_republishes_an_equal_activation() {
+        if rerun_in_isolated_bootstrap_child(
+            "unrecorded_incompleteness_rediscovers_and_republishes_an_equal_activation",
+        ) {
+            return;
+        }
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
         let (_temp, analyzer) = cargo_workspace(Some("[toolchain]\nchannel = \"0.0.1\"\n"));
@@ -6831,6 +6850,11 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn packs_document_activates_for_a_bound_workspace_without_environment_configuration() {
+        if rerun_in_isolated_bootstrap_child(
+            "packs_document_activates_for_a_bound_workspace_without_environment_configuration",
+        ) {
+            return;
+        }
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("src")).unwrap();
@@ -6901,6 +6925,11 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn workspace_pack_registration_is_deterministic_and_reports_workspace_provenance() {
+        if rerun_in_isolated_bootstrap_child(
+            "workspace_pack_registration_is_deterministic_and_reports_workspace_provenance",
+        ) {
+            return;
+        }
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (first_root, first) = workspace(WORKSPACE_PACK);
         complete_initial_activation(
@@ -7130,6 +7159,11 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn invalid_workspace_pack_stops_activation_with_the_source_path() {
+        if rerun_in_isolated_bootstrap_child(
+            "invalid_workspace_pack_stops_activation_with_the_source_path",
+        ) {
+            return;
+        }
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (root, analyzer) = workspace("{}");
         let transaction = analyzer.begin_semantic_model_activation_at_revision(
@@ -7621,15 +7655,19 @@ impl SearchToolsServiceError {
     /// A semantic read on a view that cannot write resolution (a read-only
     /// or hosted resident view) found analyzed files without it. The request
     /// fails closed rather than answering from missing rows.
-    pub(crate) fn resolution_not_prepared(missing_count: usize) -> Self {
+    pub(crate) fn resolution_not_prepared(
+        missing_count: usize,
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
+    ) -> Self {
         Self {
             code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
-            message: "resolution is not prepared for this snapshot".to_owned(),
+            message: cause.snapshot_message(),
             workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
                 reason: "resolution_not_prepared",
                 retryable: Some(false),
                 phase: format!(
-                    "resolution is not prepared for this snapshot ({missing_count} files missing)"
+                    "resolution is not prepared for this snapshot ({missing_count} files missing){}",
+                    cause.message_suffix()
                 ),
                 retiring_workspaces: Vec::new(),
             })),
@@ -7732,6 +7770,65 @@ impl SearchToolsServiceError {
             retryable_stale_generation: false,
             query_path_normalization: false,
             refills_on_retry: false,
+        }
+    }
+
+    fn request_cancelled(operation: &str, cancellation: Option<&CancellationToken>) -> Self {
+        if cancellation.is_some_and(CancellationToken::is_timed_out) {
+            Self::deadline_exceeded(format!("{operation} exceeded its request-wide time budget"))
+        } else {
+            Self::internal(format!("{operation} was cancelled"))
+        }
+    }
+
+    fn preparation_cancelled(
+        message: impl Into<String>,
+        build: &CancellationToken,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        // Retirement stops the shared build independently of the waiter's deadline.
+        if !build.is_cancelled() && cancellation.is_some_and(CancellationToken::is_timed_out) {
+            Self::deadline_exceeded(message)
+        } else {
+            Self::internal(message)
+        }
+    }
+
+    fn from_flow_query(
+        error: crate::flow_query::FlowQueryError,
+        build: &CancellationToken,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        use crate::flow_query::FlowQueryError;
+        match error {
+            FlowQueryError::Invalid(message) => Self::invalid_params(message),
+            FlowQueryError::Internal(message) => Self::internal(message),
+            FlowQueryError::ResolutionCancelled => Self::preparation_cancelled(
+                "resolution preparation was cancelled",
+                build,
+                cancellation,
+            ),
+            FlowQueryError::SemanticIrCancelled => Self::preparation_cancelled(
+                "semantic IR preparation was cancelled",
+                build,
+                cancellation,
+            ),
+            FlowQueryError::PresentationRefused(cause) => {
+                Self::internal(format!("flow_query result presentation refused: {cause:?}"))
+            }
+            FlowQueryError::SemanticIrStillPreparing { completed, total } => {
+                Self::semantic_ir_still_preparing(completed, total)
+            }
+            FlowQueryError::SemanticIrNotPrepared { missing_count } => {
+                Self::semantic_ir_not_prepared(missing_count)
+            }
+            FlowQueryError::ResolutionStillPreparing { completed, total } => {
+                Self::resolution_still_preparing(completed, total)
+            }
+            FlowQueryError::ResolutionNotPrepared {
+                cause,
+                missing_count,
+            } => Self::resolution_not_prepared(missing_count, cause),
         }
     }
 
@@ -10410,7 +10507,6 @@ pub(crate) fn tool_requires_rust_resolution(name: &str) -> bool {
             | "get_symbol_sources"
             | "get_summaries"
             | "list_symbols"
-            | "list_function_sources"
             | "get_symbols"
             | "get_all_declarations"
             | "get_file_outline"
@@ -10735,7 +10831,11 @@ fn explain_policy_inputs_from(
 /// run does not carry -- is an invalid-parameter error carrying the library's
 /// own message, so an agent reads one stated condition rather than a stack of
 /// wrappers.
-fn explain_error_to_service_error(error: ExplainError) -> SearchToolsServiceError {
+fn explain_error_to_service_error(
+    error: ExplainError,
+    build: &CancellationToken,
+    cancellation: Option<&CancellationToken>,
+) -> SearchToolsServiceError {
     match error {
         ExplainError::Store(cause) => store_failure_to_service_error("explain_policy", &cause),
         ExplainError::StaleWorkspaceGeneration { requested, current } => SearchToolsServiceError {
@@ -10756,12 +10856,15 @@ fn explain_error_to_service_error(error: ExplainError) -> SearchToolsServiceErro
         ExplainError::ResolutionStillPreparing { completed, total } => {
             SearchToolsServiceError::resolution_still_preparing(completed, total)
         }
-        ExplainError::ResolutionNotPrepared { missing_count } => {
-            SearchToolsServiceError::resolution_not_prepared(missing_count)
-        }
-        ExplainError::ResolutionCancelled => {
-            SearchToolsServiceError::internal("resolution preparation was cancelled")
-        }
+        ExplainError::ResolutionNotPrepared {
+            cause,
+            missing_count,
+        } => SearchToolsServiceError::resolution_not_prepared(missing_count, cause),
+        ExplainError::ResolutionCancelled => SearchToolsServiceError::preparation_cancelled(
+            "resolution preparation was cancelled",
+            build,
+            cancellation,
+        ),
         _ => SearchToolsServiceError::invalid_params(format!(
             "explain_policy could not answer: {error}"
         )),
@@ -10787,7 +10890,10 @@ mod explain_policy_tests {
         use brokk_bifrost_core::analyzer::store_error::{StoreError, StoreErrorKind};
         let mut busy = StoreError::new("busy");
         busy.kind = StoreErrorKind::Busy;
-        let actual = explain_error_to_service_error(ExplainError::Store(busy));
+        let build = CancellationToken::new();
+        let classify =
+            |cause| explain_error_to_service_error(ExplainError::Store(cause), &build, None);
+        let actual = classify(busy);
         assert_eq!(
             actual.code,
             SearchToolsServiceErrorCode::WorkspaceUnavailable
@@ -10795,14 +10901,11 @@ mod explain_policy_tests {
         let incomplete = actual.workspace_incomplete.expect("typed refusal");
         assert_eq!(incomplete.reason, "busy");
         assert_eq!(incomplete.retryable, Some(true));
-        let actual = explain_error_to_service_error(ExplainError::Store(
-            StoreError::stale_generation("stale"),
-        ));
+        let actual = classify(StoreError::stale_generation("stale"));
         assert_eq!(actual.code, SearchToolsServiceErrorCode::Internal);
         assert!(actual.retryable_stale_generation);
         assert!(actual.workspace_incomplete.is_none());
-        let actual =
-            explain_error_to_service_error(ExplainError::Store(StoreError::new("corrupt")));
+        let actual = classify(StoreError::new("corrupt"));
         assert_eq!(actual.code, SearchToolsServiceErrorCode::Internal);
         assert!(actual.workspace_incomplete.is_none());
     }
@@ -17513,9 +17616,10 @@ impl SearchToolsService {
             let params = Self::decode_tool_params(arguments)?;
             let result = report_secret_like_code(&root, params);
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(SearchToolsServiceError::internal(format!(
-                    "{name} was cancelled or exceeded its request-wide time budget"
-                )));
+                return Err(SearchToolsServiceError::request_cancelled(
+                    "report_secret_like_code",
+                    cancellation,
+                ));
             }
             return Self::structured_only(result);
         }
@@ -17780,8 +17884,9 @@ impl SearchToolsService {
                         | "file_graph"
                 ) && cancellation.is_some_and(CancellationToken::is_cancelled)
                 {
-                    return Err(SearchToolsServiceError::internal(
-                        "analyzer request was cancelled or exceeded its request-wide time budget",
+                    return Err(SearchToolsServiceError::request_cancelled(
+                        "analyzer request",
+                        cancellation,
                     ));
                 }
                 let arguments = arguments.clone();
@@ -18272,15 +18377,17 @@ impl SearchToolsService {
             } else {
                 result
             };
-        let preserve_error = result.as_ref().err().is_some_and(|error| {
-            error.workspace_incomplete.is_some()
-                || matches!(
-                    error.code,
-                    SearchToolsServiceErrorCode::InvalidParams
-                        | SearchToolsServiceErrorCode::DeadlineExceeded
-                )
-        });
-        let result = if !preserve_error
+        let result = Self::check_dispatch_result(name, result, cancellation);
+        request.finish(name, result)
+    }
+
+    fn check_dispatch_result(
+        name: &str,
+        result: Result<ToolOutput, SearchToolsServiceError>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ToolOutput, SearchToolsServiceError> {
+        // A late cancellation can stop publication, but cannot explain a handler error.
+        if result.is_ok()
             && cancellation.is_some_and(CancellationToken::is_cancelled)
             && !matches!(
                 name,
@@ -18289,14 +18396,15 @@ impl SearchToolsService {
                     | "scan_usages_by_reference"
                     | "scan_usages_by_location"
                     | "file_graph"
-            ) {
-            Err(SearchToolsServiceError::internal(format!(
-                "{name} was cancelled or exceeded its request-wide time budget"
-            )))
+            )
+        {
+            Err(SearchToolsServiceError::request_cancelled(
+                name,
+                cancellation,
+            ))
         } else {
             result
-        };
-        request.finish(name, result)
+        }
     }
 
     pub fn query_code_result(
@@ -20575,8 +20683,9 @@ impl SearchToolsService {
             // The wait for the write lock can outlive the caller: stop before
             // any watcher drain, rebuild, publish or warm.
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return Err(SearchToolsServiceError::internal(
-                    "update_paths was cancelled",
+                return Err(SearchToolsServiceError::request_cancelled(
+                    "update_paths",
+                    cancellation,
                 ));
             }
             let root = session.snapshot.analyzer().project().root().to_path_buf();
@@ -20663,8 +20772,9 @@ impl SearchToolsService {
                     Arc::clone(&request_context),
                 );
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(SearchToolsServiceError::internal(
-                        "update_paths was cancelled",
+                    return Err(SearchToolsServiceError::request_cancelled(
+                        "update_paths",
+                        cancellation,
                     ));
                 }
                 let result = Self::structured_only(UpdatePathsResult { applied_paths });
@@ -20854,7 +20964,7 @@ impl SearchToolsService {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     return Err(session.abort_publication(
                         fence,
-                        SearchToolsServiceError::internal("update_paths was cancelled"),
+                        SearchToolsServiceError::request_cancelled("update_paths", cancellation),
                     ));
                 }
                 session.publish_speculative_with_fence(snapshot, None, fence)?;
@@ -21178,7 +21288,7 @@ impl SearchToolsService {
                 SearchToolsServiceError::revision_refused("git_error", false, msg)
             }
             gitblob::CheckoutRefusal::Cancelled => {
-                SearchToolsServiceError::internal("update_to_revision was cancelled")
+                SearchToolsServiceError::request_cancelled("update_to_revision", cancellation)
             }
         };
         let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
@@ -21694,7 +21804,10 @@ impl SearchToolsService {
                     return Err(discard_and_err(
                         &mut fence_guard,
                         session,
-                        SearchToolsServiceError::internal("update_to_revision was cancelled"),
+                        SearchToolsServiceError::request_cancelled(
+                            "update_to_revision",
+                            cancellation,
+                        ),
                     ));
                 }
 
@@ -21871,7 +21984,10 @@ impl SearchToolsService {
                     return Err(discard_and_err(
                         &mut fence_guard,
                         session,
-                        SearchToolsServiceError::internal("update_to_revision was cancelled"),
+                        SearchToolsServiceError::request_cancelled(
+                            "update_to_revision",
+                            cancellation,
+                        ),
                     ));
                 }
 
@@ -23159,9 +23275,10 @@ impl SearchToolsService {
                 SearchToolsServiceError::resolution_still_preparing(completed, total),
             )),
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                cause,
                 missing_count,
             }) => Err(WorkspaceResolutionError::Other(
-                SearchToolsServiceError::resolution_not_prepared(missing_count),
+                SearchToolsServiceError::resolution_not_prepared(missing_count, cause),
             )),
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
                 let message = format!("{operation} resolution preparation was cancelled");
@@ -23331,7 +23448,7 @@ impl SearchToolsService {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(session.abort_publication(
                 fence,
-                SearchToolsServiceError::internal("workspace refresh was cancelled"),
+                SearchToolsServiceError::request_cancelled("workspace refresh", cancellation),
             ));
         }
         drop(_candidate_reads);
@@ -23572,8 +23689,9 @@ impl SearchToolsService {
                 let _candidate_scope = fence.as_ref().map(|guard| guard.enter_read_scope());
                 (|| {
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(SearchToolsServiceError::internal(
-                            "workspace publication was cancelled",
+                        return Err(SearchToolsServiceError::request_cancelled(
+                            "workspace publication",
+                            cancellation,
                         ));
                     }
                     session.require_candidate_source_health(snapshot.workspace())?;
@@ -23587,8 +23705,9 @@ impl SearchToolsService {
                         )?;
                     }
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(SearchToolsServiceError::internal(
-                            "workspace publication was cancelled",
+                        return Err(SearchToolsServiceError::request_cancelled(
+                            "workspace publication",
+                            cancellation,
                         ));
                     }
                     Ok(refresh_packs)
@@ -24313,32 +24432,8 @@ impl SearchToolsService {
                 Some(&build_cancellation),
                 cancellation.unwrap_or(&uncancelled),
             )
-            .map_err(|error| match error {
-                crate::flow_query::FlowQueryError::Invalid(message) => {
-                    SearchToolsServiceError::invalid_params(message)
-                }
-                crate::flow_query::FlowQueryError::Internal(message) => {
-                    SearchToolsServiceError::internal(message)
-                }
-                crate::flow_query::FlowQueryError::PresentationRefused(cause) => {
-                    SearchToolsServiceError::internal(format!(
-                        "flow_query result presentation refused: {cause:?}"
-                    ))
-                }
-                crate::flow_query::FlowQueryError::SemanticIrStillPreparing {
-                    completed,
-                    total,
-                } => SearchToolsServiceError::semantic_ir_still_preparing(completed, total),
-                crate::flow_query::FlowQueryError::SemanticIrNotPrepared { missing_count } => {
-                    SearchToolsServiceError::semantic_ir_not_prepared(missing_count)
-                }
-                crate::flow_query::FlowQueryError::ResolutionStillPreparing {
-                    completed,
-                    total,
-                } => SearchToolsServiceError::resolution_still_preparing(completed, total),
-                crate::flow_query::FlowQueryError::ResolutionNotPrepared { missing_count } => {
-                    SearchToolsServiceError::resolution_not_prepared(missing_count)
-                }
+            .map_err(|error| {
+                SearchToolsServiceError::from_flow_query(error, &build_cancellation, cancellation)
             })?;
             Self::structured_only(answer)
         })();
@@ -24390,7 +24485,10 @@ impl SearchToolsService {
                 // The explanation host constructs a bounded timeout without reading resolution.
             }
             let root = snapshot.enter().analyzer().project().root().to_path_buf();
-            let explain_build_cancellation = snapshot.build_cancellation().clone();
+            let explain_build_cancellation = snapshot.build_cancellation();
+            let classify = |error| {
+                explain_error_to_service_error(error, explain_build_cancellation, cancellation)
+            };
             let result = (|| {
                 // One generation: the session's activation and the analyzer
                 // publication of this same query snapshot.
@@ -24403,7 +24501,7 @@ impl SearchToolsService {
                             read
                         }
                         crate::analyzer::semantic_model::SemanticModelInput::ModelFree => {
-                            return Err(explain_error_to_service_error(ExplainError::ModelFree));
+                            return Err(classify(ExplainError::ModelFree));
                         }
                     };
                 let _scope = profiling::scope("explain_policy.explain_policy_inputs");
@@ -24419,12 +24517,12 @@ impl SearchToolsService {
                                     Some(&snapshot),
                                     Some(semantic_models),
                                     Some(&self.flow_state),
-                                    Some(&explain_build_cancellation),
+                                    Some(explain_build_cancellation),
                                     cancellation,
                                     &ExplanationLimits::default(),
                                     &self.retention_budget,
                                 )
-                                .map_err(explain_error_to_service_error)?,
+                                .map_err(classify)?,
                             ),
                         }
                     }
@@ -24439,12 +24537,12 @@ impl SearchToolsService {
                                     Some(&snapshot),
                                     Some(semantic_models),
                                     Some(&self.flow_state),
-                                    Some(&explain_build_cancellation),
+                                    Some(explain_build_cancellation),
                                     cancellation,
                                     limits,
                                     &self.retention_budget,
                                 )
-                                .map_err(explain_error_to_service_error)?,
+                                .map_err(classify)?,
                             ),
                         }
                     }
@@ -24819,7 +24917,7 @@ impl SearchToolsService {
                 hook(&snapshot);
             }
         });
-        let build_cancellation = snapshot.build_cancellation().clone();
+        let build_cancellation = snapshot.build_cancellation();
         let result = (|| {
             let snapshot = snapshot.enter();
             let _scope = profiling::scope("run_policy.evaluate_policy_inputs");
@@ -24829,7 +24927,7 @@ impl SearchToolsService {
             let policy_service = scoped_service.as_ref().unwrap_or(self);
             let runtime =
                 CodeIntelligenceRuntime::new(&snapshot, &policy_service.flow_state, cancellation)
-                    .with_semantic_ir_build_cancellation(build_cancellation);
+                    .with_semantic_ir_build_cancellation(build_cancellation.clone());
             // The head evaluation is the other long stretch of a policy
             // request: name it so a budgeted host reports the phase that spent
             // the budget rather than the tool (issue #3170).
@@ -24868,11 +24966,14 @@ impl SearchToolsService {
                         total,
                     } => SearchToolsServiceError::resolution_still_preparing(completed, total),
                     crate::policy::PolicyCoordinatorErrorKind::ResolutionNotPrepared {
+                        cause,
                         missing_count,
-                    } => SearchToolsServiceError::resolution_not_prepared(missing_count),
+                    } => SearchToolsServiceError::resolution_not_prepared(missing_count, cause),
                     crate::policy::PolicyCoordinatorErrorKind::ResolutionCancelled => {
-                        SearchToolsServiceError::internal(
+                        SearchToolsServiceError::preparation_cancelled(
                             "policy resolution preparation was cancelled",
+                            build_cancellation,
+                            cancellation,
                         )
                     }
                     _ => SearchToolsServiceError::internal(format!(
@@ -25858,9 +25959,11 @@ fn install_hosted_resolution(
             completed, total,
         )),
         Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+            cause,
             missing_count,
         }) => Err(SearchToolsServiceError::resolution_not_prepared(
             missing_count,
+            cause,
         )),
         Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => Err(
             SearchToolsServiceError::internal("hosted resolution pre-install was cancelled"),
@@ -39808,6 +39911,17 @@ mod search_symbols_cancellation_tests {
                 .map(|reason| reason.reason),
             Some("resolution_not_prepared")
         );
+        let suffix = " (cause: rust/missing_rows)";
+        assert!(error.message.ends_with(suffix), "{error:?}");
+        assert!(
+            error
+                .workspace_incomplete
+                .as_ref()
+                .unwrap()
+                .phase
+                .ends_with(suffix),
+            "{error:?}"
+        );
         let token = CancellationToken::new();
         let pinned = snapshot.pin_current_view(&token).unwrap();
         assert!(matches!(
@@ -40651,6 +40765,124 @@ mod search_symbols_cancellation_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23802: a waiter timeout masked unrelated flow provider and store failures"
+    )]
+    fn flow_query_deadline_only_classifies_preparation_cancellation() {
+        use crate::flow_query::FlowQueryError;
+        let waiter = CancellationToken::new();
+        waiter.timeout_now_for_test();
+        assert!(waiter.is_timed_out());
+        let build = CancellationToken::new();
+        let classify =
+            |error| SearchToolsServiceError::from_flow_query(error, &build, Some(&waiter)).code;
+        assert_eq!(
+            classify(FlowQueryError::Internal("store read failed".into())),
+            SearchToolsServiceErrorCode::Internal
+        );
+        let check_cancellations = |expected| {
+            assert_eq!(classify(FlowQueryError::ResolutionCancelled), expected);
+            assert_eq!(classify(FlowQueryError::SemanticIrCancelled), expected);
+        };
+        check_cancellations(SearchToolsServiceErrorCode::DeadlineExceeded);
+        build.cancel();
+        check_cancellations(SearchToolsServiceErrorCode::Internal);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23802: a late timeout masked independent worktree and handler failures"
+    )]
+    fn workspace_dispatch_preserves_failures_after_timeout() {
+        use brokk_bifrost_tools::diff_analysis::WorktreeDiffError;
+
+        let timed_out = CancellationToken::new();
+        timed_out.timeout_now_for_test();
+        assert!(timed_out.is_timed_out());
+        let cancellation = Some(&timed_out);
+        let cancelled =
+            SearchToolsService::worktree_diff_error(WorktreeDiffError::Cancelled, cancellation);
+        assert_eq!(
+            cancelled.code,
+            SearchToolsServiceErrorCode::DeadlineExceeded
+        );
+
+        let failure = SearchToolsService::worktree_diff_error(
+            WorktreeDiffError::Other("worktree root replaced".into()),
+            cancellation,
+        );
+        assert_eq!(failure.code, SearchToolsServiceErrorCode::Internal);
+        let error =
+            SearchToolsService::check_dispatch_result("blast_radius", Err(failure), cancellation)
+                .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert_eq!(error.message, "worktree root replaced");
+    }
+
+    fn check_dispatch_cancellation(
+        arm: impl Fn(&SearchToolsService, CancellationToken, fn(&CancellationToken)),
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.py"), "def a(): pass\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
+        for (stop, expected) in [
+            (
+                CancellationToken::timeout_now_for_test as fn(&CancellationToken),
+                SearchToolsServiceErrorCode::DeadlineExceeded,
+            ),
+            (
+                CancellationToken::cancel,
+                SearchToolsServiceErrorCode::Internal,
+            ),
+        ] {
+            let token = CancellationToken::new();
+            arm(&service, token.clone(), stop);
+            let result = service.call_tool_output_with_cancellation(
+                "report_comment_density_for_files",
+                json!({"file_paths":["a.py"]}),
+                RenderOptions::default(),
+                Some(&token),
+            );
+            COMMENT_DENSITY_HANDLER_HOOK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            let error = result.unwrap_err();
+            assert!(token.is_cancelled(), "dispatch hook must run");
+            assert_eq!(error.code, expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23802: workspace dispatch lost the deadline before the first attempt"
+    )]
+    fn workspace_dispatch_timeout_before_attempt() {
+        check_dispatch_cancellation(|service, token, stop| {
+            *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+                if point == SnapshotAcquisitionPoint::AfterScope {
+                    stop(&token);
+                }
+            }));
+            COMMENT_DENSITY_HANDLER_HOOK.with(|slot| {
+                *slot.borrow_mut() =
+                    Some(Box::new(|| panic!("cancelled attempt reached the handler")));
+            });
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23802: workspace dispatch lost a timeout during the handler"
+    )]
+    fn workspace_dispatch_timeout_during_handler() {
+        check_dispatch_cancellation(|_, token, stop| {
+            COMMENT_DENSITY_HANDLER_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || stop(&token)));
+            });
+        });
+    }
+
+    #[test]
     fn file_graph_dispatch_timeout_preserves_deadline_exceeded() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("a.py"), "def a(): pass\n").unwrap();
@@ -40736,7 +40968,7 @@ mod search_symbols_cancellation_tests {
     }
 
     #[test]
-    fn file_graph_rejects_arguments_and_leaves_java_resolution_cold() {
+    fn file_graph_rejects_invalid_arguments_and_leaves_java_resolution_cold() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("A.java"), "class A { void f() {} }\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
@@ -40758,7 +40990,8 @@ mod search_symbols_cancellation_tests {
         for arguments in [
             json!({"paths": []}),
             json!({"paths": null}),
-            json!({"paths": ["A.java"]}),
+            json!({"paths": [""]}),
+            json!({"paths": [1]}),
             json!({"unknown": true}),
         ] {
             let error = service
@@ -40768,7 +41001,11 @@ mod search_symbols_cancellation_tests {
             assert_eq!(count(), 0);
         }
         let result = service
-            .call_tool_output("file_graph", json!({}), RenderOptions::default())
+            .call_tool_output(
+                "file_graph",
+                json!({"paths":["A.java"]}),
+                RenderOptions::default(),
+            )
             .unwrap()
             .into_value();
         assert_eq!(result["files"], json!(["A.java"]));
@@ -41060,7 +41297,7 @@ mod search_symbols_cancellation_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "24017b09ad6a: hosted relevance lost typed preparation and scans lost cancellation"
+        "24017b09ad6a: hosted relevance lost typed preparation and scans lost cancellation; #23802: flow preparation lost the waiter deadline"
     )]
     fn hosted_resolution_preparation_preserves_errors_and_scan_cancellation() {
         const CHILD: &str = "BIFROST_R7_HOSTED_RESOLUTION_CHILD";
@@ -41186,6 +41423,45 @@ mod search_symbols_cancellation_tests {
                 .into_value();
             assert!(cancellation.is_cancelled(), "verification gate must run");
             assert_cancelled_scan_result(&output, kind, 1);
+        }
+        for retire_build in [false, true] {
+            let build = CancellationToken::new();
+            {
+                let guard = service.session.read().unwrap();
+                let lifetime = guard.as_ref().unwrap().lifetime.as_ref().unwrap();
+                *lifetime.build_cancellation.lock().unwrap() = Some(build.clone());
+            }
+            let cancellation = CancellationToken::new();
+            let waiter = cancellation.clone();
+            let _gate =
+                brokk_bifrost_analysis::analyzer::resolution_backfill::test_verify_gate::pause(
+                    &store,
+                    move || {
+                        waiter.timeout_now_for_test();
+                        if retire_build {
+                            build.cancel();
+                        }
+                    },
+                );
+            let point = json!({"path":"A.java", "byte_offset":41, "role":"call"});
+            let error = service
+                .call_tool_output_with_cancellation(
+                    "flow_query",
+                    json!({"question":"value_flow","from":[point],"to":[point]}),
+                    RenderOptions::default(),
+                    Some(&cancellation),
+                )
+                .unwrap_err();
+            assert!(cancellation.is_timed_out(), "verification gate must run");
+            assert_eq!(error.message, "resolution preparation was cancelled");
+            assert_eq!(
+                error.code,
+                if retire_build {
+                    SearchToolsServiceErrorCode::Internal
+                } else {
+                    SearchToolsServiceErrorCode::DeadlineExceeded
+                }
+            );
         }
     }
 

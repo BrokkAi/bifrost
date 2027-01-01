@@ -111,6 +111,394 @@ pub(crate) fn call_path_for_site<'tree>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MethodSite<'a> {
+    Primary,
+    Operand(OperandMethod<'a>),
+    Opaque,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperandMethod<'a> {
+    function: Node<'a>,
+    arity: usize,
+}
+
+impl<'a> OperandMethod<'a> {
+    pub(crate) fn receiver(self) -> Option<(Node<'a>, usize)> {
+        Some((
+            brokk_bifrost_rust::structural::call_function_target(self.function)
+                .child_by_field_name("value")?,
+            self.arity,
+        ))
+    }
+}
+
+impl<'a> MethodSite<'a> {
+    pub(crate) fn function(self, tree: &'a Tree, site: &ResolvedReferenceSite) -> Option<Node<'a>> {
+        match self {
+            Self::Primary => call_path_for_site(tree, site),
+            Self::Operand(operand) => Some(operand.function),
+            Self::Opaque => None,
+        }
+    }
+}
+
+fn transparent_expression(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "call_expression"
+            | "field_expression"
+            | "arguments"
+            | "identifier"
+            | "self"
+            | "field_identifier"
+            | "string_literal"
+            | "string_content"
+            | "escape_sequence"
+            | "raw_string_literal"
+            | "char_literal"
+            | "integer_literal"
+            | "float_literal"
+            | "boolean_literal"
+            | "reference_expression"
+            | "unary_expression"
+            | "binary_expression"
+            | "parenthesized_expression"
+            | "try_expression"
+            | "index_expression"
+            | "tuple_expression"
+            | "array_expression"
+            | "generic_function"
+            | "type_arguments"
+            | "type_identifier"
+            | "primitive_type"
+            | "scoped_identifier"
+    )
+}
+
+/// Work one method site may spend on macro syntax: operands, direct tokens,
+/// parent steps and walked nodes, all charged to one budget, plus a nesting
+/// limit. Exhaustion keeps the site's existing answer, so per-site work stays
+/// bounded even when a batch asks about every operand of a large invocation.
+const MACRO_SITE_WORK: usize = 8192;
+const MACRO_SITE_NESTING: usize = 8;
+
+/// Charge `amount` to `budget`, failing once it would run out.
+fn charge_macro_site(budget: &mut usize, amount: usize) -> Option<()> {
+    *budget = budget.checked_sub(amount)?;
+    Some(())
+}
+
+fn is_attribute_syntax(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "expression_with_attribute"
+            | "block_expression_with_attribute"
+            | "attributes"
+            | "attribute_item"
+            | "inner_attribute_item"
+    )
+}
+
+/// The invocation whose argument token tree directly holds `focus`. Only
+/// `token_tree` parents are climbed, each charged to `budget`, so a site
+/// outside any macro argument stops at its first parent. Attribute and
+/// `macro_rules!` token trees have no invocation and answer `None`.
+fn macro_argument_invocation<'tree>(focus: Node<'tree>, budget: &mut usize) -> Option<Node<'tree>> {
+    let mut node = focus
+        .parent()
+        .filter(|parent| parent.kind() == "token_tree")?;
+    while node.kind() == "token_tree" {
+        charge_macro_site(budget, 1)?;
+        node = node.parent()?;
+    }
+    (node.kind() == "macro_invocation").then_some(node)
+}
+
+/// Walk every named node below `root` (preflighted against `budget` by its
+/// stored descendant count) and require `accept` of each.
+fn walk_charged(
+    root: Node<'_>,
+    budget: &mut usize,
+    mut accept: impl FnMut(Node<'_>) -> bool,
+) -> Option<()> {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_named_tree_preorder};
+    charge_macro_site(budget, root.descendant_count())?;
+    try_walk_named_tree_preorder(root, true, |node| {
+        // Comments cannot change scope, arity or evaluation.
+        if node.is_extra() {
+            Ok(WalkControl::SkipChildren)
+        } else if accept(node) {
+            Ok(WalkControl::Continue)
+        } else {
+            Err(())
+        }
+    })
+    .ok()
+}
+
+/// Climb ordinary parents from `node` to `root` in one operand tree,
+/// requiring each parent to be an expression-transparent kind.
+fn climb_to_operand_root(node: Node<'_>, root: Node<'_>, budget: &mut usize) -> Option<()> {
+    let mut current = node;
+    while current != root {
+        charge_macro_site(budget, 1)?;
+        current = current.parent()?;
+        if !transparent_expression(current) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Retain the prepared forest for the lifetime of the method witness. A
+/// containing primary callee can be unrelated (write!(...).unwrap()).
+pub(crate) fn method_site<'a>(
+    query: &BoundedReceiverQuery<'_>,
+    token: QueryToken<'_>,
+    boundary: bool,
+    backing: &'a mut Option<
+        brokk_bifrost_core::retention_budget::BudgetedValue<
+            brokk_bifrost_analysis::analyzer::usages::rust_source::PreparedRustSource,
+        >,
+    >,
+    mut identity: impl FnMut(
+        &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+        &CancellationToken,
+    ) -> Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
+) -> MethodSite<'a> {
+    use brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop;
+    use brokk_bifrost_rust::macro_matcher::StandardMacroIdentity;
+    let site = query.site;
+    let mut budget = MACRO_SITE_WORK;
+    let Some(host) = query
+        .tree
+        .and_then(|tree| {
+            tree.root_node()
+                .named_descendant_for_byte_range(site.focus_start_byte, site.focus_end_byte)
+        })
+        .and_then(|focus| macro_argument_invocation(focus, &mut budget))
+    else {
+        return MethodSite::Primary;
+    };
+    if !boundary {
+        return MethodSite::Opaque;
+    }
+    let cancellation = query
+        .cancellation
+        .cloned()
+        .or_else(|| query.analyzer.active_query_cancellation())
+        .unwrap_or_default();
+
+    let prepared = match request_rust_source(query.analyzer, query.file, Some(&cancellation)) {
+        Ok(Some(value)) => backing.insert(value),
+        Ok(None) => {
+            super::std_types::unavailable_proof_input(ProviderProofStop::SourceUnavailable);
+            return MethodSite::Opaque;
+        }
+        Err(_) => {
+            query.analyzer.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+            );
+            return MethodSite::Opaque;
+        }
+    };
+    let admitted = (|| {
+        use brokk_bifrost_rust::format_args::{RustMacroOperandLayout, evaluated_macro_operand};
+        if prepared.prepared.source() != query.source {
+            super::std_types::unavailable_proof_input(ProviderProofStop::SourceMismatch);
+            return None;
+        }
+        let primary = prepared.prepared.tree();
+        let Ok(forest) = &prepared.embedded else {
+            query.analyzer.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                    query.file.clone(),
+                ),
+            );
+            return None;
+        };
+        let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::RustAnalyzer,
+        >(query.analyzer)?;
+        let (start, end) = (site.focus_start_byte, site.focus_end_byte);
+        // Descend from the prepared primary through each invocation's
+        // indexed operand trees. Nodes in the query tree may come from a
+        // distinct parse of the same bytes, so only prepared trees are used.
+        // Each level is checked by syntax alone before any identity proof.
+        let mut levels: Vec<(&Tree, Node<'_>)> = Vec::new();
+        let mut tree = primary;
+        // The admitted operand root of `tree`, absent for the primary tree.
+        let mut tree_root: Option<Node<'_>> = None;
+        let leaf = loop {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let focus = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, end)?;
+            let Some(invocation) = macro_argument_invocation(focus, &mut budget) else {
+                break focus;
+            };
+            if levels.len() >= MACRO_SITE_NESTING
+                || (levels.is_empty() && invocation.byte_range() != host.byte_range())
+            {
+                return None;
+            }
+            let arguments =
+                brokk_bifrost_rust::declarations::rust_macro_invocation_arguments(invocation)?;
+            if arguments.has_error() {
+                return None;
+            }
+            let path = invocation.child_by_field_name("macro")?;
+            charge_macro_site(&mut budget, path.descendant_count())?;
+            let written = brokk_bifrost_rust::graph_support::rust_path_segments(path)?;
+            let written = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                rust_node_text(*written.last()?, query.source),
+            );
+            // The direct token count bounds the operand count, so a large
+            // invocation fails here before any of its operands is visited.
+            charge_macro_site(&mut budget, arguments.child_count())?;
+            // Siblings get constant-size checks: a malformed sibling or an
+            // attribute heading one (`assert_eq!(#[cfg(x)] a, ..)`) could
+            // move the slot of later operands.
+            let mut owning = None;
+            let mut operands = 0;
+            let mut first_two: [Option<std::ops::Range<usize>>; 2] = [None, None];
+            for operand in forest.trees_at_anchor(arguments.id())? {
+                charge_macro_site(&mut budget, 1)?;
+                let root = operand.root();
+                if operand.tree.root_node().has_error()
+                    || root.byte_range() != (operand.range.start_byte..operand.range.end_byte)
+                    || is_attribute_syntax(root)
+                    || root.named_child(0).is_some_and(is_attribute_syntax)
+                {
+                    return None;
+                }
+                if let Some(first) = first_two.get_mut(operands) {
+                    *first = Some(root.byte_range());
+                }
+                if operand.range.start_byte <= start && end <= operand.range.end_byte {
+                    if owning.is_some() {
+                        return None;
+                    }
+                    owning = Some((operands, operand));
+                }
+                operands += 1;
+            }
+            let (slot, operand) = owning?;
+            let mut cursor = arguments.walk();
+            let mut semicolons = 0;
+            let mut repeat = false;
+            let mut trailing = false;
+            let closing = arguments.child_count().checked_sub(1)?;
+            for (index, token) in arguments.children(&mut cursor).enumerate() {
+                if token.is_extra() || index == 0 || index == closing {
+                    continue;
+                }
+                if let [Some(first), Some(second)] = &first_two {
+                    trailing |= token.start_byte() >= second.end;
+                    if token.kind() == ";" {
+                        repeat =
+                            first.end <= token.start_byte() && token.end_byte() <= second.start;
+                    }
+                }
+                semicolons += usize::from(token.kind() == ";");
+            }
+            let layout = RustMacroOperandLayout {
+                operands,
+                semicolons,
+                repeat: repeat && !trailing,
+            };
+            if !evaluated_macro_operand(written, slot, layout) {
+                return None;
+            }
+            // A nested invocation must itself be a transparent part of the
+            // operand that holds it.
+            if let Some(host_root) = tree_root {
+                climb_to_operand_root(invocation, host_root, &mut budget)?;
+            }
+            let root = operand.root();
+            walk_charged(root, &mut budget, |child| {
+                !cancellation.is_cancelled() && !is_attribute_syntax(child)
+            })?;
+            levels.push((tree, invocation));
+            tree = &operand.tree;
+            tree_root = Some(root);
+        };
+        let operand_root = tree_root?;
+        let function = call_path_for_site(tree, site)?;
+        // `s.parse::<u32>()` wraps the method in a `generic_function`.
+        let method = brokk_bifrost_rust::structural::call_function_target(function);
+        if method.kind() != "field_expression"
+            || method.child_by_field_name("field")?.byte_range() != (start..end)
+            || leaf.byte_range() != (start..end)
+        {
+            return None;
+        }
+        let call = function
+            .parent()
+            .filter(|call| call.kind() == "call_expression")?;
+        walk_charged(call, &mut budget, |node| {
+            transparent_expression(node) && !cancellation.is_cancelled()
+        })?;
+        climb_to_operand_root(call, operand_root, &mut budget)?;
+        let arity = brokk_bifrost_rust::structural::rust_call_arguments(
+            call.child_by_field_name("arguments")?,
+        )?
+        .len();
+        // Every level passed its syntax gates; now prove each identity,
+        // giving each invocation its enclosing hosts nearest first.
+        for (index, &(owner, invocation)) in levels.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let enclosing = levels[..index]
+                .iter()
+                .rev()
+                .map(|&(host, _)| host)
+                .collect::<Vec<_>>();
+            let inventories = std::iter::once(owner)
+                .chain(enclosing.iter().copied())
+                .map(|t| (t, prepared.macro_inventory(t).as_ref()))
+                .collect::<Vec<_>>();
+            let StandardMacroIdentity::Standard { member, .. } =
+                super::format_macro_dispatch::with_macro_syntax(
+                    rust,
+                    owner,
+                    Some(primary),
+                    invocation,
+                    query.source,
+                    token,
+                    prepared.macro_inventory(owner),
+                    &enclosing,
+                    &inventories,
+                    |syntax| identity(syntax, &cancellation),
+                )?
+            else {
+                return None;
+            };
+            if !brokk_bifrost_rust::format_args::rust_standard_macro_written_name_matches(
+                invocation.child_by_field_name("macro")?,
+                query.source,
+                &member,
+            ) {
+                return None;
+            }
+        }
+        Some(OperandMethod { function, arity })
+    })();
+    if cancellation.is_cancelled() {
+        query.analyzer.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+        );
+        return MethodSite::Opaque;
+    }
+    admitted.map_or(MethodSite::Opaque, MethodSite::Operand)
+}
+
 pub(crate) fn relative_extern_root_survives_globs_with(
     analyzer: &dyn IAnalyzer,
     tree: &Tree,
@@ -416,6 +804,64 @@ pub(crate) enum SelectedStandardRootEvidence {
     AuthoredAlloc(Vec<brokk_bifrost_rust::ownership::RustStandardRootBinderEvidence>),
 }
 
+/// Record why a unit's reaching roots or standard-root configuration gaps
+/// leave a proof open. Returns whether reaching succeeded and the gaps were
+/// acquired and empty.
+fn record_standard_root_configuration(
+    key: &super::configuration_kinds::RustUnitConfigurationKey,
+    failure: Option<&super::configuration_kinds::ReachabilityFailure>,
+    gaps: Option<&[brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap]>,
+) -> bool {
+    use brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap as Gap;
+    if let Some(failure) = failure {
+        match failure.class {
+            super::configuration_kinds::ReachabilityFailureClass::Content => {
+                super::std_types::incomplete_proof_with_gap(
+                    "standard_root_configuration_unmodeled",
+                    Some(
+                        format!("unit {key:?}: reaching roots: {}", failure.detail)
+                            .into_boxed_str(),
+                    ),
+                );
+            }
+            super::configuration_kinds::ReachabilityFailureClass::Provider => {
+                super::std_types::unavailable_proof_input(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootReachabilityUnavailable,
+                );
+            }
+        }
+        if !failure.gaps.is_empty() {
+            super::std_types::incomplete_proof_with_gap(
+                "standard_root_configuration_unmodeled",
+                Some(format!("unit {key:?}: {:?}", failure.gaps).into_boxed_str()),
+            );
+        }
+    }
+    let Some(gaps) = gaps else {
+        super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootAcquisitionUnavailable);
+        return false;
+    };
+    let mut other = false;
+    for gap in gaps {
+        match gap {
+            Gap::UnprovableTargetEdition(detail) => {
+                super::std_types::incomplete_proof_with_gap(
+                    "rust_target_edition_not_provable",
+                    Some(format!("unit {key:?}: {detail}").into_boxed_str()),
+                );
+            }
+            _ => other = true,
+        }
+    }
+    if other {
+        super::std_types::incomplete_proof_with_gap(
+            "standard_root_configuration_unmodeled",
+            Some(format!("unit {key:?}: {gaps:?}").into_boxed_str()),
+        );
+    }
+    failure.is_none() && gaps.is_empty()
+}
+
 /// Standard roots certify the build configured by recorded inputs, with Cargo
 /// invoked at the workspace root or a member-package directory. Other working
 /// directories, ignored member configuration outside the selection, uncaptured
@@ -569,59 +1015,12 @@ pub(crate) fn selected_standard_root(
         };
         needs_explicit_core |= canonical == "core"
             && config.0.edition == brokk_bifrost_rust::selected_context::RustCargoEdition::Rust2015;
-        if let Some(failure) = &config.1 {
+        if !record_standard_root_configuration(
+            &key,
+            config.1.as_ref(),
+            config.0.standard_root_config_gaps.as_deref(),
+        ) {
             proven = false;
-            match failure.class {
-                super::configuration_kinds::ReachabilityFailureClass::Content => {
-                    super::std_types::incomplete_proof_with_gap(
-                        "standard_root_configuration_unmodeled",
-                        Some(
-                            format!("unit {key:?}: reaching roots: {}", failure.detail)
-                                .into_boxed_str(),
-                        ),
-                    );
-                }
-                super::configuration_kinds::ReachabilityFailureClass::Provider => {
-                    super::std_types::unavailable_proof_input(
-                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootReachabilityUnavailable,
-                    );
-                }
-            }
-            if !failure.gaps.is_empty() {
-                super::std_types::incomplete_proof_with_gap(
-                    "standard_root_configuration_unmodeled",
-                    Some(format!("unit {key:?}: {:?}", failure.gaps).into_boxed_str()),
-                );
-            }
-        }
-        match &config.0.standard_root_config_gaps {
-            None => {
-                proven = false;
-                super::std_types::unavailable_proof_input(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::StandardRootAcquisitionUnavailable);
-            }
-            Some(gaps) if !gaps.is_empty() => {
-                use brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap as Gap;
-                proven = false;
-                let mut other = false;
-                for gap in gaps {
-                    match gap {
-                        Gap::UnprovableTargetEdition(detail) => {
-                            super::std_types::incomplete_proof_with_gap(
-                                "rust_target_edition_not_provable",
-                                Some(format!("unit {key:?}: {detail}").into_boxed_str()),
-                            );
-                        }
-                        _ => other = true,
-                    }
-                }
-                if other {
-                    super::std_types::incomplete_proof_with_gap(
-                        "standard_root_configuration_unmodeled",
-                        Some(format!("unit {key:?}: {gaps:?}").into_boxed_str()),
-                    );
-                }
-            }
-            Some(_) => {}
         }
         if config.0.standard_root_rustflags_extern {
             proven = false;
@@ -1357,8 +1756,18 @@ pub(super) fn builtin_derive_context(
         targets.into_iter().map(Ok),
         &["std", "core"],
     ) {
-        Ok(facts) if !facts.rustflags_extern && !facts.matching_extern && !facts.config_gaps => (),
-        Ok(_) => return false,
+        Ok(facts) if facts.extern_prelude_open || facts.matching_extern => return false,
+        // Unreached, unacquired or unmodeled configuration may replace the
+        // derives.
+        Ok(facts) => {
+            let mut clear = true;
+            for (key, failure, gaps) in &facts.config_gaps {
+                clear &= record_standard_root_configuration(key, failure.as_ref(), gaps.as_deref());
+            }
+            if !clear {
+                return false;
+            }
+        }
         Err(cause) => {
             use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
             return unavailable(cause == UnavailableCause::Cancelled);
@@ -2099,6 +2508,7 @@ pub(crate) fn resolve_exact_rust_external_call_with_operation<'analyzer, 'factor
     source: &str,
     tree: &Tree,
     site: &ResolvedReferenceSite,
+    syntax: MethodSite<'_>,
     receiver_facts: impl FnOnce() -> Option<native_points::ReceiverFacts>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
@@ -2115,6 +2525,7 @@ pub(crate) fn resolve_exact_rust_external_call_with_operation<'analyzer, 'factor
         source,
         tree,
         site,
+        syntax,
         receiver_facts,
         cancellation,
         operation_factory,
@@ -2190,6 +2601,7 @@ pub(crate) fn resolve_rust_external_call_with_operation<'analyzer, 'factory, 'se
         source,
         tree,
         site,
+        MethodSite::Primary,
         || None,
         cancellation,
         operation_factory,
@@ -2266,6 +2678,7 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
     source: &str,
     tree: &Tree,
     site: &ResolvedReferenceSite,
+    syntax: MethodSite<'_>,
     receiver_facts: impl FnOnce() -> Option<native_points::ReceiverFacts>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
@@ -2280,7 +2693,7 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
         )>,
     >,
 ) -> Option<RustExactProof> {
-    let function = call_path_for_site(tree, site)?;
+    let function = syntax.function(tree, site)?;
     let callee = brokk_bifrost_rust::structural::call_function_target(function);
     if callee.kind() == "field_expression" {
         let proof = ExternalCallProbe::capture(analyzer, || {
@@ -2289,6 +2702,7 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
                 file,
                 source,
                 site,
+                syntax,
                 cancellation,
                 operation_factory,
                 &mut *operation,
@@ -2296,6 +2710,9 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
         });
         return proof
             .or_else(analyzer, || {
+                if !matches!(syntax, MethodSite::Primary) {
+                    return None;
+                }
                 let receiver_facts = receiver_facts()?;
                 exact_rust_external_receiver_call(
                     analyzer,
@@ -2653,6 +3070,7 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
                 None,
                 cancellation,
                 Some(&mut explicit_self_cache),
+                MethodSite::Primary,
             )
         {
             if selected.is_some() {
@@ -3515,6 +3933,7 @@ pub(crate) fn exact_rust_external_method_call_with_operation<'analyzer, 'factory
     file: &ProjectFile,
     source: &str,
     site: &ResolvedReferenceSite,
+    syntax: MethodSite<'_>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'selection>,
@@ -3524,6 +3943,7 @@ pub(crate) fn exact_rust_external_method_call_with_operation<'analyzer, 'factory
         file,
         source,
         site,
+        syntax,
         cancellation,
         operation_factory,
         operation,
@@ -3541,6 +3961,7 @@ pub(crate) fn exact_rust_external_method_call_attempt_with_operation<
     file: &ProjectFile,
     source: &str,
     site: &ResolvedReferenceSite,
+    syntax: MethodSite<'_>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'selection>,
@@ -3556,6 +3977,7 @@ pub(crate) fn exact_rust_external_method_call_attempt_with_operation<
                 file,
                 source,
                 method,
+                syntax,
                 operation_factory,
                 &mut *operation,
                 cancellation,
@@ -3563,7 +3985,7 @@ pub(crate) fn exact_rust_external_method_call_attempt_with_operation<
         let member = source.get(site.focus_start_byte..site.focus_end_byte)?;
         let owner = owner.key();
         let parameter_count = u32::try_from(arity).ok()?;
-        let owner = crate::analyzer::rust::modeled_members::select(
+        let owner = crate::analyzer::rust::modeled_members::select_with_explicit_self_cache(
             analyzer,
             file,
             source,
@@ -3576,6 +3998,8 @@ pub(crate) fn exact_rust_external_method_call_attempt_with_operation<
             None,
             None,
             cancellation,
+            None,
+            syntax,
         )?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return None;

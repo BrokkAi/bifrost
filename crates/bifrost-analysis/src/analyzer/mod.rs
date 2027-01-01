@@ -662,7 +662,10 @@ pub use brokk_bifrost_core::analyzer::definition_lookup;
 #[doc(hidden)]
 mod backfill_flight;
 pub mod resolution_backfill;
-pub use resolution_backfill::{ResolutionEnsureOutcome, ResolutionEnsureReport};
+pub use resolution_backfill::{
+    ResolutionEnsureOutcome, ResolutionEnsureReport, ResolutionNotPreparedCause,
+    ResolutionNotPreparedSite,
+};
 pub mod semantic;
 #[doc(hidden)]
 pub mod semantic_ir_backfill;

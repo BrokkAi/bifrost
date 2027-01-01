@@ -326,6 +326,7 @@ pub trait GraphStageOperation<'input>: SelectedOperation<'input> {
         placement_context: Option<i64>,
         module_dir: Option<&Path>,
         module_path: Option<&str>,
+        cancellation: &CancellationToken,
     ) -> Result<GraphFileSkipReason>;
 
     fn go_graph_file_context(

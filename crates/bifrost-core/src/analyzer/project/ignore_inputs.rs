@@ -882,7 +882,7 @@ impl IgnoreInputs {
     /// both are `Some` and equal.
     ///
     /// None when the environment injects configuration from sources the
-    /// receipt does not sample (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`),
+    /// receipt does not sample (`GIT_CONFIG_COUNT`),
     /// or when the live environment no longer equals the captured one.
     pub(super) fn witness(&self, git: bool, rules: [u8; 32]) -> Option<[u8; 32]> {
         #[cfg(test)]
@@ -1742,16 +1742,18 @@ fn git_pre_inputs_cache_key(root: &Path) -> GitPreInputsCacheKey {
 pub(crate) struct GitEnvironment {
     digest: [u8; 32],
     /// False when the environment injects configuration from sources the
-    /// receipt cannot sample as files (`GIT_CONFIG_COUNT` pairs and
-    /// `GIT_CONFIG_PARAMETERS`, which an external parent can change without
-    /// any watched file moving): the receipt keeps its own identity, but no
-    /// witness certifies it. `GIT_CONFIG_GLOBAL`, `_SYSTEM` and `_NOSYSTEM`
+    /// receipt cannot sample as files (`GIT_CONFIG_COUNT` pairs, which the
+    /// hardened Git environment keeps and an external parent can change
+    /// without any watched file moving): the receipt keeps its own identity,
+    /// but no witness certifies it. `GIT_CONFIG_GLOBAL`, `_SYSTEM` and `_NOSYSTEM`
     /// name files the receipt samples, so they stay eligible.
     witness_eligible: bool,
 }
 
 /// Variables whose presence makes a receipt ineligible for a witness.
-const UNSAMPLED_CONFIG_VARIABLES: [&[u8]; 2] = [b"GIT_CONFIG_COUNT", b"GIT_CONFIG_PARAMETERS"];
+/// `GIT_CONFIG_PARAMETERS` is absent: the hardened environment of every Git
+/// subprocess a receipt certifies strips it, so it cannot change their reads.
+const UNSAMPLED_CONFIG_VARIABLES: [&[u8]; 1] = [b"GIT_CONFIG_COUNT"];
 
 fn git_environment_of(
     environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -2486,7 +2488,10 @@ mod witness_tests {
         );
         assert!(!zero.witness_eligible);
         assert!(!injected.witness_eligible);
-        assert!(!env(&[("GIT_CONFIG_PARAMETERS", "'a.b=c'")], false).witness_eligible);
+        assert!(
+            env(&[("GIT_CONFIG_PARAMETERS", "'a.b=c'")], false).witness_eligible,
+            "hardening strips GIT_CONFIG_PARAMETERS from every certified read"
+        );
         assert_ne!(zero, injected, "injected pairs are part of the identity");
         assert_ne!(zero, env(&[], false));
         // The sampled override files stay eligible.

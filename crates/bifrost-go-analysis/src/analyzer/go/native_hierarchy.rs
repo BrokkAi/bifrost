@@ -594,6 +594,9 @@ impl NativeQuery<'_, '_> {
             .mount_table()
             .mount_for_path("go", &path)?
         else {
+            if token_stopped(&self.token) {
+                return Ok(stopped());
+            }
             return Ok(open());
         };
         let mut answer = HierarchyAnswer::complete(Vec::new());
@@ -1191,11 +1194,15 @@ impl HierarchyQuery for Fallback {
 }
 pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
     let result = with_open_query(go, None, |query| -> Result<bool> {
-        if token_stopped(&query.token) {
-            if query.token.is_cancelled() {
+        let stopped = || {
+            let stopped = token_stopped(&query.token);
+            if stopped && query.token.is_cancelled() {
                 go.inner
                     .record_query_incomplete(QueryReadIncomplete::Cancelled);
             }
+            stopped
+        };
+        if stopped() {
             return Ok(true);
         }
         let path = brokk_bifrost_core::path_utils::rel_path_string(unit.source());
@@ -1203,19 +1210,22 @@ pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
             .mount_table()
             .mount_for_path("go", &path)?
         else {
+            #[cfg(test)]
+            super::cancel_at("supports_mount");
+            stopped();
             return Ok(true);
         };
+        if stopped() {
+            return Ok(true);
+        }
         let contexts = (&*query.operation as &dyn GoSelectedOperation<'_>)
             .go_contexts_for_file(&query.base, &path)?;
         if contexts.is_empty() {
+            stopped();
             return Ok(true);
         }
         for (context, _) in contexts {
-            if token_stopped(&query.token) {
-                if query.token.is_cancelled() {
-                    go.inner
-                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
-                }
+            if stopped() {
                 return Ok(true);
             }
             let session = query.sessions.entry(context.context_id).or_insert_with(|| {
@@ -1240,6 +1250,7 @@ pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
                 Err(error) => return Err(error),
             };
             let Some(role) = role else {
+                stopped();
                 return Ok(true);
             };
             let GoHierarchyDefinitionMatch::Found(id) = (&*query.operation
@@ -1254,7 +1265,7 @@ pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
             };
             if (&*query.operation as &dyn GoSelectedOperation<'_>).go_type_supports(context.context_id, &role, id, &query.token)? != brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport::Unsupported { return Ok(true); }
         }
-        Ok(false)
+        Ok(stopped())
     });
     match result {
         Ok(Ok(value)) => value,
@@ -1445,10 +1456,18 @@ fn read_member_family(
             MemberFamilyReason::HierarchyTruncated,
         ));
     }
-    let Some(mount) = (&*query.operation as &dyn GoSelectedOperation<'_>)
+    let mount = (&*query.operation as &dyn GoSelectedOperation<'_>)
         .mount_table()
-        .mount_for_path("go", &path)?
-    else {
+        .mount_for_path("go", &path)?;
+    #[cfg(test)]
+    super::cancel_at("family_mount");
+    if token_stopped(&query.token) {
+        return Ok(MemberFamilyAnswer::incomplete(
+            capability,
+            MemberFamilyReason::HierarchyTruncated,
+        ));
+    }
+    let Some(mount) = mount else {
         return Ok(MemberFamilyAnswer::incomplete(
             capability,
             MemberFamilyReason::CoverageIncomplete,
@@ -1851,4 +1870,60 @@ pub(super) fn member_family(
         }
     });
     answer
+}
+
+#[cfg(test)]
+mod late_stop_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::model::{CodeUnitType, Language};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go member family reported missing mount coverage after cancellation"
+    )]
+    fn go_late_stop_hierarchy_missing_mount() {
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+            .file("main.go", "package app\n")
+            .build();
+        let go = GoAnalyzer::new(project.project_dyn());
+        super::super::prepare_go_for_test(&go);
+        use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interner};
+        let mut fq = FqName::new();
+        fq.push(segment_interner().intern("app", SegmentKind::Package));
+        fq.push(segment_interner().intern("Worker", SegmentKind::Type));
+        fq.push(segment_interner().intern("Run", SegmentKind::Member));
+        let member = CodeUnit::from_fq(
+            project.file("missing.go"),
+            CodeUnitType::Function,
+            fq,
+            1,
+            None,
+            false,
+        );
+        let token = CancellationToken::new();
+        let family = || member_family(&go, &member, Some(&token)).reason;
+        assert_eq!(family(), Some(MemberFamilyReason::CoverageIncomplete));
+        let guard = super::super::arm_cancel_at("family_mount", &token);
+        let reason = family();
+        guard.assert_fired();
+        assert_eq!(reason, Some(MemberFamilyReason::HierarchyTruncated));
+
+        let token = CancellationToken::new();
+        let scope =
+            AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(&go, &token);
+        let cancelled = || {
+            scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|reason| matches!(reason, QueryReadIncomplete::Cancelled))
+        };
+        assert!(supports(&go, &member));
+        assert!(!cancelled());
+        let guard = super::super::arm_cancel_at("supports_mount", &token);
+        assert!(supports(&go, &member));
+        guard.assert_fired();
+        assert!(cancelled());
+    }
 }

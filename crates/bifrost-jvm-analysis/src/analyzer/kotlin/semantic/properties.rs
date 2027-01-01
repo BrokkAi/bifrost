@@ -1,12 +1,14 @@
 //! Source-local property facts for Kotlin's instance member identity.
 
 use crate::analyzer::jvm::field_identity::UniqueDeclarations;
+use crate::analyzer::jvm::name_scopes::NameScopes;
 use crate::analyzer::kotlin::semantic::syntax::*;
 use crate::analyzer::kotlin::semantic::*;
 use brokk_bifrost_analysis::analyzer::semantic::inventory::{
     ProcedureInventoryPrepassStop, charge_prepass,
 };
 use brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text;
+use brokk_bifrost_jvm::kotlin::syntax::kotlin_scalar_type_name;
 
 #[derive(Clone, Copy)]
 pub(super) struct PropertyFact<'tree> {
@@ -51,10 +53,8 @@ pub(super) struct PropertyIndex<'tree> {
     entries: UniqueDeclarations<(usize, Box<str>), PropertyFact<'tree>>,
     types: UniqueDeclarations<Box<str>, Node<'tree>>,
     top_level_values: UniqueDeclarations<Box<str>, Node<'tree>>,
-    declared_type_names: HashSet<Box<str>>,
+    pub type_names: TypeNames,
     blocked_type_names: HashSet<Box<str>>,
-    imported_names: HashSet<Box<str>>,
-    has_wildcard_import: bool,
     declaration_counts: HashMap<Box<str>, usize>,
     names: HashSet<Box<str>>,
 }
@@ -76,14 +76,217 @@ impl<'tree> PropertyIndex<'tree> {
 
     /// Whether an import could compete with a same-spelled package property.
     pub fn import_may_bind_name(&self, name: &str) -> bool {
-        self.has_wildcard_import || self.imported_names.contains(name)
+        self.type_names.has_wildcard_import || self.type_names.imports_name(name)
     }
 
     /// Whether a same-spelled type declaration or import could shadow a
     /// Kotlin built-in type name in this file.
     pub fn builtin_type_name_may_be_shadowed(&self, name: &str) -> bool {
-        self.import_may_bind_name(name) || self.declared_type_names.contains(name)
+        self.import_may_bind_name(name) || self.type_names.declared_anywhere(name)
     }
+}
+
+/// The type names a Kotlin file binds itself, which can stop a written
+/// built-in spelling such as `Int` from meaning `kotlin.Int`.
+///
+/// This is a file-local veto, not a proof: same-package declarations in other
+/// files, star imports and inherited nested types need resolution outside the
+/// file.
+#[derive(Default)]
+pub(in crate::analyzer::kotlin) struct TypeNames {
+    /// Type names declared outside every executable body and every generic
+    /// declaration, visible anywhere in the file.
+    declared_type_names: HashSet<Box<str>>,
+    /// Type names whose scope is one byte range, each with the ranges of its
+    /// declarations: the innermost executable body for a local class, object or
+    /// alias, and the whole owning declaration (signature, body and members)
+    /// for a type parameter.
+    scoped_type_names: NameScopes,
+    /// Names bound by an import other than a plain `import kotlin.<scalar>`.
+    imported_names: HashSet<Box<str>>,
+    /// Scalar names a plain `import kotlin.<scalar>` binds. It selects the
+    /// built-in, so it does not veto a written scalar unless the file rebinds
+    /// `kotlin`; it still binds the name for package-property competition.
+    builtin_scalar_imports: HashSet<Box<str>>,
+    has_wildcard_import: bool,
+}
+
+impl TypeNames {
+    /// Collect every name the whole file binds. The cached per-file index and
+    /// the lowerer's property pass both answer a use site by its byte range,
+    /// so one whole-file collection serves every procedure.
+    pub(in crate::analyzer::kotlin) fn collect(prepared: &PreparedSyntaxTree) -> Self {
+        let mut names = Self::default();
+        let mut stack = vec![prepared.tree().root_node()];
+        while let Some(node) = stack.pop() {
+            names.observe(node, prepared.source());
+            stack.extend(named_children(node));
+        }
+        names.scoped_type_names.seal();
+        names
+    }
+
+    /// Allocated bytes this index retains, counting table slots at their
+    /// capacity, every boxed name and every range vector.
+    pub(in crate::analyzer::kotlin) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::hash::set_slot_bytes;
+        fn names<'a>(names: impl Iterator<Item = &'a Box<str>>) -> usize {
+            names.fold(0usize, |bytes, name| {
+                bytes.saturating_add(allocation_size(name.len()))
+            })
+        }
+        std::mem::size_of::<Self>()
+            .saturating_add(set_slot_bytes(&self.declared_type_names))
+            .saturating_add(names(self.declared_type_names.iter()))
+            .saturating_add(self.scoped_type_names.retained_bytes())
+            .saturating_add(set_slot_bytes(&self.imported_names))
+            .saturating_add(names(self.imported_names.iter()))
+            .saturating_add(set_slot_bytes(&self.builtin_scalar_imports))
+            .saturating_add(names(self.builtin_scalar_imports.iter()))
+    }
+
+    /// Whether an import (other than a wildcard) binds `name`.
+    fn imports_name(&self, name: &str) -> bool {
+        self.imported_names.contains(name) || self.builtin_scalar_imports.contains(name)
+    }
+
+    fn declared_anywhere(&self, name: &str) -> bool {
+        self.declared_type_names.contains(name) || self.scoped_type_names.binds(name)
+    }
+
+    /// The built-in scalar a written type names, unless this file binds the
+    /// type's head name where the type is written. For `kotlin.Int` the head is
+    /// `kotlin`.
+    pub(in crate::analyzer::kotlin) fn written_scalar(
+        &self,
+        node: Node<'_>,
+        source: &str,
+    ) -> Option<KotlinScalarType> {
+        let scalar = kotlin_declared_scalar_type(node, source)?;
+        let parts = brokk_bifrost_jvm::kotlin::syntax::kotlin_type_name_components(node, source)?;
+        let head = parts.first()?.as_str();
+        let scoped = self.scoped_type_names.covers(head, node.byte_range());
+        // A plain `import kotlin.Int` names the built-in. Its head `kotlin`
+        // can still be rebound by the file, which redirects that import.
+        let builtin_import_redirected = self.builtin_scalar_imports.contains(head)
+            && (self.imported_names.contains("kotlin") || self.declared_anywhere("kotlin"));
+        (!scoped
+            && !self.imported_names.contains(head)
+            && !self.declared_type_names.contains(head)
+            && !builtin_import_redirected)
+            .then_some(scalar)
+    }
+
+    fn observe<'s>(&mut self, node: Node<'_>, source: &'s str) -> Option<&'s str> {
+        match node.kind() {
+            "import_header" if child_of_kind(node, "wildcard_import").is_some() => {
+                self.has_wildcard_import = true;
+            }
+            "import_header" => {
+                let segments =
+                    brokk_bifrost_jvm::kotlin::syntax::kotlin_import_header_segments(node)
+                        .into_iter()
+                        .map(|name| kotlin_identifier_text(name, source))
+                        .collect::<Vec<_>>();
+                match child_of_kind(node, "import_alias")
+                    .and_then(|alias| child_of_kind(alias, "type_identifier"))
+                {
+                    // `import a.B as C` binds only `C`. It also removes `a.B`
+                    // from the default and star imports (the compiler's
+                    // `excludedImportNames`), so an aliased `kotlin.Int` leaves
+                    // the bare `Int` without its built-in meaning.
+                    Some(alias) => {
+                        self.imported_names
+                            .insert(kotlin_identifier_text(alias, source).into());
+                        if let ["kotlin", name] = segments.as_slice() {
+                            self.imported_names.insert((*name).into());
+                        }
+                    }
+                    None => match segments.as_slice() {
+                        ["kotlin", name] if kotlin_scalar_type_name(name).is_some() => {
+                            self.builtin_scalar_imports.insert((*name).into());
+                        }
+                        [.., name] => {
+                            self.imported_names.insert((*name).into());
+                        }
+                        [] => {}
+                    },
+                }
+            }
+            "class_declaration" | "object_declaration" | "companion_object" | "type_alias"
+            | "type_parameter" => {
+                if let Some(name) = child_of_kind(node, "type_identifier")
+                    .map(|n| kotlin_identifier_text(n, source))
+                {
+                    match declaration_scope(node) {
+                        Some(scope) => self.scoped_type_names.record(name, scope),
+                        None => {
+                            self.declared_type_names.insert(name.into());
+                        }
+                    }
+                    return Some(name);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// A node whose declarations are local to it. The list may name a node larger
+/// than the true scope, which only widens a veto.
+fn is_executable_body(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "function_body"
+            | "lambda_literal"
+            | "anonymous_function"
+            | "anonymous_initializer"
+            | "secondary_constructor"
+            | "getter"
+            | "setter"
+    )
+}
+
+/// The byte range a type name declared at `node` is visible in, or `None` when
+/// it is visible in the whole file. Only scopes this file's syntax alone
+/// decides are ranges:
+///
+/// * A type parameter of a class, function or type alias is visible in its
+///   owner's whole node: signature, bounds, body and, for a class, members. A
+///   property's type parameter stays file-wide, because the property's getter
+///   or setter can be a sibling node rather than a child.
+/// * A declaration inside an executable body is local to the innermost one.
+///
+/// Every other declaration, including a member or nested type, is file-wide:
+/// a nested `Int` is also visible in subclasses, through companions and
+/// through `import Owner.*`, which only resolution can follow.
+fn declaration_scope(node: Node<'_>) -> Option<std::ops::Range<usize>> {
+    if node.kind() == "type_parameter" {
+        return node
+            .parent()
+            .and_then(|list| list.parent())
+            .filter(|owner| {
+                matches!(
+                    owner.kind(),
+                    "class_declaration" | "function_declaration" | "type_alias"
+                )
+            })
+            .map(|owner| owner.byte_range());
+    }
+    enclosing_executable_body(node).map(|body| body.byte_range())
+}
+
+fn enclosing_executable_body(node: Node<'_>) -> Option<Node<'_>> {
+    let mut current = node.parent();
+    while let Some(candidate) = current {
+        if is_executable_body(candidate) {
+            return Some(candidate);
+        }
+        current = candidate.parent();
+    }
+    None
 }
 
 /// The class whose instance is the implicit receiver at `node`, when it is a
@@ -142,10 +345,8 @@ pub(super) fn property_index<'tree>(
         entries: UniqueDeclarations::default(),
         types: UniqueDeclarations::default(),
         top_level_values: UniqueDeclarations::default(),
-        declared_type_names: HashSet::default(),
+        type_names: TypeNames::default(),
         blocked_type_names: HashSet::default(),
-        imported_names: HashSet::default(),
-        has_wildcard_import: false,
         declaration_counts: HashMap::default(),
         names: HashSet::default(),
     };
@@ -172,39 +373,12 @@ pub(super) fn property_index<'tree>(
             let name = kotlin_identifier_text(name, prepared.source());
             *index.declaration_counts.entry(name.into()).or_default() += 1;
         }
-        match node.kind() {
-            "import_header" if child_of_kind(node, "wildcard_import").is_some() => {
-                index.has_wildcard_import = true;
+        if let Some(name) = index.type_names.observe(node, prepared.source()) {
+            if node.kind() == "class_declaration" {
+                index.types.insert(name.into(), node);
+            } else {
+                index.blocked_type_names.insert(name.into());
             }
-            "import_header" => {
-                if let Some(name) =
-                    brokk_bifrost_jvm::kotlin::syntax::kotlin_import_header_segments(node)
-                        .last()
-                        .map(|name| kotlin_identifier_text(*name, prepared.source()))
-                {
-                    index.imported_names.insert(name.into());
-                }
-                if let Some(name) = child_of_kind(node, "import_alias")
-                    .and_then(|alias| child_of_kind(alias, "type_identifier"))
-                    .map(|name| kotlin_identifier_text(name, prepared.source()))
-                {
-                    index.imported_names.insert(name.into());
-                }
-            }
-            "class_declaration" | "object_declaration" | "companion_object" | "type_alias"
-            | "type_parameter" => {
-                if let Some(name) = child_of_kind(node, "type_identifier")
-                    .map(|n| kotlin_identifier_text(n, prepared.source()))
-                {
-                    index.declared_type_names.insert(name.into());
-                    if node.kind() == "class_declaration" {
-                        index.types.insert(name.into(), node);
-                    } else {
-                        index.blocked_type_names.insert(name.into());
-                    }
-                }
-            }
-            _ => {}
         }
         if node.kind() == "property_declaration"
             && node
@@ -290,6 +464,7 @@ pub(super) fn property_index<'tree>(
         index.names.insert(name_text.into());
         index.entries.insert((owner.id(), name_text.into()), fact);
     }
+    index.type_names.scoped_type_names.seal();
     Ok(inventory.complete(index))
 }
 
@@ -443,7 +618,7 @@ impl<'tree> LoweringContext<'tree, '_> {
     }
 
     fn source_class_named(&self, name: &str, written: Node<'tree>) -> Option<Node<'tree>> {
-        if self.properties.imported_names.contains(name)
+        if self.properties.type_names.imports_name(name)
             || self.properties.blocked_type_names.contains(name)
         {
             return None;

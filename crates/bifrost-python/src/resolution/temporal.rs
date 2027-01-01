@@ -55,10 +55,31 @@ pub(super) fn timing(
 pub(super) fn finish(
     p: &mut Producer<'_, '_>,
     scopes: &[Scope<'_>],
+    nodes: &[Node<'_>],
     future_annotations: bool,
     generic_annotation_scopes: &HashMap<ResolutionScopeId, ResolutionScopeId>,
     generic_runtime_scopes: &HashSet<ResolutionScopeId>,
 ) {
+    let (moves, stores) = evaluation_order(nodes, future_annotations);
+    // An operation inside a moved range keeps its relative position there.
+    let evaluated = |start: usize, end: usize| {
+        moves
+            .partition_point(|range| range.0 <= start)
+            .checked_sub(1)
+            .filter(|&index| end <= moves[index].1)
+            .map(|index| moves[index].2 + (start - moves[index].0))
+    };
+    for timing in &mut p.facts.binding_event_timings {
+        if let Some(&commit) = stores.get(&(timing.entry_byte, timing.commit_byte))
+            && p.facts.binding_events[timing.event as usize].kind
+                == ResolutionBindingEventKind::Assign
+        {
+            timing.commit_byte = commit;
+        } else if let Some(entry) = evaluated(timing.entry_byte, timing.commit_byte) {
+            timing.commit_byte = entry + (timing.commit_byte - timing.entry_byte);
+            timing.entry_byte = entry;
+        }
+    }
     let write_points = p
         .facts
         .binding_event_timings
@@ -257,11 +278,10 @@ pub(super) fn finish(
                     // Postponed type syntax observes the completed module,
                     // independently of the source occurrence's coordinates.
                     module_end
+                } else if let Some(&point) = write_points.get(&identifier.site) {
+                    point
                 } else {
-                    write_points
-                        .get(&identifier.site)
-                        .copied()
-                        .unwrap_or(site.start_byte)
+                    evaluated(site.start_byte, site.end_byte).unwrap_or(site.start_byte)
                 },
                 kind: if deferred {
                     ResolutionBindingObservationKind::Deferred
@@ -340,6 +360,132 @@ pub(super) fn finish(
             .get(&(operand.start_byte(), operand.end_byte()))
             .copied();
     }
+}
+
+/// `(source start, source end, evaluation start)` of one moved range.
+type Move = (usize, usize, usize);
+
+/// CPython evaluation order inside an annotated assignment or a def header,
+/// where it differs from source order, as `(source start, source end,
+/// evaluation start)` ranges sorted by source start. Without `from __future__
+/// import annotations`, an assignment in a module or class body evaluates its
+/// value, stores the target, and then evaluates the annotation. A def header
+/// evaluates every default before any annotation, and annotates regular
+/// positional parameters before positional-only ones (CPython 3.12
+/// `compiler_visit_annotations`). The return annotation already follows them.
+///
+/// Packed ranges keep their widths and stay strictly inside their owner, so a
+/// commit at the owner's end (such as an enclosing class that ends with this
+/// statement) stays later. The separators between
+/// source ranges (`:`, `=`, `,` and parameter names) give that room; an owner
+/// whose recovered syntax lacks it keeps source order.
+///
+/// The second result maps an annotated assignment's `(entry, commit)` to its
+/// store's evaluation commit, after the value and before the annotation.
+fn evaluation_order(
+    nodes: &[Node<'_>],
+    future_annotations: bool,
+) -> (Vec<Move>, HashMap<(usize, usize), usize>) {
+    // Ranges in evaluation order from `start`, one byte apart, if the last
+    // ends before `limit`; also returns that end.
+    fn pack(ranges: &[Node<'_>], start: usize, limit: usize) -> Option<(Vec<Move>, usize)> {
+        let mut packed = Vec::with_capacity(ranges.len());
+        let mut end = start;
+        for range in ranges {
+            let at = if packed.is_empty() { start } else { end + 1 };
+            end = at + range.byte_range().len();
+            packed.push((range.start_byte(), range.end_byte(), at));
+        }
+        (end < limit).then_some((packed, end))
+    }
+    let mut moves = Vec::new();
+    let mut stores = HashMap::default();
+    if future_annotations {
+        return (moves, stores);
+    }
+    for node in nodes {
+        match node.kind() {
+            "assignment" if crate::syntax::python_assignment_annotation_is_evaluated(*node) => {
+                let (Some(left), Some(annotation), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    continue;
+                };
+                // The annotation starts at the store, without a gap, so its
+                // first read observes the completed store.
+                let Some((mut packed, store)) =
+                    pack(&[right, left], node.start_byte(), node.end_byte())
+                else {
+                    continue;
+                };
+                if store + annotation.byte_range().len() >= node.end_byte() {
+                    continue;
+                }
+                packed.push((annotation.start_byte(), annotation.end_byte(), store));
+                stores.insert((node.start_byte(), node.end_byte()), store);
+                moves.extend(packed);
+            }
+            "function_definition" => {
+                let Some(parameters) = node.child_by_field_name("parameters") else {
+                    continue;
+                };
+                let mut defaults = Vec::new();
+                let mut positional = Vec::new();
+                let mut positional_only = Vec::new();
+                // `*args` and keyword-only annotations, then `**kwargs`.
+                let mut variadic = Vec::new();
+                let mut keyword = Vec::new();
+                let mut keyword_only = false;
+                for parameter in named_children_iter(parameters) {
+                    match parameter.kind() {
+                        "positional_separator" => {
+                            positional_only = std::mem::take(&mut positional);
+                            continue;
+                        }
+                        "keyword_separator" => {
+                            keyword_only = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    defaults.extend(parameter.child_by_field_name("value"));
+                    let annotation = parameter.child_by_field_name("type");
+                    match crate::declarations::python_parameter_splat(parameter) {
+                        Some(crate::declarations::PythonParameterSplat::Positional) => {
+                            keyword_only = true;
+                            variadic.extend(annotation);
+                        }
+                        Some(crate::declarations::PythonParameterSplat::Keyword) => {
+                            keyword.extend(annotation);
+                        }
+                        None if keyword_only => variadic.extend(annotation),
+                        None => positional.extend(annotation),
+                    }
+                }
+                let order = defaults
+                    .into_iter()
+                    .chain(positional)
+                    .chain(positional_only)
+                    .chain(variadic)
+                    .chain(keyword)
+                    .collect::<Vec<_>>();
+                if order.is_sorted_by_key(|range| range.start_byte()) {
+                    continue;
+                }
+                // Within the parentheses, before any commit at their end.
+                if let Some((packed, _)) =
+                    pack(&order, parameters.start_byte() + 1, parameters.end_byte())
+                {
+                    moves.extend(packed);
+                }
+            }
+            _ => {}
+        }
+    }
+    moves.sort_unstable();
+    (moves, stores)
 }
 
 pub(super) fn predicate(p: &mut Producer<'_, '_>, node: Node<'_>, site: ResolutionSiteId) {

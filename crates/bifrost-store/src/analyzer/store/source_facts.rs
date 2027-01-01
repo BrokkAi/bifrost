@@ -1434,7 +1434,7 @@ fn encode_structural_facts(
 }
 
 fn cancelled() -> StoreError {
-    StoreError::new("source fact persistence was cancelled")
+    StoreError::cancelled("source fact persistence was cancelled")
 }
 
 #[doc(hidden)]
@@ -2526,6 +2526,25 @@ mod roundtrip_properties {
             }
         });
         }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22714: cancelled source-fact persistence returned an untyped StoreError, so is_cancelled() was false"
+    )]
+    fn cancelled_publication_reports_typed_cancellation() {
+        let facts = seal_fixture_facts();
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("cancel.db")).unwrap();
+        store.conn.execute(move |conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO blobs(blob_oid,lang) VALUES('1111111111111111111111111111111111111111','fixture')", []).unwrap();
+            let blob_id = tx.last_insert_rowid();
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+            let error = insert_source_facts_tx(None, &tx, blob_id, brokk_bifrost_store_api::structural_vocabulary::StructuralFormatIdentity::new(SOURCE_FACTS_VERSION, None), &facts, SourceDeclarationLinks::default(), &cancellation).unwrap_err();
+            assert!(error.is_cancelled(), "{error}");
+            tx.rollback().unwrap();
+        });
     }
     /// The words a malformed blob persists (#21856): written through the common
     /// structural insert, read back equal to what the collector produced, shared

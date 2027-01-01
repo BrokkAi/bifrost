@@ -832,7 +832,7 @@ Each effect is tagged by `kind`. `event` is a stable ID that names the effect.
 | --- | --- | --- |
 | `allocation` | `event`, `output` | The procedure allocates a new object into `output`. |
 | `call` | `event`, `callee` | The procedure calls another summary in the same pack. `callee` is that summary's `id` (`summary.unbound_callee`). |
-| `escape` | `event`, `input` | The input escapes to storage that the summary does not model. |
+| `escape` | `event`, `input` | The input leaves the analyzed program to a terminal consumer, such as a file, socket, log or child process. Heap and ownership analysis use this to close the call's gap for that value. Taint treats it as inert: it adds no flow, sink or gap. A `complete` summary must therefore declare a transfer for every route by which the value comes back into the program, such as the receiver, another argument or the return value. A procedure that runs caller-supplied code with the value must be `partial`. |
 | `unknown_call` | `event`, `input` | The procedure passes the input to code that the summary does not model. |
 | `unknown_call_boundary` | `event` | The procedure calls code that the summary does not model. |
 | `ambiguous_call` | `event`, `input`, `candidates` | The procedure calls one of the named summaries. At least one, at most 4,096 candidates. |

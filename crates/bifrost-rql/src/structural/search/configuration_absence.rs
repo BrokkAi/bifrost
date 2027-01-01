@@ -123,12 +123,7 @@ fn matches_in_region(
 ) -> Option<bool> {
     let mut undecodable = false;
     for &index in region {
-        let candidate = ConfigurationFactValue {
-            file: value.file.clone(),
-            document: Arc::clone(&value.document),
-            source: Arc::clone(&value.source),
-            index,
-        };
+        let candidate = value.at_index(index);
         match fact_matches_filter(&candidate, filter) {
             Ok(true) => return Some(true),
             Ok(false) => {}

@@ -682,12 +682,14 @@ impl RustSourceStorage for AnalyzerStore {
                             "invalid Rust expanding-attribute context starts for context={context:?}: {error}"
                         ))
                     })?;
-                assert!(
-                    expanding_attribute_starts
-                        .windows(2)
-                        .all(|pair| pair[0] < pair[1]),
-                    "Rust expanding-attribute context starts ascend: context={context:?}, starts={expanding_attribute_starts:?}"
-                );
+                if expanding_attribute_starts
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(StoreError::corrupt(format!(
+                        "Rust expanding-attribute context starts ascend: context={context:?}, starts={expanding_attribute_starts:?}"
+                    )));
+                }
                 let fact = RustSourceContextFact {
                     context,
                     parent,
@@ -2607,6 +2609,104 @@ impl crate::analyzer::store::resolution_operation::SelectedMacroSourceRows for R
         invocation: brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId,
     ) -> Result<brokk_bifrost_rust::macro_matcher::RustMacroItemContainer> {
         rust_macro_item_container(connection, blob_id, invocation)
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_read_tests {
+    use super::*;
+    use crate::analyzer::store::test_blob_oid;
+    use brokk_bifrost_test_macros::hardwon;
+
+    struct RustAdapter;
+
+    impl StoreLanguageAdapter for RustAdapter {
+        fn language(&self) -> Language {
+            Language::Rust
+        }
+    }
+
+    #[test]
+    #[hardwon("#7255: duplicate or descending expanding-attribute starts panicked hierarchy reads")]
+    fn rust_hierarchy_rejects_nonascending_expanding_attribute_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path().to_path_buf(), "lib.rs");
+        let oid = test_blob_oid(b"lib.rs");
+        for json in ["[1,1]", "[2,1]"] {
+            // Corrupt reads withdraw the publication, so publish each case independently.
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            store.conn.execute_fixture(move |conn| {
+                let format = structural_format_identity(Language::Rust);
+                conn.execute(
+                    "INSERT INTO blobs(id, blob_oid, lang, generation) VALUES(1, ?1, 'rust', ?2)",
+                    params![oid.to_string(), GenerationId::BOOTSTRAP.get()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_meta(
+                        blob_id, lang, contains_tests, content_package, stored_unit_count,
+                        range_count, signature_count, signature_metadata_count, supertype_count,
+                        child_count, import_statement_count, type_identifier_count, is_complete
+                     ) VALUES(1, 'rust', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO source_fact_manifests(
+                        blob_id, facts_version, source_bytes, occurrence_count, declaration_count,
+                        declaration_unit_count, node_count, role_count, occurrence_role_count,
+                        logical_rows, payload_bytes, publication_state, structural_format_identity
+                     ) VALUES(1, ?1, 6, 1, 0, 0, 0, 0, 0, 1, 0, 'building', ?2)",
+                    params![
+                        format.facts_version,
+                        format.witness.as_ref().map(|w| w.as_slice())
+                    ],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "INSERT INTO source_rust_manifests(
+                        blob_id, module_facts_version, root_occurrence_id, root_start_byte,
+                        root_end_byte, root_provenance, item_facts_version, logical_rows,
+                        payload_bytes, macro_facts_version, type_forms_version, macro_contexts_version,
+                        census_version, impl_count, boundary_count, arguments_version
+                     ) VALUES(1, 1, 0, 0, 6, 0, 2, 1, 0, 1, 1, 1, 1, 0, 0, 1);
+                     INSERT INTO source_rust_module_scopes VALUES(1, 0, NULL, NULL, '', 0, NULL);
+                     INSERT INTO source_rust_module_inventory VALUES(1, 0, 0, NULL, '');
+                     INSERT INTO source_rust_item_syntax VALUES(1, 0, 0);",
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO source_rust_item_contexts(
+                        blob_id, occurrence_id, ordinal, context_kind, start_byte, end_byte,
+                        provenance, expanding_attribute_starts
+                     ) VALUES(1, 0, 0, 0, 0, 6, 0, jsonb(?1))",
+                    [json],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE source_fact_manifests SET publication_state = 'complete' WHERE blob_id = 1",
+                    [],
+                )
+                .unwrap();
+            });
+            let error = match store.rust_hierarchy_source_facts(
+                oid,
+                GenerationId::BOOTSTRAP,
+                &RustAdapter,
+                &file,
+                &|| true,
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("accepted nonascending starts {json}"),
+            };
+            assert!(error.is_corrupt(), "{json}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("expanding-attribute context starts ascend"),
+                "{json}: {error}"
+            );
+        }
     }
 }
 

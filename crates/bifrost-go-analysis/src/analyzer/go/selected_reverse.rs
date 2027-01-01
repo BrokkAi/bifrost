@@ -181,24 +181,55 @@ pub(crate) fn go_selected_inverse_with_dispatch(
     }
 }
 
+pub(crate) struct GoUsageInverse {
+    pub(crate) references: EdgeDerivationResult,
+    pub(crate) paths: Vec<String>,
+    pub(crate) build: brokk_bifrost_go::package_discovery::GoBuildConfiguration,
+}
+
 pub(crate) fn go_selected_inverse_for_usage_scope(
     go: &GoAnalyzer,
     target: &CodeUnit,
     scope: &UsageScanScope<'_>,
     cancellation: &CancellationToken,
     memo: &mut GoReverseConfirmationMemo,
-) -> GoSelectedReverseOutcome<EdgeDerivationResult> {
-    match go_selected_inverse_for_inner(
+) -> GoSelectedReverseOutcome<GoUsageInverse> {
+    go_selected_inverse_for_usage(
         go,
         target,
         scope.includes_tests(),
         scope.explicit_candidate_files(),
         cancellation,
+        memo,
+    )
+}
+
+pub(crate) fn go_selected_inverse_for_usage(
+    go: &GoAnalyzer,
+    target: &CodeUnit,
+    include_tests: bool,
+    explicit: Option<&HashSet<ProjectFile>>,
+    cancellation: &CancellationToken,
+    memo: &mut GoReverseConfirmationMemo,
+) -> GoSelectedReverseOutcome<GoUsageInverse> {
+    let mut paths = Vec::new();
+    let build = go.selected_build_configuration();
+    match go_selected_inverse_collecting(
+        go,
+        target,
+        include_tests,
+        explicit,
+        cancellation,
         false,
         None,
         memo,
+        Some(&mut paths),
     ) {
-        Ok(outcome) => outcome.map(|answer| answer.references),
+        Ok(outcome) => outcome.map(|answer| GoUsageInverse {
+            references: answer.references,
+            paths,
+            build,
+        }),
         Err(error) => {
             use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
                 SelectedReverseStoreFailure, record_selected_reverse_store_error,
@@ -262,11 +293,39 @@ fn go_selected_inverse_for_inner(
     explicit_candidates: Option<&HashSet<ProjectFile>>,
     cancellation: &CancellationToken,
     record_initial_rename_phases: bool,
+    rename_check: Option<(
+        &str,
+        &mut Option<brokk_bifrost_analysis::analyzer::rename::RenameFailure>,
+    )>,
+    memo: &mut GoReverseConfirmationMemo,
+) -> Result<GoSelectedReverseOutcome<GoSelectedInverse>> {
+    go_selected_inverse_collecting(
+        go,
+        target,
+        include_tests,
+        explicit_candidates,
+        cancellation,
+        record_initial_rename_phases,
+        rename_check,
+        memo,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn go_selected_inverse_collecting(
+    go: &GoAnalyzer,
+    target: &CodeUnit,
+    include_tests: bool,
+    explicit_candidates: Option<&HashSet<ProjectFile>>,
+    cancellation: &CancellationToken,
+    record_initial_rename_phases: bool,
     mut rename_check: Option<(
         &str,
         &mut Option<brokk_bifrost_analysis::analyzer::rename::RenameFailure>,
     )>,
     memo: &mut GoReverseConfirmationMemo,
+    mut outside_build: Option<&mut Vec<String>>,
 ) -> Result<GoSelectedReverseOutcome<GoSelectedInverse>> {
     if cancellation.is_cancelled() {
         return Ok(GoSelectedReverseOutcome::Cancelled);
@@ -286,6 +345,9 @@ fn go_selected_inverse_for_inner(
     // Normalize the declaration in its owner context before searching every
     // context whose build list holds the source-bearing provider.
     let Some(own_profile) = go.context_profile_for_file(&path) else {
+        if cancellation.is_cancelled() {
+            return Ok(GoSelectedReverseOutcome::Cancelled);
+        }
         return Ok(GoSelectedReverseOutcome::TargetUncovered(format!(
             "the target has no Go context: {path}"
         )));
@@ -295,15 +357,16 @@ fn go_selected_inverse_for_inner(
         .analyzer_store()
         .go_contexts_for_file(snapshot, &base, &path)?;
     if contexts.is_empty() {
+        if cancellation.is_cancelled() {
+            return Ok(GoSelectedReverseOutcome::Cancelled);
+        }
         return Ok(GoSelectedReverseOutcome::Unavailable(format!(
             "Go target placement changed during context selection: {path}"
         )));
     }
     contexts.sort_by_key(|(_, profile)| *profile != own_profile);
-    let mut bound_publications: std::collections::BTreeMap<_, _> = contexts
-        .iter()
-        .map(|(context, _)| (context.context_id, context.clone()))
-        .collect();
+    // Each completed operation contributes at least its own bound context.
+    let mut bound_publications = std::collections::BTreeMap::new();
     let mut answer = EdgeDerivationResult {
         edges: Vec::new(),
         completeness: EdgeCompleteness::Complete,
@@ -331,6 +394,7 @@ fn go_selected_inverse_for_inner(
             check,
             memo,
             &mut bound_publications,
+            outside_build.as_deref_mut(),
         )? {
             GoSelectedReverseOutcome::Ready(part) => {
                 if let Some((_, existing)) = rename_check.as_mut()
@@ -425,6 +489,7 @@ fn go_selected_inverse_in_context(
         i64,
         brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextIdentity,
     >,
+    outside_build: Option<&mut Vec<String>>,
 ) -> Result<GoSelectedReverseOutcome<GoSelectedInverse>> {
     if cancellation.is_cancelled() {
         return Ok(GoSelectedReverseOutcome::Cancelled);
@@ -483,6 +548,11 @@ fn go_selected_inverse_in_context(
         let path =
             brokk_bifrost_core::path_utils::normalize_pattern(&file.rel_path().to_string_lossy());
         let Some(mount) = operation.mount_table().mount_for_path("go", &path)? else {
+            #[cfg(test)]
+            super::cancel_at("reverse_mount");
+            if cancellation.is_cancelled() {
+                return Ok(GoSelectedReverseOutcome::Cancelled);
+            }
             return Ok(GoSelectedReverseOutcome::Unavailable(format!(
                 "{:?}",
                 SelectedResolutionUnavailable::MissingBlob {
@@ -603,51 +673,165 @@ fn go_selected_inverse_in_context(
     };
     drop(confirmation_phase);
     if let Some((new_name, conflict)) = rename_check {
-        let references = confirmed
+        let capture_phase = go_rename_phase(GoRenamePhase::CaptureCheck);
+        // Every edited site is Direct. Shadowed occurrences keep their binding.
+        let mut direct = confirmed
             .references
             .iter()
-            .filter_map(|reference| {
-                let metadata = reference.answer.site_metadata()?;
-                if !metadata.unqualified() {
-                    return None;
+            .filter(|reference| {
+                reference.dispatch
+                    == brokk_bifrost_resolution::operation::go::GoReverseDispatchDecision::Direct
+            })
+            .collect::<Vec<_>>();
+        direct.sort_by(|left, right| {
+            left.locator
+                .relative_path()
+                .cmp(right.locator.relative_path())
+        });
+        let mut references = Vec::new();
+        let mut edited_files = Vec::new();
+        let mut refusal = None;
+        // One file at a time: read and parse it once, and release it before
+        // the next file.
+        'files: for file_references in direct
+            .chunk_by(|left, right| left.locator.relative_path() == right.locator.relative_path())
+        {
+            if cancellation.is_cancelled() {
+                return Ok(GoSelectedReverseOutcome::Cancelled);
+            }
+            let relative_path = file_references[0].locator.relative_path();
+            let Some(source) =
+                go.indexed_source(&ProjectFile::new(go.inner.project().root(), relative_path))
+            else {
+                refusal = Some(format!(
+                    "Go rename cannot certify source in {relative_path}"
+                ));
+                break;
+            };
+            let mut tree = None;
+            let mut mount_ordinal = None;
+            for reference in file_references {
+                let Some(metadata) = reference.answer.site_metadata() else {
+                    refusal = Some(format!(
+                        "Go rename cannot certify reference in {relative_path}"
+                    ));
+                    break 'files;
+                };
+                let start = metadata.start_byte();
+                let end = metadata.end_byte();
+                let Some(spelling) = source.get(start..end) else {
+                    refusal = Some(format!("Go rename cannot certify range in {relative_path}"));
+                    break 'files;
+                };
+                if spelling != target.identifier() {
+                    continue;
                 }
-                let site = reference.locator.source_site()?;
-                let source = go.indexed_source(&ProjectFile::new(
-                    go.inner.project().root(),
-                    reference.locator.relative_path(),
-                ))?;
-                (source.get(metadata.start_byte()..metadata.end_byte())
-                    == Some(target.identifier()))
-                .then_some((reference.locator.relative_path(), site))
-            })
-            .map(|(relative_path, site)| {
-                let mount = operation
-                    .mount_table()
-                    .mount_for_path("go", relative_path)?
-                    .ok_or_else(|| {
-                        StoreError::new(format!(
-                            "selected Go rename reference has no mount: {relative_path}"
-                        ))
-                    })?;
-                Ok((mount.ordinal().get(), site.get()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let capture_phase = go_rename_phase(GoRenamePhase::CaptureCheck);
-        *conflict = operation
-            .go_rename_conflict(
+                if target.is_class() {
+                    if tree.is_none() && cancellation.is_cancelled() {
+                        return Ok(GoSelectedReverseOutcome::Cancelled);
+                    }
+                    // An embedded field also declares a selector. A lexical proof
+                    // cannot establish that the selector's uses remain bound.
+                    let Some(node) = tree
+                        .get_or_insert_with(|| go.memo_caches.tree_cache.parse(&source))
+                        .as_ref()
+                        .and_then(|tree| {
+                            tree.root_node().named_descendant_for_byte_range(start, end)
+                        })
+                    else {
+                        refusal = Some(format!(
+                            "Go rename cannot certify type reference in {relative_path}"
+                        ));
+                        break 'files;
+                    };
+                    if std::iter::successors(Some(node), |node| node.parent())
+                        .take_while(|node| node.kind() != "type_arguments")
+                        .find(|node| node.kind() == "field_declaration")
+                        .is_some_and(|field| field.child_by_field_name("name").is_none())
+                    {
+                        refusal = Some(format!(
+                            "Go rename cannot certify embedded field selectors in {relative_path}"
+                        ));
+                        break 'files;
+                    }
+                }
+                let ordinal = match mount_ordinal {
+                    Some(ordinal) => ordinal,
+                    None => {
+                        let mount = operation
+                            .mount_table()
+                            .mount_for_path("go", relative_path)?
+                            .ok_or_else(|| {
+                                if cancellation.is_cancelled() {
+                                    return StoreError::cancelled(
+                                        "Go rename reference lookup cancelled",
+                                    );
+                                }
+                                StoreError::new(format!(
+                                    "selected Go rename reference has no mount: {relative_path}"
+                                ))
+                            })?;
+                        edited_files.push((mount.ordinal().get(), relative_path));
+                        *mount_ordinal.insert(mount.ordinal().get())
+                    }
+                };
+                if !metadata.unqualified() {
+                    continue;
+                }
+                let Some(site) = reference.locator.source_site() else {
+                    refusal = Some(format!(
+                        "Go rename cannot certify lexical site in {relative_path}"
+                    ));
+                    break 'files;
+                };
+                references.push((ordinal, site.get()));
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Ok(GoSelectedReverseOutcome::Cancelled);
+        }
+        *conflict = if refusal.is_some() {
+            refusal
+        } else {
+            operation.go_rename_conflict(
                 rename_context.as_ref().expect("rename context"),
                 target,
                 &references,
+                &edited_files,
                 new_name,
                 cancellation,
             )?
-            .map(
-                |message| brokk_bifrost_analysis::analyzer::rename::RenameFailure {
-                    kind: "capture_or_rebinding",
-                    message,
-                },
-            );
+        }
+        .map(
+            |message| brokk_bifrost_analysis::analyzer::rename::RenameFailure {
+                kind: "capture_or_rebinding",
+                message,
+            },
+        );
+        // The first context checks the shared build profile and binds the
+        // publications behind file membership for the final recheck.
+        if conflict.is_none() && bound_publications.is_empty() {
+            let files = operation.go_outside_build_files(target, Some(new_name), cancellation)?;
+            if let Some(first) = files.first() {
+                let more = match files.len() - 1 {
+                    0 => String::new(),
+                    count => format!(" (and {count} more)"),
+                };
+                *conflict = Some(brokk_bifrost_analysis::analyzer::rename::RenameFailure {
+                    kind: "incomplete_analysis",
+                    message: format!(
+                        "Go file outside the selected build may reference `{}` or bind `{new_name}`: {first}{more}",
+                        target.identifier()
+                    ),
+                });
+            }
+        }
         drop(capture_phase);
+    }
+    if let Some(paths) = outside_build
+        && bound_publications.is_empty()
+    {
+        *paths = operation.go_outside_build_files(target, None, cancellation)?;
     }
     if go.inner.project().analysis_generation() != generation {
         return Ok(GoSelectedReverseOutcome::Stale(
@@ -833,8 +1017,10 @@ fn resolve_go_reverse_receiver_anchor_member(
     };
     let path = candidate.locator.relative_path();
     if let Some(binding) = anchor.binding.as_ref() {
-        if let Some(initializer) = binding.initializer.as_ref() {
-            return resolve_go_reverse_binding_initializer_member(
+        // Both binding routes resolve the binding's first member; a selector
+        // chain such as `x.f.M` then still needs its follow-up member `M`.
+        let first_member = if let Some(initializer) = binding.initializer.as_ref() {
+            resolve_go_reverse_binding_initializer_member(
                 operation,
                 context_id,
                 candidate,
@@ -842,30 +1028,31 @@ fn resolve_go_reverse_receiver_anchor_member(
                 initializer,
                 &binding.member_name,
                 cancellation,
-            );
-        }
-        let Some((package_id, source_role, binding_anchor)) = operation
-            .go_point_binding_type_anchor(
+            )?
+        } else {
+            let Some((package_id, source_role, binding_anchor)) = operation
+                .go_point_binding_type_anchor(
+                    context_id,
+                    path,
+                    binding.declaration_start_byte,
+                    binding.declaration_end_byte,
+                    &binding.member_name,
+                    cancellation,
+                )?
+            else {
+                return Ok(GoReceiverAnchorMember::Unknown);
+            };
+            if package_id != candidate.package_id || source_role != candidate.source_role {
+                return Ok(GoReceiverAnchorMember::Unknown);
+            }
+            operation.resolve_go_receiver_anchor_member(
                 context_id,
-                path,
-                binding.declaration_start_byte,
-                binding.declaration_end_byte,
-                &binding.member_name,
+                package_id,
+                &source_role,
+                &binding_anchor,
                 cancellation,
             )?
-        else {
-            return Ok(GoReceiverAnchorMember::Unknown);
         };
-        if package_id != candidate.package_id || source_role != candidate.source_role {
-            return Ok(GoReceiverAnchorMember::Unknown);
-        }
-        let first_member = operation.resolve_go_receiver_anchor_member(
-            context_id,
-            package_id,
-            &source_role,
-            &binding_anchor,
-            cancellation,
-        )?;
         let Some(followup_member_name) = binding.followup_member_name.as_ref() else {
             return Ok(first_member);
         };
@@ -876,8 +1063,8 @@ fn resolve_go_reverse_receiver_anchor_member(
         let field_anchor = GoReceiverTypeAnchor::field_type(member, anchor.member_name.clone());
         return operation.resolve_go_receiver_anchor_member(
             context_id,
-            package_id,
-            &source_role,
+            candidate.package_id,
+            &candidate.source_role,
             &field_anchor,
             cancellation,
         );
@@ -1076,6 +1263,14 @@ fn project_confirmed_references(
         .map(|range| (target.source().clone(), range))
         .collect::<Vec<_>>();
     let mut reasons = Vec::new();
+    if confirmed.linkname {
+        reasons.push(EdgeIncompleteReason::UsageAnalysisFailed {
+            reason_kind: "go_linkname".to_owned(),
+            reason:
+                "A //go:linkname directive may reference this declaration through a linker alias"
+                    .to_owned(),
+        });
+    }
     if confirmed.family.family_incomplete {
         reasons.push(EdgeIncompleteReason::InverseIndexResolutionIncomplete);
     }
@@ -7297,6 +7492,72 @@ var value b.T
         );
     }
 
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23855: Go reverse summary alias traversal skipped target_declaration on alias exports"
+    )]
+    #[test]
+    fn selected_go_inverse_matches_alias_target_declaration_without_fallback() {
+        const A: &str = r#"package a
+
+type T struct { Value int }
+type Alias = T
+"#;
+        const B: &str = r#"package b
+
+import "example.test/transitive/a"
+
+type Alias = a.Alias
+"#;
+        const C: &str = r#"package c
+
+import (
+	"example.test/transitive/a"
+	"example.test/transitive/b"
+)
+
+var direct a.Alias
+var chained b.Alias
+"#;
+
+        let (fixture, analyzer) =
+            transitive_fixture(&[("a/a.go", A), ("b/b.go", B), ("c/c.go", C)]);
+        let target = target_at(&analyzer, &fixture, "a/a.go", "Alias");
+        brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_alias_fallbacks_for_test();
+        let answer = inverse(&analyzer, &target);
+        assert_eq!(
+            answer.completeness,
+            EdgeCompleteness::Complete,
+            "{answer:#?}"
+        );
+        let paths = edge_paths(&answer);
+        assert!(
+            paths.contains("b/b.go"),
+            "direct alias target reference in b.Alias must be confirmed: {answer:#?}"
+        );
+        assert!(
+            paths.contains("c/c.go"),
+            "direct and chained references to a.Alias in c must be confirmed: {answer:#?}"
+        );
+        assert_eq!(
+            answer
+                .edges
+                .iter()
+                .filter(|edge| edge.site.file == fixture.file("c/c.go"))
+                .count(),
+            2,
+            "both direct a.Alias and chained b.Alias sites in c must resolve to a.Alias: {answer:#?}"
+        );
+        assert_eq!(
+            brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_alias_fallbacks_for_test(),
+            0,
+            "summary confirmation must match alias target_declaration without alias fallback"
+        );
+        assert!(
+            answer.edges.iter().all(|edge| edge.target == target),
+            "publish only the selected a.Alias declaration: {answer:#?}"
+        );
+    }
+
     #[test]
     fn incomplete_go_package_inventory_never_publishes_complete_absence() {
         let (fixture, analyzer) = fixture();
@@ -8046,14 +8307,20 @@ func use() {
         persist_selected_go_sources(&analyzer);
         brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::reset_go_reverse_qualified_imports_for_test();
         let target = target_at(&analyzer, &fixture, "provider/api.go", "Helper");
-        let renamed = crate::analyzer::go::native_rename::go_native_rename(
+        let (original, conflict) = go_selected_inverse_for_rename_original(
             &analyzer,
-            fixture.project(),
             &target,
             "Assist",
             &CancellationToken::new(),
-        )
-        .expect("complete qualified summary rows confirm every candidate site");
+        );
+        let GoSelectedReverseOutcome::Ready(original) = original else {
+            panic!("the rename inverse is answered from selected rows: {original:?}");
+        };
+        assert_eq!(
+            original.completeness,
+            EdgeCompleteness::Complete,
+            "build-selection-only provider gaps keep the rename inverse complete: {original:#?}"
+        );
         let qualified_imports = brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::last_go_reverse_qualified_imports_for_test();
         assert_eq!(
             qualified_imports.len(),
@@ -8066,10 +8333,35 @@ func use() {
                 .all(|(_, _, import_id)| import_id.is_some()),
             "the stored qualifier path selects exact source import IDs: {qualified_imports:?}"
         );
-        assert_eq!(renamed.files.len(), 5, "{renamed:#?}");
+        let call_files = original
+            .edges
+            .iter()
+            .map(|edge| edge.site.file.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            call_files,
+            [
+                "provider/other.go",
+                "client/one.go",
+                "client/two.go",
+                "client/build_constrained.go"
+            ]
+            .into_iter()
+            .map(|path| fixture.file(path))
+            .collect::<BTreeSet<_>>(),
+            "every candidate call site is confirmed: {original:#?}"
+        );
+        // A source-inventory context does not prove selected-build membership,
+        // so the build-constrained caller still blocks the rename itself.
+        let conflict = conflict.expect("an unproven build membership refuses the rename");
+        assert_eq!(conflict.kind, "incomplete_analysis", "{conflict:?}");
         assert!(
-            renamed.files.iter().all(|file| !file.edits.is_empty()),
-            "every selected declaration and confirmed use has an edit: {renamed:#?}"
+            conflict.message.contains("outside the selected build")
+                && conflict
+                    .message
+                    .contains("may reference `Helper` or bind `Assist`")
+                && conflict.message.contains("client/build_constrained.go"),
+            "{conflict:?}"
         );
     }
 
@@ -9329,7 +9621,6 @@ Candidate.Err: example.test/transitive/shadow.Need.Err: Satisfies
             rows,
             [
                 ("broken", false, true),
-                ("broken.test", false, true),
                 ("external_only", true, false),
                 ("ignored_and_tests", true, false),
                 ("internal_only", true, false),
@@ -9698,5 +9989,42 @@ Candidate.Err: example.test/transitive/shadow.Need.Err: Satisfies
             .filter(|(index, _)| !found.contains(&format!("p/p.go:{}", index + 5)))
             .collect::<Vec<_>>();
         assert!(closed && missing.is_empty(), "{closed} {missing:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: explicit Go reverse candidate reported MissingBlob after cancellation"
+    )]
+    fn go_late_stop_reverse_missing_mount() {
+        let (project, go) = go_fixture(
+            "example.test/native",
+            &[("main.go", "package app\nfunc Run() {}\n")],
+        );
+        let target = target_at(&go, &project, "main.go", "Run");
+        let files = [project.file("missing.go")].into_iter().collect();
+        let run = |token: &CancellationToken| {
+            go_selected_inverse_for_inner(
+                &go,
+                &target,
+                true,
+                Some(&files),
+                token,
+                false,
+                None,
+                &mut GoReverseConfirmationMemo::default(),
+            )
+            .unwrap()
+        };
+        let token = CancellationToken::new();
+        assert!(
+            matches!(run(&token),GoSelectedReverseOutcome::Unavailable(message) if message.contains("MissingBlob"))
+        );
+        let guard = super::super::arm_cancel_at("reverse_mount", &token);
+        let outcome = run(&token);
+        guard.assert_fired();
+        assert!(
+            matches!(outcome, GoSelectedReverseOutcome::Cancelled),
+            "{outcome:?}"
+        );
     }
 }

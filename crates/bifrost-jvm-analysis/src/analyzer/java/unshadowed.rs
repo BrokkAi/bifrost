@@ -39,7 +39,7 @@ use brokk_bifrost_jvm::java::graph_support::JavaSource;
 use brokk_bifrost_jvm::java::graph_support::{
     JavaTypeName, java_declared_type_parameters, java_same_file_candidates,
     java_source_class_by_fqn, java_type_parameter_in_scope, java_type_parameter_name_node,
-    resolve_java_lexical_type_name,
+    resolve_java_header_type_name,
 };
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, static_import_path};
 use tree_sitter::Node;
@@ -399,14 +399,19 @@ fn implicit_class_supertype(kind: &str) -> Option<&'static str> {
 
 // Match java_direct_ancestors' source edge resolution, without acquiring an
 // external index for an edge that is already settled in workspace source.
+// `Err` is a blocked local header: no lower tier may answer for it.
 fn source_supertype(
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
     unit: &CodeUnit,
     raw: &str,
-) -> Option<CodeUnit> {
-    resolve_java_lexical_type_name(java, unit, raw)
-        .or_else(|| java.resolve_imported_type_name(token, unit.source(), raw))
+) -> Result<Option<CodeUnit>, ()> {
+    use brokk_bifrost_jvm::java::graph::return_type::LexicalTypeResolution::*;
+    match resolve_java_header_type_name(java, token, unit, raw) {
+        Resolved(found) => Ok(Some(found)),
+        Blocked | Stopped => Err(()),
+        NotFound => Ok(java.resolve_imported_type_name(token, unit.source(), raw)),
+    }
 }
 
 // The conservative scope proof uses a ready surface. Keep its traversal
@@ -454,24 +459,25 @@ fn read_member_type_closure(
                             java.inner.import_info_of(site.token, unit.source())
                         });
                     }
-                    let supertype = source_supertype(java, site.token, &unit, &raw)
-                        .map(ClosureMember::Workspace)
-                        .or_else(|| {
-                            ScopeCheck {
-                                java,
-                                packs: packs.clone(),
-                                selected_jdk_identity,
-                                external: external.get().ok()?,
-                                file: unit.source(),
-                                site,
-                                simple_name,
-                                type_names,
-                            }
-                            .supertype_member(
-                                unit.source(),
-                                &JavaTypeName::from_normalized_spelling(&raw)?,
-                            )
-                        });
+                    let Ok(supertype) = source_supertype(java, site.token, &unit, &raw) else {
+                        return ClosureReading::Uninspectable;
+                    };
+                    let supertype = supertype.map(ClosureMember::Workspace).or_else(|| {
+                        ScopeCheck {
+                            java,
+                            packs: packs.clone(),
+                            selected_jdk_identity,
+                            external: external.get().ok()?,
+                            file: unit.source(),
+                            site,
+                            simple_name,
+                            type_names,
+                        }
+                        .supertype_member(
+                            unit.source(),
+                            &JavaTypeName::from_normalized_spelling(&raw)?,
+                        )
+                    });
                     match supertype {
                         Some(supertype) => worklist.push(supertype),
                         None => return ClosureReading::Uninspectable,
@@ -570,7 +576,7 @@ pub(crate) fn resolve_java_direct_external_supertypes(
     }
     let mut supertypes = DirectExternalSupertypes::default();
     for raw in raw_supertypes {
-        if source_supertype(java, token, unit, &raw).is_some() {
+        if source_supertype(java, token, unit, &raw)?.is_some() {
             continue;
         }
         // Edge did not resolve to workspace source: resolve through external surface.
@@ -1292,46 +1298,13 @@ fn inherited_member_types_of<E: WorkspaceMemberTypeEnv>(
                 inherited_ws.dedup();
                 inherited_ext.sort_by(|left, right| left.fqn().cmp(right.fqn()));
                 inherited_ext.dedup_by(|left, right| left.fqn() == right.fqn());
-                // JLS 8.5 and 6.4.1: a member type declared in a more specific
-                // supertype hides a same-named declaration from a less specific
-                // one, even when the hidden declaration also reaches this class
-                // along another supertype path that never passes through the
-                // hider. Apply hiding across both workspace and external owners.
+                // JLS 8.5: each branch stops at its own declaration. Distinct
+                // declarations inherited along different paths remain ambiguous.
                 let mut combined = inherited_ws
                     .into_iter()
                     .map(InheritedCandidate::Workspace)
                     .collect::<Vec<_>>();
                 combined.extend(inherited_ext.into_iter().map(InheritedCandidate::External));
-                if combined.len() > 1 {
-                    let mut hidden = HashSet::default();
-                    for (index, candidate) in combined.iter().enumerate() {
-                        let Some(owner) = candidate_owner(env, candidate) else {
-                            continue;
-                        };
-                        for (other_index, other) in combined.iter().enumerate() {
-                            if other_index == index {
-                                continue;
-                            }
-                            let Some(other_owner) = candidate_owner(env, other) else {
-                                continue;
-                            };
-                            if owner != other_owner
-                                && is_candidate_owner_subtype(env, &other_owner, &owner, &unit)?
-                            {
-                                hidden.insert(index);
-                                break;
-                            }
-                        }
-                    }
-                    if !hidden.is_empty() {
-                        combined = combined
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(index, _)| !hidden.contains(index))
-                            .map(|(_, candidate)| candidate)
-                            .collect();
-                    }
-                }
                 memo.insert(unit, combined);
             }
         }
@@ -1341,48 +1314,6 @@ fn inherited_member_types_of<E: WorkspaceMemberTypeEnv>(
         candidates: memo.remove(root_owner).unwrap_or_default(),
         open,
     })
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum CandidateOwner {
-    Workspace(CodeUnit),
-    External(String),
-}
-
-fn candidate_owner<E: WorkspaceMemberTypeEnv>(
-    env: &E,
-    candidate: &InheritedCandidate,
-) -> Option<CandidateOwner> {
-    match candidate {
-        InheritedCandidate::Workspace(unit) => env
-            .parent_of_unit(unit)
-            .filter(|u| u.is_class())
-            .map(CandidateOwner::Workspace),
-        InheritedCandidate::External(ext) => ext
-            .fqn()
-            .rsplit_once('.')
-            .map(|(owner_fqn, _)| CandidateOwner::External(owner_fqn.to_owned())),
-    }
-}
-
-fn is_candidate_owner_subtype<E: WorkspaceMemberTypeEnv>(
-    env: &E,
-    sub: &CandidateOwner,
-    sup: &CandidateOwner,
-    blame_unit: &CodeUnit,
-) -> Result<bool, CodeUnit> {
-    match (sub, sup) {
-        (CandidateOwner::Workspace(sub_u), CandidateOwner::Workspace(sup_u)) => {
-            is_subtype_or_equal(env, sub_u, sup_u)
-        }
-        (CandidateOwner::External(sub_fqn), CandidateOwner::External(sup_fqn)) => {
-            is_external_subtype_or_equal(env, sub_fqn, sup_fqn).map_err(|()| blame_unit.clone())
-        }
-        (CandidateOwner::Workspace(sub_u), CandidateOwner::External(sup_fqn)) => {
-            is_workspace_subtype_of_external(env, sub_u, sup_fqn)
-        }
-        (CandidateOwner::External(_), CandidateOwner::Workspace(_)) => Ok(false),
-    }
 }
 
 fn is_external_subtype_or_equal<E: WorkspaceMemberTypeEnv>(
@@ -1708,6 +1639,13 @@ fn collect_ast_type_scopes(site_node: Node<'_>, source: &str, target_name: &str)
                 let in_body = node
                     .child_by_field_name("body")
                     .is_some_and(|body| body.id() == child.id());
+                // JLS 6.3: members declared in or inherited by a record class
+                // are also in scope in its header (the component list), but
+                // not in its type parameters or implements clause.
+                let in_record_header = node.kind() == "record_declaration"
+                    && node
+                        .child_by_field_name("parameters")
+                        .is_some_and(|params| params.id() == child.id());
                 let in_modifiers_or_name = node
                     .child_by_field_name("modifiers")
                     .is_some_and(|m| m.id() == child.id())
@@ -1717,10 +1655,7 @@ fn collect_ast_type_scopes(site_node: Node<'_>, source: &str, target_name: &str)
                 scopes.insert(
                     (node.start_byte(), node.end_byte()),
                     AstTypeScope {
-                        // The record component list, like a class's own
-                        // extends/implements clause, is outside the class body
-                        // where inherited member types are in scope (JLS 8.5).
-                        in_member_scope: in_body,
+                        in_member_scope: in_body || in_record_header,
                         callable_type_param_inside: callable_type_param_pending,
                         declares_type_param: !in_modifiers_or_name
                             && node_declares_type_param(node, source, target_name),
@@ -1801,49 +1736,13 @@ fn fold_external_member_type_segments<E: WorkspaceMemberTypeEnv>(
     let mut current = head_ext;
     let last_idx = rest.len().saturating_sub(1);
     for (idx, segment) in rest.iter().enumerate() {
-        let Ok(mut candidates) = env.inherited_external_member_types(
+        let Ok(candidates) = env.inherited_external_member_types(
             std::slice::from_ref(&current),
             current.package_name(),
             segment,
         ) else {
             return JavaContextualTypeOutcome::Incomplete(blame.clone());
         };
-        if candidates.len() > 1 {
-            let mut hidden = HashSet::default();
-            for (i, cand) in candidates.iter().enumerate() {
-                let Some((owner_fqn, _)) = cand.fqn().rsplit_once('.') else {
-                    continue;
-                };
-                for (j, other) in candidates.iter().enumerate() {
-                    if i == j {
-                        continue;
-                    }
-                    let Some((other_fqn, _)) = other.fqn().rsplit_once('.') else {
-                        continue;
-                    };
-                    if owner_fqn != other_fqn
-                        && match is_external_subtype_or_equal(env, other_fqn, owner_fqn) {
-                            Ok(true) => true,
-                            Ok(false) => false,
-                            Err(()) => {
-                                return JavaContextualTypeOutcome::Incomplete(blame.clone());
-                            }
-                        }
-                    {
-                        hidden.insert(i);
-                        break;
-                    }
-                }
-            }
-            if !hidden.is_empty() {
-                candidates = candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| !hidden.contains(i))
-                    .map(|(_, cand)| cand)
-                    .collect();
-            }
-        }
         let mut accessible = Vec::new();
         for cand in candidates {
             match is_external_member_type_accessible_at(
@@ -2289,12 +2188,16 @@ mod tests {
         ) -> Result<Vec<JvmExternalType>, ()> {
             self.lookup.clone()
         }
-        fn external_supertypes(&self, _: &str) -> Result<Vec<String>, ()> {
-            Err(())
+        fn external_supertypes(&self, owner: &str) -> Result<Vec<String>, ()> {
+            Ok(match owner {
+                "p.Head" => vec!["p.B".into(), "p.C".into()],
+                "p.B" | "p.C" => vec!["p.A".into()],
+                _ => vec![],
+            })
         }
     }
 
-    fn fold_test(lookup: Result<Vec<JvmExternalType>, ()>, incomplete: bool) {
+    fn fold_test(lookup: Result<Vec<JvmExternalType>, ()>) -> JavaContextualTypeOutcome {
         let file = ProjectFile::new(std::env::temp_dir(), "Test.java");
         let blame = CodeUnit::new(
             file.clone(),
@@ -2302,7 +2205,7 @@ mod tests {
             "p",
             "Local",
         );
-        let result = fold_external_member_type_segments(
+        fold_external_member_type_segments(
             &FoldEnv { lookup },
             JvmExternalType::test_type("p.Head"),
             &["Sub".into()],
@@ -2310,15 +2213,7 @@ mod tests {
             &[],
             &blame,
             PrecedenceTier::LexicalBinding,
-        );
-        if incomplete {
-            assert!(matches!(result, JavaContextualTypeOutcome::Incomplete(unit) if unit == blame));
-        } else {
-            assert!(matches!(
-                result,
-                JavaContextualTypeOutcome::MissingMemberOfBoundPrefix
-            ));
-        }
+        )
     }
 
     #[test]
@@ -2326,26 +2221,30 @@ mod tests {
         "#19059: incomplete external member-type lookup reported MissingMemberOfBoundPrefix when no enclosing class"
     )]
     fn fold_external_lookup_incomplete_without_enclosing_class() {
-        fold_test(Err(()), true);
+        assert!(matches!(
+            fold_test(Err(())),
+            JavaContextualTypeOutcome::Incomplete(_)
+        ));
     }
 
     #[test]
-    #[hardwon(
-        "#19059: incomplete external member-type lookup reported MissingMemberOfBoundPrefix when no enclosing class"
-    )]
-    fn fold_external_subtype_incomplete_without_enclosing_class() {
-        fold_test(
-            Ok(vec![
-                JvmExternalType::test_type("p.A.Sub"),
-                JvmExternalType::test_type("p.B.Sub"),
-            ]),
-            true,
+    #[hardwon("#23589: external Head.Sub lost A.Sub inherited via B when C redeclared Sub")]
+    fn fold_external_preserves_declarations_from_distinct_paths() {
+        let result = fold_test(Ok(vec![
+            JvmExternalType::test_type("p.A.Sub"),
+            JvmExternalType::test_type("p.C.Sub"),
+        ]));
+        assert!(
+            matches!(result, JavaContextualTypeOutcome::AmbiguousExternal(hits) if hits.len() == 2)
         );
     }
 
     #[test]
     fn fold_external_complete_negative_without_enclosing_class() {
-        fold_test(Ok(vec![]), false);
+        assert!(matches!(
+            fold_test(Ok(vec![])),
+            JavaContextualTypeOutcome::MissingMemberOfBoundPrefix
+        ));
     }
 
     struct MissingMemberVisibilityEnv<'a, 'q, 'x> {

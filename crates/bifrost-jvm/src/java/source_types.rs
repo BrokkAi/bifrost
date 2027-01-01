@@ -19,15 +19,20 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::declarations::spread_parameter_type_node;
-use super::graph::return_type::{is_java_local_type_scope_node, java_type_name_components};
+use super::graph::return_type::{is_java_local_class_scope_node, java_type_name_components};
 use super::graph_support::{
-    java_declared_type_parameters, java_has_anonymous_class_body, java_type_parameter_bounds,
-    java_type_parameter_in_scope, java_type_parameter_name, java_type_parameter_name_node,
+    java_declared_type_parameters, java_has_anonymous_class_body, java_type_argument_nodes,
+    java_type_parameter_bounds, java_type_parameter_in_scope, java_type_parameter_name,
+    java_type_parameter_name_node,
 };
 
 #[derive(Default)]
 pub(crate) struct JavaSourceTypeCollector {
     facts: JavaSourceFacts,
+    complete: Vec<bool>,
+    // Native lowering still visits the AST children of a recovered application.
+    // Its unusable base must not enter the published source arena as a Generic.
+    recovered_generics: HashMap<JavaSourceTypeId, JavaTypeSyntaxShape>,
     by_occurrence: HashMap<SourceOccurrenceId, JavaSourceTypeId>,
     inferred_occurrences: HashSet<SourceOccurrenceId>,
     parameter_declarations: HashMap<usize, SourceDeclarationId>,
@@ -77,6 +82,7 @@ impl JavaSourceTypeCollector {
                         } => {
                             frames.push(JavaTypeFrame::FinishWrapper {
                                 current,
+                                element_node: element,
                                 kind: JavaTypeWrapperKind::Array { dimensions },
                             });
                             frames.push(JavaTypeFrame::Visit(element));
@@ -84,14 +90,37 @@ impl JavaSourceTypeCollector {
                         JavaTypeChildren::Annotated { element } => {
                             frames.push(JavaTypeFrame::FinishWrapper {
                                 current,
+                                element_node: element,
                                 kind: JavaTypeWrapperKind::Annotated,
                             });
                             frames.push(JavaTypeFrame::Visit(element));
                         }
                         JavaTypeChildren::Leaf => {
-                            self.finish_java_type_leaf(current, source, sink);
+                            if let Some(qualifier) = java_generic_qualifier(current) {
+                                frames.push(JavaTypeFrame::FinishQualified { current, qualifier });
+                                frames.push(JavaTypeFrame::Visit(qualifier));
+                            } else {
+                                self.finish_java_type_leaf(current, None, source, sink);
+                            }
                         }
                     }
+                }
+                JavaTypeFrame::FinishQualified { current, qualifier } => {
+                    let qualifier_occurrence = sink.intern_node(qualifier);
+                    let Some(id) = self.by_occurrence.get(&qualifier_occurrence).copied() else {
+                        self.push_unknown_java_type(sink.intern_node(current));
+                        continue;
+                    };
+                    if !matches!(
+                        self.facts.types[id.index()].shape,
+                        JavaTypeSyntaxShape::Generic { .. }
+                    ) || qualifier.start_byte() != current.start_byte()
+                        || qualifier.end_byte() >= current.end_byte()
+                    {
+                        self.push_unknown_java_type(sink.intern_node(current));
+                        continue;
+                    }
+                    self.finish_java_type_leaf(current, Some(id), source, sink);
                 }
                 JavaTypeFrame::FinishGeneric { current, arguments } => {
                     let occurrence = sink.intern_node(current);
@@ -123,33 +152,29 @@ impl JavaSourceTypeCollector {
                         self.push_unknown_java_type(occurrence);
                         continue;
                     }
-                    self.push_java_type(
-                        occurrence,
-                        JavaTypeSyntaxShape::Generic {
-                            base,
-                            arguments: argument_ids,
-                        },
-                    );
-                }
-                JavaTypeFrame::FinishWrapper { current, kind } => {
-                    let occurrence = sink.intern_node(current);
-                    let Some(element_node) = current
-                        .child_by_field_name("element")
-                        .or_else(|| {
-                            (current.kind() == "spread_parameter")
-                                .then(|| spread_parameter_type_node(current))
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            let mut cursor = current.walk();
-                            current.named_children(&mut cursor).find(|child| {
-                                !matches!(child.kind(), "annotation" | "marker_annotation")
-                            })
-                        })
-                    else {
-                        self.push_unknown_java_type(occurrence);
-                        continue;
+                    let application = JavaTypeSyntaxShape::Generic {
+                        base,
+                        arguments: argument_ids,
                     };
+                    if matches!(
+                        self.facts.types[base.index()].shape,
+                        JavaTypeSyntaxShape::Named { .. }
+                    ) && base_node.start_byte() == current.start_byte()
+                        && base_node.end_byte() < current.end_byte()
+                        && base_node.end_byte() <= arguments[0].start_byte()
+                    {
+                        self.push_java_type(occurrence, application);
+                    } else {
+                        let id = self.push_unknown_java_type(occurrence);
+                        self.recovered_generics.insert(id, application);
+                    }
+                }
+                JavaTypeFrame::FinishWrapper {
+                    current,
+                    element_node,
+                    kind,
+                } => {
+                    let occurrence = sink.intern_node(current);
                     let element_occurrence = sink.intern_node(element_node);
                     let Some(element) = self.by_occurrence.get(&element_occurrence).copied() else {
                         self.push_unknown_java_type(occurrence);
@@ -308,7 +333,7 @@ impl JavaSourceTypeCollector {
                 self.local_rows.remove(&declaration);
                 return;
             }
-            if is_java_local_type_scope_node(node.kind()) {
+            if is_java_local_class_scope_node(node.kind()) {
                 self.facts.local_types.push(JavaLocalTypeFact {
                     declaration,
                     lexical_scope: sink.intern_node(node),
@@ -333,7 +358,8 @@ impl JavaSourceTypeCollector {
     }
 
     pub(crate) fn shape(&self, id: JavaSourceTypeId) -> Option<&JavaTypeSyntaxShape> {
-        self.facts.types.get(id.index()).map(|fact| &fact.shape)
+        let fact = self.facts.types.get(id.index())?;
+        Some(self.recovered_generics.get(&id).unwrap_or(&fact.shape))
     }
 
     pub(crate) fn is_inferred_type(&self, id: JavaSourceTypeId) -> bool {
@@ -350,12 +376,17 @@ impl JavaSourceTypeCollector {
 
 enum JavaTypeFrame<'tree> {
     Visit(Node<'tree>),
+    FinishQualified {
+        current: Node<'tree>,
+        qualifier: Node<'tree>,
+    },
     FinishGeneric {
         current: Node<'tree>,
         arguments: Vec<Node<'tree>>,
     },
     FinishWrapper {
         current: Node<'tree>,
+        element_node: Node<'tree>,
         kind: JavaTypeWrapperKind,
     },
 }
@@ -384,11 +415,27 @@ enum JavaTypeChildren<'tree> {
 pub(super) fn java_named_type_child(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor).find(|child| {
-        !matches!(
-            child.kind(),
-            "type_arguments" | "annotation" | "marker_annotation"
-        )
+        !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind())
+            && !matches!(
+                child.kind(),
+                "type_arguments" | "annotation" | "marker_annotation"
+            )
     })
+}
+
+// A generic prefix owns its own base and arguments, including any earlier
+// generic prefix. Walk past plain name segments only.
+fn java_generic_qualifier(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() == "scoped_type_identifier" {
+        node = java_named_type_child(node)?;
+        while node.kind() == "annotated_type" {
+            node = java_named_type_child(node)?;
+        }
+        if node.kind() == "generic_type" {
+            return Some(node);
+        }
+    }
+    None
 }
 
 fn java_type_children(node: Node<'_>) -> JavaTypeChildren<'_> {
@@ -397,16 +444,10 @@ fn java_type_children(node: Node<'_>) -> JavaTypeChildren<'_> {
             let base = node
                 .child_by_field_name("type")
                 .or_else(|| java_named_type_child(node));
-            let arguments = node.child_by_field_name("type_arguments").or_else(|| {
-                let mut cursor = node.walk();
-                node.named_children(&mut cursor)
-                    .find(|child| child.kind() == "type_arguments")
-            });
-            let Some((base, arguments)) = base.zip(arguments) else {
+            let Some(base) = base else {
                 return JavaTypeChildren::Leaf;
             };
-            let mut cursor = arguments.walk();
-            let arguments = arguments.named_children(&mut cursor).collect::<Vec<_>>();
+            let arguments = java_type_argument_nodes(node);
             if arguments.is_empty() {
                 JavaTypeChildren::Leaf
             } else {
@@ -441,9 +482,10 @@ fn java_type_children(node: Node<'_>) -> JavaTypeChildren<'_> {
         }
         "annotated_type" => {
             let mut cursor = node.walk();
-            let mut types = node
-                .named_children(&mut cursor)
-                .filter(|child| !matches!(child.kind(), "annotation" | "marker_annotation"));
+            let mut types = node.named_children(&mut cursor).filter(|child| {
+                !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind())
+                    && !matches!(child.kind(), "annotation" | "marker_annotation")
+            });
             match (types.next(), types.next()) {
                 (Some(element), None) => JavaTypeChildren::Annotated { element },
                 _ => JavaTypeChildren::Leaf,
@@ -457,6 +499,7 @@ impl JavaSourceTypeCollector {
     fn finish_java_type_leaf(
         &mut self,
         node: Node<'_>,
+        qualifier: Option<JavaSourceTypeId>,
         source: &str,
         sink: &mut dyn SourceOccurrenceSink,
     ) {
@@ -469,10 +512,16 @@ impl JavaSourceTypeCollector {
                 if node
                     .utf8_text(source.as_bytes())
                     .is_ok_and(|text| text.trim() == "var")
+                    // A segment of a qualified name never denotes local type inference.
+                    && !node.parent().is_some_and(|parent| parent.kind() == "scoped_type_identifier")
                 {
                     assert!(self.inferred_occurrences.insert(occurrence));
                     JavaTypeSyntaxShape::Unknown
                 } else {
+                    if node.has_error() || node.start_byte() == node.end_byte() {
+                        self.push_unknown_java_type(occurrence);
+                        return;
+                    }
                     let Some(path) = java_type_name_components(node, source) else {
                         self.push_unknown_java_type(occurrence);
                         return;
@@ -493,7 +542,11 @@ impl JavaSourceTypeCollector {
                             self.parameter_declarations.get(&parameter.id()).copied()
                         })
                     });
-                    JavaTypeSyntaxShape::Named { name, parameter }
+                    JavaTypeSyntaxShape::Named {
+                        name,
+                        qualifier,
+                        parameter,
+                    }
                 }
             }
             // `var`, wildcard, and all richer Java type forms are not a
@@ -517,40 +570,12 @@ impl JavaSourceTypeCollector {
         }
         let id = JavaSourceTypeId::try_from_index(self.facts.types.len())
             .expect("Java source type ids must fit in a u32");
+        self.complete.push(shape.nominally_complete(&self.complete));
         self.facts
             .types
             .push(JavaTypeSyntaxFact { occurrence, shape });
         assert!(self.by_occurrence.insert(occurrence, id).is_none());
         id
-    }
-
-    /// Check only the requested source type and its reachable children. Type
-    /// IDs are child-before-parent, but unrelated earlier rows must not affect
-    /// this completeness result.
-    fn complete_nominal_type(&self, root: JavaSourceTypeId) -> bool {
-        let mut visited = HashSet::default();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let Some(fact) = self.facts.types.get(id.index()) else {
-                return false;
-            };
-            match &fact.shape {
-                JavaTypeSyntaxShape::Named { .. } => {}
-                JavaTypeSyntaxShape::Generic { base, arguments } => {
-                    pending.push(*base);
-                    pending.extend(arguments.iter().copied());
-                }
-                JavaTypeSyntaxShape::Array { element, .. }
-                | JavaTypeSyntaxShape::Annotated(element) => pending.push(*element),
-                JavaTypeSyntaxShape::NonNominal | JavaTypeSyntaxShape::Unknown => {
-                    return false;
-                }
-            }
-        }
-        true
     }
 }
 
@@ -616,10 +641,11 @@ impl JavaSourceTypeCollector {
         let mut returns = Vec::new();
         while let Some(node) = stack.pop() {
             if node.kind() == "return_statement" {
-                let Some(value) = node
-                    .child_by_field_name("value")
-                    .or_else(|| node.named_child(0))
-                else {
+                let Some(value) = node.child_by_field_name("value").or_else(|| {
+                    node.named_children(&mut node.walk()).find(|child| {
+                        !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind())
+                    })
+                }) else {
                     returns.clear();
                     break;
                 };
@@ -634,7 +660,7 @@ impl JavaSourceTypeCollector {
                     break;
                 };
                 let declared_type = self.record_type(type_node, source, sink);
-                if !self.complete_nominal_type(declared_type) {
+                if !self.complete[declared_type.index()] {
                     returns.clear();
                     break;
                 }
@@ -716,5 +742,84 @@ mod tests {
             );
             assert_eq!(fact.returns.len(), 1, "{local}");
         }
+    }
+}
+
+#[cfg(test)]
+mod local_type_scope_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#23636: a local class under a switch case label persisted the enclosing method block as its lexical scope"
+    )]
+    fn switch_group_local_classes_persist_their_statement_group_scope() {
+        let source = "class Outer { void m(int k) { switch (k) { \
+            case 1: class GroupLocal {} break; \
+            case 2: case 3: class SharedGroup {} break; \
+            default: class DefaultLocal {} } } }";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error(), "{source}");
+
+        let mut locals = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "class_declaration" && node.parent() != Some(tree.root_node()) {
+                let name = node.child_by_field_name("name").unwrap();
+                locals.push((name.utf8_text(source.as_bytes()).unwrap(), node));
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        locals.sort_by_key(|(_, node)| node.start_byte());
+
+        let mut sink = PrimarySourceFactCollector::new(source);
+        let mut collector = JavaSourceTypeCollector::default();
+        let mut expected = Vec::new();
+        for (name, node) in &locals {
+            let declaration = sink.declare_node(*node, node.child_by_field_name("name"));
+            collector.record_local_type(*node, declaration, &mut sink);
+            let group = node.parent().unwrap();
+            assert_eq!(group.kind(), "switch_block_statement_group", "{name}");
+            expected.push((
+                *name,
+                group.utf8_text(source.as_bytes()).unwrap(),
+                declaration,
+                sink.intern_node(group),
+            ));
+        }
+        // tree-sitter-java parses `case 2: case 3:` as an empty `case 2:`
+        // group followed by the group holding the class. A local class scope
+        // starts at its declaration, so the rest of that second group is the
+        // whole JLS 6.3 scope of the shared group.
+        assert_eq!(
+            expected
+                .iter()
+                .map(|(name, group, ..)| (*name, *group))
+                .collect::<Vec<_>>(),
+            [
+                ("GroupLocal", "case 1: class GroupLocal {} break;"),
+                ("SharedGroup", "case 3: class SharedGroup {} break;"),
+                ("DefaultLocal", "default: class DefaultLocal {}"),
+            ]
+        );
+        let persisted = collector
+            .facts
+            .local_types
+            .iter()
+            .map(|fact| (fact.declaration, fact.lexical_scope))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            persisted,
+            expected
+                .iter()
+                .map(|(_, _, declaration, scope)| (*declaration, *scope))
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -92,6 +92,18 @@ impl LanguageKnowledge for PythonKnowledge {
         true
     }
 
+    // The declaration walk mints a PEP 695 alias as a class-shaped unit with a
+    // member terminal segment, attached to its module or class like a field;
+    // classes take a type or nested segment. The alias evaluates to a
+    // TypeAliasType value, so its enclosing scope owns it.
+    fn class_unit_owns_itself(&self, unit: &CodeUnit) -> bool {
+        use brokk_bifrost_core::analyzer::fq_name::{SegmentKind, segment_interner};
+        !unit
+            .fq()
+            .last()
+            .is_some_and(|segment| segment_interner().resolve(segment).1 == SegmentKind::Member)
+    }
+
     fn keyed_property_reads_container_element(&self) -> bool {
         true
     }

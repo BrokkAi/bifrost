@@ -85,7 +85,9 @@ use brokk_bifrost_rust::prelude::{
 };
 use brokk_bifrost_rust::rust_unwrap_operand;
 use brokk_bifrost_rust::structural::{call_function_target, rust_method_call_parts};
-use brokk_bifrost_rust::syntax::{item_has_path_attribute, outer_attributes};
+use brokk_bifrost_rust::syntax::{
+    inert_expression_payload, item_has_path_attribute, outer_attributes,
+};
 use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
 use tree_sitter::{Node, Tree};
 
@@ -381,12 +383,10 @@ pub(crate) fn selected_cfg_contexts(
     // lets cfg contexts prove inactivity nor closes the extern prelude.
     let membership_complete = targets.membership_complete;
     let mut complete = routes.is_complete() && membership_complete && !targets.targets.is_empty();
-    // `--extern` comes from the workspace's cargo configuration, read from an
-    // Available RustUnitConfiguration whatever the feature inventory says (its
-    // `complete` flag only reports feature and dependency topology), so feature
-    // incompleteness does not open the extern prelude. An incomplete route or
-    // target membership may omit a target, and an unavailable configuration may
-    // hold the flag, so those do.
+    // Each target carries its crate topology's `--extern` premise, which feature
+    // incompleteness does not open. An incomplete route or target membership may
+    // omit a target, and an unavailable configuration proves nothing about it,
+    // so those do.
     let mut extern_prelude_open =
         targets.targets.is_empty() || !routes.is_complete() || !membership_complete;
     if !routes.is_complete() {
@@ -439,7 +439,7 @@ pub(crate) fn selected_cfg_contexts(
                     );
                 }
                 complete &= configuration_complete;
-                extern_prelude_open |= value.0.rustflags_extern;
+                extern_prelude_open |= target.extern_prelude_open;
                 contexts.push(
                     brokk_bifrost_rust::selected_context::merge_rust_configuration_atoms(
                         &value.0.cfg_atoms,
@@ -3422,8 +3422,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         };
         brokk_bifrost_rust::lexical_scope::prelude_name_is_unbound_with(
             self.rust.inner.adapter().lexical_caches(),
-            source.tree().root_node(),
-            source.text(),
+            &source.prepared,
             reference_byte,
             name,
             namespace,
@@ -6396,7 +6395,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let function = call_function_target(function);
         let method_receiver = has_receiver
             .then(|| rust_method_call_parts(function))
-            .flatten();
+            .flatten()
+            .map(|(receiver, method)| (inert_expression_payload(receiver, source.text()), method));
         let mut actual = if let Some((receiver, _)) = method_receiver {
             let declared_actual = source
                 .receiver_facts()
@@ -6526,7 +6526,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let mut written_reference_layers = 0;
         if let Some((mut receiver, _)) = method_receiver {
             while receiver.kind() == "parenthesized_expression" {
-                receiver = receiver.named_child(0)?;
+                receiver = inert_expression_payload(receiver.named_child(0)?, source.text());
             }
             let facts = source.receiver_facts();
             let (text, tree) = (source.text(), source.tree());
@@ -7097,6 +7097,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let depth = current_modeled_receiver_depth().map_or(depth, |rem| rem.min(depth));
         for depth in (1..=depth).rev() {
             let _depth_guard = ModeledReceiverDepthGuard::enter(depth - 1);
+            expression = inert_expression_payload(expression, source.text());
             if let Some(operand) = rust_unwrap_operand(expression, source.text()) {
                 // Preserve the language's existing standard payload projection.
                 // A nonstandard carrier instead needs its exact modeled return.
@@ -7483,6 +7484,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &'s RustSource,
         receiver: Node<'s>,
     ) -> Option<Node<'s>> {
+        let receiver = inert_expression_payload(receiver, source.text());
         if receiver.kind() == "self" {
             return source.receiver_facts().declared_receiver_type(
                 source.text(),
@@ -8065,6 +8067,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             incomplete_proof("depth_limit");
             return None;
         }
+        let receiver = inert_expression_payload(receiver, source.text());
         let declared = self.declared_binding_type(source, receiver);
         if let Some(ty) = declared
             && let Some(owner) = self.declared_receiver_owner(source, ty)
@@ -8288,6 +8291,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             incomplete_proof("depth_limit");
             return None;
         }
+        let expression = inert_expression_payload(expression, source.text());
         if expression.kind() == "field_expression" {
             return self.field_receiver_nominal_application_bounded(
                 source,
@@ -8327,6 +8331,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let mut wrappers = Vec::new();
         let mut current = expression;
         let leaf = loop {
+            current = inert_expression_payload(current, source.text());
             match current.kind() {
                 "parenthesized_expression" => current = current.named_child(0)?,
                 "reference_expression" => {
@@ -9170,7 +9175,13 @@ pub(crate) fn rust_method_receiver_owner(
 ) -> Option<(RustReceiverOwner, usize)> {
     completed_proof(analyzer, None, || {
         let proof = RustTypeProof::new(analyzer)?;
-        rust_method_receiver_owner_with_proof(&proof, file, source, method)
+        rust_method_receiver_owner_with_proof(
+            &proof,
+            file,
+            source,
+            method,
+            super::external_calls::MethodSite::Primary,
+        )
     })
     .into_value()
 }
@@ -9222,11 +9233,13 @@ fn rust_expression_receiver_owner_with_proof<R: RustTypeProofResolver>(
     proof.receiver_owner(&rust_source, receiver)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rust_method_receiver_owner_with_operation<'analyzer, 'factory, 'selection>(
     analyzer: &'analyzer dyn IAnalyzer,
     file: &ProjectFile,
     source: &str,
     method: ByteRange<usize>,
+    syntax: super::external_calls::MethodSite<'_>,
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
@@ -9238,6 +9251,7 @@ pub(crate) fn rust_method_receiver_owner_with_operation<'analyzer, 'factory, 'se
         file,
         source,
         method,
+        syntax,
         factory,
         operation,
         cancellation,
@@ -9245,11 +9259,13 @@ pub(crate) fn rust_method_receiver_owner_with_operation<'analyzer, 'factory, 'se
     .into_value()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rust_method_receiver_owner_attempt_with_operation<'analyzer, 'factory, 'selection>(
     analyzer: &'analyzer dyn IAnalyzer,
     file: &ProjectFile,
     source: &str,
     method: ByteRange<usize>,
+    syntax: super::external_calls::MethodSite<'_>,
     factory: &'factory crate::analyzer::rust::native_points::RustDefinitionOperationFactory<
         'analyzer,
     >,
@@ -9272,7 +9288,7 @@ pub(crate) fn rust_method_receiver_owner_attempt_with_operation<'analyzer, 'fact
                 cancellation,
             },
         };
-        rust_method_receiver_owner_with_proof(&proof, file, source, method)
+        rust_method_receiver_owner_with_proof(&proof, file, source, method, syntax)
     })
 }
 
@@ -9400,6 +9416,7 @@ fn rust_method_receiver_owner_with_proof<R: RustTypeProofResolver>(
     file: &ProjectFile,
     source: &str,
     method: ByteRange<usize>,
+    syntax: super::external_calls::MethodSite<'_>,
 ) -> Option<(RustReceiverOwner, usize)> {
     let rust_source = proof.source(file)?;
     if rust_source.text() != source {
@@ -9407,6 +9424,10 @@ fn rust_method_receiver_owner_with_proof<R: RustTypeProofResolver>(
             brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::SourceMismatch,
         );
         return None;
+    }
+    if let super::external_calls::MethodSite::Operand(operand) = syntax {
+        let (receiver, arity) = operand.receiver()?;
+        return Some((proof.receiver_owner(&rust_source, receiver)?, arity));
     }
     let name = rust_source
         .tree()
@@ -9706,6 +9727,7 @@ pub(crate) fn rust_std_direct_string_receiver(
             .named_descendant_for_byte_range(call.start, call.end)
             .filter(|node| node.byte_range() == call && node.kind() == "call_expression")?;
         let (receiver, _) = rust_method_call_parts(node.child_by_field_name("function")?)?;
+        let receiver = inert_expression_payload(receiver, rust_source.text());
         if receiver.kind() != "identifier" {
             return None;
         }
@@ -10148,6 +10170,7 @@ fn item_or_enclosing_item_attributed(item: Node<'_>) -> bool {
 fn is_place(source: &RustSource, expression: Node<'_>) -> bool {
     let mut current = expression;
     loop {
+        current = inert_expression_payload(current, source.text());
         match current.kind() {
             "self" => return true,
             "identifier" => {
@@ -11241,6 +11264,7 @@ mod statics_b {
             source,
             tree,
             site,
+            crate::analyzer::rust::external_calls::MethodSite::Primary,
             || None,
             Some(&cancellation),
             &factory,
@@ -21549,6 +21573,58 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         }
     }
 
+    #[test]
+    #[hardwon(
+        "#23058: 2cd0ad620b8 refused builtin derives on configuration gaps without a proof stop and accepted them despite a reaching failure"
+    )]
+    fn builtin_derive_context_records_configuration_stops() {
+        let derive_context = |extra: &[(&str, &str)]| {
+            let mut files = vec![
+                (
+                    "Cargo.toml",
+                    "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                ("src/lib.rs", "mod m;"),
+                ("src/m.rs", "#[derive(Clone)] pub struct C;"),
+            ];
+            files.extend_from_slice(extra);
+            let fixture = ready_type_fixture(Language::Rust, &files);
+            let analyzer = fixture.analyzer.analyzer();
+            let scope = AnalyzerQueryScope::capturing_proof_completion(analyzer);
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let file = ProjectFile::new(fixture.project_root(), "src/m.rs");
+            let source = proof.source(&file).unwrap();
+            let clear = proof
+                .resolver
+                .builtin_derive_context(&file, source.source_oid());
+            let reasons = format!("{:?}", scope.captured_read_incompleteness());
+            (clear, reasons)
+        };
+        let (clear, reasons) = derive_context(&[]);
+        assert!(clear, "{reasons}");
+        let (clear, reasons) = derive_context(&[(".cargo/config.toml", "paths=['vendor']\n")]);
+        assert!(!clear, "{reasons}");
+        assert!(
+            reasons.contains("standard_root_configuration_unmodeled")
+                && reasons.contains("PathsOverride"),
+            "{reasons}"
+        );
+        // An unrelated out-of-tree root fails reaching without a configuration gap.
+        let (clear, reasons) = derive_context(&[
+            (
+                "bad/Cargo.toml",
+                "[package]\nname='bad'\nversion='0.1.0'\n[dependencies]\nx={path='../../outside'}\n",
+            ),
+            ("bad/src/lib.rs", "pub fn bad() {}"),
+        ]);
+        assert!(!clear, "{reasons}");
+        assert!(
+            reasons.contains("standard_root_configuration_unmodeled")
+                && reasons.contains("reaching roots: Cargo root failures"),
+            "{reasons}"
+        );
+    }
+
     /// The class of the first closure in `text` whose source starts with
     /// `closure`, with the typed Drop inventory answering `inventory_absent`.
     fn closure_environment_class_of(
@@ -22844,7 +22920,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     const CLONE_CERTIFICATE_SOURCE: &str = "use std::derived::Cookie;\nuse std::explicit::Handle;\nuse std::inherent::Thing;\nfn run(a: Cookie, b: Handle, c: Thing, e: Unresolved, f: &&Cookie, g: &Cookie) {\n    let r = &&a;\n    let _ = (a.clone(), b.clone(), c.clone(), e.clone(), f.clone(), g.clone(), (&g).clone(), (*f).clone(), (&a).clone(), r.clone());\n}\n";
     // `let` receivers: the first function holds the allowed forms and the second
     // each excluded form, so a certificate in the second is a regression.
-    const CLONE_LET_SOURCE: &str = "use std::derived::Cookie;\nfn allowed(typed_param: Cookie) {\n    let mut mutated = Cookie::new(\"n\");\n    mutated.set_secure(true);\n    let _ = mutated.clone();\n    let plain = Cookie::new(\"n\");\n    let _ = plain.clone();\n    for _ in 0..2 {\n        let mut looped = Cookie::new(\"n\");\n        looped.set_secure(false);\n        let _ = looped.clone();\n    }\n    let moved = typed_param;\n    let _ = moved.clone();\n}\nfn excluded(typed_loop: Cookie) {\n    let mut reassigned = Cookie::new(\"n\");\n    reassigned = Cookie::new(\"m\");\n    let _ = reassigned.clone();\n    let mut borrowed_mut = Cookie::new(\"n\");\n    let _handle = &mut borrowed_mut;\n    let _ = borrowed_mut.clone();\n    let shadowed = Cookie::new(\"n\");\n    let _ = shadowed.clone();\n    let shadowed = 1;\n    let mut closure_rebound = Cookie::new(\"n\");\n    let mut rebind = || {\n        closure_rebound = Cookie::new(\"m\");\n    };\n    rebind();\n    let _ = closure_rebound.clone();\n    let macro_read = Cookie::new(\"n\");\n    println!(\"{}\", macro_read);\n    let _ = macro_read.clone();\n    let ref_init = &Cookie::new(\"n\");\n    let _ = ref_init.clone();\n    let loop_shadow = Cookie::new(\"n\");\n    for loop_shadow in 0..1 {\n        let _ = loop_shadow.clone();\n    }\n    for typed_loop in 0..1 {\n        let _ = typed_loop.clone();\n    }\n}\n";
+    const CLONE_LET_SOURCE: &str = "use std::derived::Cookie;\nfn allowed(typed_param: Cookie) {\n    let mut mutated = Cookie::new(\"n\");\n    mutated.set_secure(true);\n    let _ = mutated.clone();\n    let plain = Cookie::new(\"n\");\n    let _ = plain.clone();\n    for _ in 0..2 {\n        let mut looped = Cookie::new(\"n\");\n        looped.set_secure(false);\n        let _ = looped.clone();\n    }\n    let moved = typed_param;\n    let _ = moved.clone();\n}\nfn excluded(typed_loop: Cookie) {\n    let gated = &&typed_loop;\n    #[cfg(any())]\n    let gated = Cookie::new(\"n\");\n    let _ = gated.clone();\n    let mut reassigned = Cookie::new(\"n\");\n    reassigned = Cookie::new(\"m\");\n    let _ = reassigned.clone();\n    let mut borrowed_mut = Cookie::new(\"n\");\n    let _handle = &mut borrowed_mut;\n    let _ = borrowed_mut.clone();\n    let shadowed = Cookie::new(\"n\");\n    let _ = shadowed.clone();\n    let shadowed = 1;\n    let mut closure_rebound = Cookie::new(\"n\");\n    let mut rebind = || {\n        closure_rebound = Cookie::new(\"m\");\n    };\n    rebind();\n    let _ = closure_rebound.clone();\n    let macro_read = Cookie::new(\"n\");\n    println!(\"{}\", macro_read);\n    let _ = macro_read.clone();\n    let ref_init = &Cookie::new(\"n\");\n    let _ = ref_init.clone();\n    let loop_shadow = Cookie::new(\"n\");\n    for loop_shadow in 0..1 {\n        let _ = loop_shadow.clone();\n    }\n    for typed_loop in 0..1 {\n        let _ = typed_loop.clone();\n    }\n}\n";
     const CLONE_GENERIC_SOURCE: &str =
         "use std::generic::Gen;\nfn run(gv: Gen<i32>) {\n    let _ = gv.clone();\n}\n";
     const CLONE_OTHER_TRAIT_SOURCE: &str =
@@ -23075,28 +23151,119 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         });
     }
 
-    #[test]
-    fn written_binding_type_excludes_self_and_inferred_bindings() {
-        let source = "struct S;\nimpl S {\n    fn f(&self, x: S) {\n        let y = &&x;\n        let _ = (self.clone(), x.clone(), y.clone());\n    }\n}\n";
+    fn parse_rust(source: &str) -> tree_sitter::Tree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        parser.parse(source, None).unwrap()
+    }
+
+    /// The receiver of the method call whose text is `call`.
+    fn method_call_receiver<'tree>(
+        source: &str,
+        tree: &'tree tree_sitter::Tree,
+        call: &str,
+    ) -> tree_sitter::Node<'tree> {
+        let start = source.find(call).unwrap();
+        let call = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + call.len())
+            .unwrap();
+        rust_method_call_parts(call.child_by_field_name("function").unwrap())
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn written_binding_type_excludes_self_and_inferred_bindings() {
+        let source = "struct S;\nimpl S {\n    fn f(&self, x: S) {\n        let y = &&x;\n        let _ = (self.clone(), x.clone(), y.clone());\n    }\n}\n";
+        let tree = parse_rust(source);
         let facts = super::super::semantic::RustReceiverTypeFacts::from_tree(source, &tree);
-        let receiver = |call: &str| {
-            let start = source.find(call).unwrap();
-            let call = tree
-                .root_node()
-                .named_descendant_for_byte_range(start, start + call.len())
-                .unwrap();
-            rust_method_call_parts(call.child_by_field_name("function").unwrap())
-                .unwrap()
-                .0
-        };
+        let receiver = |call: &str| method_call_receiver(source, &tree, call);
         assert!(facts.binding_has_written_type(source, &tree, receiver("x.clone()")));
         assert!(!facts.binding_has_written_type(source, &tree, receiver("self.clone()")));
         assert!(!facts.binding_has_written_type(source, &tree, receiver("y.clone()")));
+    }
+
+    #[test]
+    #[hardwon("#23045: a cfg-gated let supplied an unconditional receiver type and initializer")]
+    fn cfg_gated_let_supplies_no_receiver_type_or_initializer() {
+        // The live `alias` is a `usize` and the live `gated` is a `&&S`; a
+        // compiled-out shadow must not answer for either.
+        let source = "struct S;\nfn f(x: S) {\n    let plain = S;\n    let alias: usize = 1;\n    #[cfg(any())]\n    let alias: S = x;\n    let gated = &&x;\n    #[cfg(any())]\n    let gated = S;\n    let _ = (x.clone(), plain.clone(), alias.clone(), gated.clone());\n}\n";
+        let tree = parse_rust(source);
+        let facts = super::super::semantic::RustReceiverTypeFacts::from_tree(source, &tree);
+        let receiver = |call: &str| method_call_receiver(source, &tree, call);
+        assert!(
+            facts
+                .declared_receiver_type(source, &tree, receiver("x.clone()"))
+                .is_some()
+        );
+        assert_eq!(
+            facts.declared_receiver_type(source, &tree, receiver("alias.clone()")),
+            None
+        );
+        assert!(
+            facts
+                .single_assignment_let_initializer(source, &tree, receiver("plain.clone()"))
+                .is_some()
+        );
+        assert_eq!(
+            facts.single_assignment_let_initializer(source, &tree, receiver("gated.clone()")),
+            None
+        );
+    }
+
+    #[test]
+    #[hardwon("#23045: a cfg-gated let supplied an unconditional receiver owner")]
+    fn cfg_gated_let_supplies_no_receiver_owner() {
+        use super::super::semantic::RustReceiverOwnerQuery;
+        let source = "use std::derived::Cookie;\nfn f(x: Cookie) {\n    let alias: usize = 1;\n    #[cfg(any())]\n    let alias: Cookie = x;\n    let _ = (x.clone(), alias.clone());\n}\n";
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
+        activate_model_pack(
+            &fixture,
+            clone_certificate_pack(),
+            "fixture.rust-clone-certificate",
+            "std",
+        );
+        let overlay = fixture
+            .analyzer
+            .analyzer()
+            .semantic_model_overlay_read()
+            .published()
+            .expect("overlay");
+        let tree = parse_rust(source);
+        let facts = super::super::semantic::RustReceiverTypeFacts::from_tree(source, &tree);
+        let owner = |call: &str| {
+            facts.owner_of_expression(
+                source,
+                &tree,
+                method_call_receiver(source, &tree, call),
+                &overlay,
+                &mut |query| match query {
+                    RustReceiverOwnerQuery::NominalType(ty) => {
+                        Some(source[ty.byte_range()].to_owned())
+                    }
+                    RustReceiverOwnerQuery::SelectedMember { .. } => None,
+                },
+            )
+        };
+        assert_eq!(owner("x.clone()").as_deref(), Some("Cookie"));
+        assert_eq!(owner("alias.clone()"), None);
+    }
+
+    #[test]
+    #[hardwon("#23045: a cfg-gated let shadow certified Clone through its disabled initializer")]
+    fn clone_certificate_ignores_a_cfg_gated_let_shadow() {
+        with_clone_certificate_proof(|proof, locate| {
+            let answer = certify(proof, locate, "gated.clone()", PROOF_DEPTH);
+            assert!(
+                matches!(answer.verdict, RustCloneVerdict::Unproven { .. }),
+                "{:?}",
+                answer.verdict
+            );
+        });
     }
 
     #[test]
@@ -23200,23 +23367,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         });
     }
 
-    #[test]
-    #[hardwon(
-        "#12054: partial Rust packs rejected unique inherent declarations before method resolution"
-    )]
-    fn partial_inherent_declarations_preserve_trait_competition() {
-        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        use brokk_bifrost_analysis::analyzer::semantic_model::{
-            SemanticModelCallApplication, SemanticModelCallableDisposition,
-            SemanticModelCallableIncompleteReason, SemanticModelCallableKey,
-        };
-        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
-            DefinitionLookupRequest, resolve_call_target_batch_with_source,
-        };
-        let source = "use std::string::String;\nfn plain(s: String) { s.as_str(); s.as_bytes(); }\nmod local { use std::string::String; trait X { fn as_str(self); } impl X for String { fn as_str(self) {} } fn check(s: String) { s.as_str(); } }\nmod external { use std::string::String; use std::shadow::X; fn check(s: String) { s.as_str(); } }\nfn prelude(s: String) { s.clone(); }\nfn cookie<'c>(c: std::fixture::Cookie<'c>) { c.method(); }\n";
-        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
+    fn activate_partial_inherent_model(
+        fixture: &brokk_bifrost_analysis::test_support::AnalyzerFixture,
+    ) -> serde_json::Value {
         let mut generic = rust_type("std.fixture.Generic", "struct");
         generic["type_parameters"] = serde_json::json!(["T"]);
         let types = vec![
@@ -23274,7 +23427,187 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let compiled =
             crate::analyzer::semantic_model::compile_pack(&extracted, &CompilerOptions::default())
                 .expect("extracted fixture compiles");
-        activate_compiled_model_pack(&fixture, &compiled, "fixture.rust-inherent-partial", "std");
+        activate_compiled_model_pack(fixture, &compiled, "fixture.rust-inherent-partial", "std");
+        pack
+    }
+
+    #[test]
+    #[hardwon("#23121: Rust method proofs lost the evaluated operand of a standard macro")]
+    fn modeled_method_requires_a_certified_macro_operand() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_call_target_batch_with_source,
+            resolve_definition_batch_with_source,
+        };
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let positive = [
+            "s.as_str();",
+            r#"format!("{}", s.as_str());"#,
+            r#"format!("{x}", x = s.as_str());"#,
+            r#"assert_eq!(s.as_str(), "x");"#,
+            r#"let _ = matches!(s.as_str(), "x");"#,
+            r#"let _ = write!(buf, "{}", s.as_str());"#,
+            r#"write!(buf, "{}", s.as_str()).unwrap();"#,
+            r#"writeln!(buf, "{}", s.as_str()).unwrap();"#,
+            "let _ = vec![s.as_str()];",
+            "let _ = vec![s.as_str(); 2];",
+            r#"println!("{}", s.as_str());"#,
+            "dbg!(s.as_str());",
+            r#"format!("{}", format!("{}", s.as_str()));"#,
+            r#"format!("{}", s.as_str().trim());"#,
+            "assert!(s.as_str().is_empty());",
+            r#"let _ = vec![format!("{}", s.as_str())];"#,
+            r#"println!("{}", s.as_str(),);"#,
+            "dbg!(vec![s.as_str(); 2]);",
+            "dbg!(s.as_str(/* c */));",
+            "s.as_str::<u8>();",
+            "dbg!(s.as_str::<u8>());",
+        ];
+        let negative = [
+            "stringify!(s.as_str());",
+            r#"stringify!(format!("{}", s.as_str()));"#,
+            r#"format!("{}", stringify!(s.as_str()));"#,
+            "concat!(s.as_str());",
+            "eat!(s.as_str());",
+            "id!(s.as_str());",
+            "other::unknown!(s.as_str());",
+            "let _ = vec![{ #[cfg(any())] s.as_str(); 1 }];",
+            r#"#[cfg(any())] format!("{}", s.as_str());"#,
+            r#"let _ = matches!(1, _ if s.as_str() == "x");"#,
+            "let _ = matches!(1, s.as_str());",
+            r#"format!("{}", { let s = String::new(); s.as_str().len() });"#,
+            r#"format!("{}", (|s: String| s.as_str().len())(String::new()));"#,
+            r#"assert!(true, "{}", s.as_str());"#,
+            r#"assert_eq!(#[cfg(any())] "x", s.as_str());"#,
+            r#"macro_rules! format { ($($t:tt)*) => { String::new() }; } format!("{}", s.as_str());"#,
+            r#"println!("{}"; s.as_str());"#,
+            r#"println!("{}", s.as_str(););"#,
+            "assert_eq!(s.as_str());",
+            "let _ = vec![s.as_str(), 2;];",
+            "let _ = vec![s.as_str(); 2,];",
+            "let _ = vec![1, s.as_str(); 2];",
+        ];
+        let conditional = [
+            "#[cfg(miri)] fn h(s: String) { s.as_str(); }",
+            r#"#[cfg(miri)] fn h2(s: String) { let _ = format!("{}", s.as_str()); }"#,
+            "#[cfg(miri)] fn h3(s: String) { s.as_str::<u8>(); }",
+            "#[cfg(miri)] fn h4(s: String) { dbg!(s.as_str::<u8>()); }",
+        ];
+        let mut source = String::from(
+            "macro_rules! eat { ($($t:tt)*) => {}; }\nmacro_rules! id { ($e:expr) => { $e }; }\nfn g(s: String) { use std::fmt::Write; let mut buf = String::new();\n",
+        );
+        let mut starts = Vec::new();
+        for statement in positive.iter().chain(&negative) {
+            starts.push(source.len() + statement.find("as_str").unwrap());
+            source.push_str(statement);
+            source.push('\n');
+        }
+        source.push('}');
+        for item in conditional {
+            starts.push(source.len() + item.find("as_str").unwrap());
+            source.push_str(item);
+            source.push('\n');
+        }
+        let fixture = ready_type_fixture(
+            Language::Rust,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='proof'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                ("src/lib.rs", &source),
+            ],
+        );
+        activate_partial_inherent_model(&fixture);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let requests = || {
+            starts
+                .iter()
+                .map(|&start| DefinitionLookupRequest {
+                    file: file.clone(),
+                    line: None,
+                    column: None,
+                    start_byte: Some(start),
+                    end_byte: Some(start + "as_str".len()),
+                })
+                .collect()
+        };
+        let source: Arc<str> = source.into();
+        let definitions = resolve_definition_batch_with_source(
+            analyzer,
+            requests(),
+            file.clone(),
+            source.clone(),
+        );
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let calls = resolve_call_target_batch_with_source(
+            analyzer,
+            scope.token(),
+            requests(),
+            file.clone(),
+            source,
+            None,
+        );
+        assert_eq!(definitions.len(), starts.len());
+        assert_eq!(calls.len(), starts.len());
+        let conditional_start = positive.len() + negative.len();
+        for (index, statement) in positive
+            .iter()
+            .chain(&negative)
+            .chain(&conditional)
+            .enumerate()
+        {
+            let call = &calls[index];
+            let expected = index < positive.len() || index >= conditional_start;
+            assert_eq!(
+                call.exact_external_call
+                    .as_ref()
+                    .map(|proof| proof.canonical_callee()),
+                expected.then_some("std.string.String::as_str"),
+                "{statement}: {call:?}"
+            );
+            for outcome in [&definitions[index], &call.outcome] {
+                if index >= conditional_start {
+                    assert!(
+                        outcome
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.kind == "conditional_cfg" && d.message.contains("miri")),
+                        "{statement}: {outcome:?}"
+                    );
+                }
+                assert_eq!(
+                    outcome
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.kind == "rust_model_backed_external_callable"),
+                    expected,
+                    "{statement}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#12054: partial Rust packs rejected unique inherent declarations before method resolution"
+    )]
+    fn partial_inherent_declarations_preserve_trait_competition() {
+        let _serial = crate::ANALYZER_INPUT_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            SemanticModelCallApplication, SemanticModelCallableDisposition,
+            SemanticModelCallableIncompleteReason, SemanticModelCallableKey,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_call_target_batch_with_source,
+        };
+        let source = "use std::string::String;\nfn plain(s: String) { s.as_str(); s.as_bytes(); }\nmod local { use std::string::String; trait X { fn as_str(self); } impl X for String { fn as_str(self) {} } fn check(s: String) { s.as_str(); } }\nmod external { use std::string::String; use std::shadow::X; fn check(s: String) { s.as_str(); } }\nfn prelude(s: String) { s.clone(); }\nfn cookie<'c>(c: std::fixture::Cookie<'c>) { c.method(); }\n";
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
+        let pack = activate_partial_inherent_model(&fixture);
         let analyzer = fixture.analyzer.analyzer();
         let overlay = analyzer
             .semantic_model_overlay_read()
@@ -25393,7 +25726,11 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     }
 
     #[test]
+    #[hardwon(
+        "#23257: isolate analyzer_input_epoch so concurrent pack activation cannot skip memo insertion"
+    )]
     fn selected_imports_miss_after_source_and_configuration_edits() {
+        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::rust::external_calls::selected_glob_imports;
         use crate::analyzer::rust::native_points::{
             ModeledImportScopeRequestMemo, RustDefinitionOperationFactory,

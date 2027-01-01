@@ -405,6 +405,10 @@ fn t3_edited_workspace_warm_policy_matches_cold() {
     "#14705: same-generation list_function_sources must not evict retained activation before the next run_policy"
 )]
 fn t7_listing_function_sources_does_not_evict_retained_activation() {
+    // Part B runs discovery in this process, and Cargo discovery records `HOME`
+    // as an external read. Sibling tests swap the process-wide `HOME`, so hold
+    // a private one for the whole test: replay must see the `HOME` it recorded.
+    let _ignore_home = crate::common::ignore_home::IsolatedIgnoreHome::new();
     let project = rust_policy_project(
         "pub fn flagged_target() -> i32 { 1 }\npub fn helper() -> i32 { flagged_target() }\n",
     );
@@ -1123,5 +1127,80 @@ fn t18_go_reconciliation_observes_the_workspace_once_per_stage() {
     assert_eq!(
         runs[0].4, runs[1].4,
         "the root definition answer must not depend on the number of loose modules"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#23305: a non-absolute PATH entry after the found go refused Go discovery receipts, so every .rs edit rediscovered Go"
+)]
+fn t19_trailing_empty_path_entry_keeps_go_tier1_reuse_across_rs_edits() {
+    let project = rust_policy_project("pub fn flagged_target() -> i32 { 1 }\n");
+    std::fs::write(
+        project.root().join("go.mod"),
+        "module example.com/mixed\n\ngo 1.23\n",
+    )
+    .expect("write go.mod");
+    std::fs::write(
+        project.root().join("main.go"),
+        "package main\n\nfunc main() {}\n",
+    )
+    .expect("write main.go");
+
+    // The search finds go in an absolute entry before the trailing empty
+    // entry, which would otherwise resolve against the child's working
+    // directory. Non-absolute host entries are dropped so that only the
+    // trailing one is exercised.
+    let mut entries = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+        .filter(|entry| entry.is_absolute())
+        .collect::<Vec<_>>();
+    entries.push(std::path::PathBuf::new());
+    let path = std::env::join_paths(entries).expect("join PATH");
+    let cache_root = TempDir::new().expect("private cache root");
+    let xdg_root = TempDir::new().expect("private xdg cache root");
+    let child = mcp_server_command(project.root(), "searchtools", &[])
+        .env("BIFROST_MCP_FILE_WATCHER", "off")
+        .env("BIFROST_TIMING", "1")
+        .env("BIFROST_CACHE_ROOT", cache_root.path())
+        .env("XDG_CACHE_HOME", xdg_root.path())
+        .env("PATH", &path)
+        .spawn()
+        .expect("spawn timed mcp server");
+    let mut session = TimedMcpSession::from_child(child, cache_root, xdg_root);
+    session.wait_until_ready();
+    let _warm1 = session.run_policy("policies/check.rqlp");
+
+    std::fs::write(
+        project.root().join("src/lib.rs"),
+        "// edit\npub fn flagged_target() -> i32 { 2 }\n",
+    )
+    .expect("edit src/lib.rs");
+    session.update_paths(&["src/lib.rs"]);
+    let _warm2 = session.run_policy("policies/check.rqlp");
+
+    let stderr = session.finish_and_read_stderr();
+    // The build discovered Go and activation prepared its pack, so the reuse
+    // below is not vacuous.
+    assert!(
+        !published_go_contexts(&stderr).is_empty()
+            && count_scope_begins(&stderr, "semantic_pack.prepare[go,") > 0,
+        "Go discovery and activation must run:\n{stderr}"
+    );
+    let slices = activation_span_slices(&stderr);
+    assert_eq!(
+        slices.len(),
+        2,
+        "expected two policy.registration.workspace_activation spans:\n{stderr}"
+    );
+    assert!(
+        !slices[1].contains("reason=external_reads"),
+        "Go discovery receipts must stay carry-eligible:\n{}",
+        slices[1]
+    );
+    assert_eq!(
+        count_scope_begins(&slices[1], "semantic_pack.discover[go]"),
+        0,
+        "run_policy #2 (.rs edit) must reuse Go without rediscovery:\n{}",
+        slices[1]
     );
 }

@@ -32,7 +32,8 @@ pub struct PolicyDiagnostic {
     execution_cause: PolicyDiagnosticExecutionCause,
     family: String,
     message: String,
-    /// Number of produced occurrences represented, including exact repeats.
+    /// Number of produced occurrences represented. An exact repeat of a query
+    /// diagnostic is one occurrence, however many seed units raised it.
     #[serde(skip)]
     family_count: u64,
     /// Keep producer display intact; exact repeats gain a visible count only

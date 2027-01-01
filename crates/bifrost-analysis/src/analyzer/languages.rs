@@ -204,6 +204,9 @@ pub struct SavedDefaultArgumentSafety {
     positional_functions_open: HashSet<SavedDefaultFunction>,
     keyword_only_functions_open: HashSet<SavedDefaultFunction>,
     fact_fingerprint: Option<StableDigest>,
+    // The survey's capture counted a read it could not name, so its Fact
+    // cannot certify the value. Not part of either fingerprint (#22591).
+    fact_withheld: bool,
     retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
 }
 
@@ -379,6 +382,31 @@ impl SavedDefaultArgumentSafety {
     pub fn fact_fingerprint(&self) -> StableDigest {
         self.fact_fingerprint
             .expect("saved-default Fact requires the complete survey")
+    }
+
+    /// Withhold the whole-value Fact: the survey's capture counted a read it
+    /// could not name. The retained value still answers, but every read of it
+    /// records that crossing again instead of certifying it (#22591).
+    pub fn withhold_fact(&mut self) {
+        self.fact_withheld = true;
+    }
+
+    /// The Fact digest a verifier may compare, or `None` when it is withheld.
+    pub fn certified_fact_fingerprint(&self) -> Option<StableDigest> {
+        (!self.fact_withheld).then(|| self.fact_fingerprint())
+    }
+
+    /// What every read of this value records: its whole-value Fact, or an
+    /// unattributed read when the Fact is withheld.
+    pub fn authority_inputs(&self) -> crate::analyzer::AuthorityInputs<'static> {
+        match self.certified_fact_fingerprint() {
+            Some(answer) => crate::analyzer::AuthorityInputs::Fact {
+                language: Language::Python,
+                subject: crate::analyzer::FactSubject::Whole,
+                answer,
+            },
+            None => crate::analyzer::AuthorityInputs::Unnamed,
+        }
     }
 
     pub fn fingerprint(&self) -> StableDigest {
@@ -3249,7 +3277,19 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Ok(None)
     }
 
-    /// `primary_tree`, when supplied, was parsed for this exact source using
+    /// Lookup only. Opt in when resident syntax is interchangeable with the
+    /// ordinary definition parser and borrowing it records no additional reads.
+    fn resident_prepared_definition_syntax(
+        &self,
+        _analyzer: &dyn crate::analyzer::IAnalyzer,
+        _file: &crate::analyzer::ProjectFile,
+        _language: crate::analyzer::Language,
+        _source: &str,
+    ) -> Option<Arc<crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree>> {
+        None
+    }
+
+    /// A supplied `primary_tree` was parsed for this exact source using
     /// the ordinary file parser. Overrides that transform source must select
     /// their own tree rather than accepting it as their definition tree.
     #[allow(clippy::too_many_arguments)]
@@ -5996,6 +6036,12 @@ pub fn omission_is_native_build_input(
 pub use crate::analyzer::semantic::languages::{
     calls_external_declarations_of, language_knowledge,
 };
+
+/// Whether resolving a member selection decides if it is a call.
+pub fn has_resolution_decided_applications(language: Language) -> bool {
+    language_knowledge(language)
+        .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
+}
 
 const ANALYZABLE_LANGUAGES: &[Language] = &[
     Language::Java,

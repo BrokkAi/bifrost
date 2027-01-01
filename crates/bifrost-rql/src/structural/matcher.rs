@@ -2889,12 +2889,7 @@ fn selection_application(
 /// resolution admits as a call reads its member as the callee and its object
 /// as the receiver, as the same selection written with arguments does.
 fn target_has_role(target: &RoleTarget, role: Role, selection_call: bool) -> bool {
-    target.role == role
-        || (selection_call
-            && matches!(
-                (target.role, role),
-                (Role::Field, Role::Callee) | (Role::Object, Role::Receiver)
-            ))
+    target.role == role || (selection_call && target.role.selection_call_role() == Some(role))
 }
 
 #[allow(clippy::too_many_arguments)]

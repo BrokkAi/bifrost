@@ -1,4 +1,8 @@
 use crate::analyzer::jvm::parent_index;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+    java_classfile::SourceLossBudget,
+    producer::{ProductionLoss, ProductionLossReport, VerifiedDeclarationLossKey},
+};
 
 use crate::analyzer::jvm::restrict_effective_visibility;
 
@@ -97,6 +101,55 @@ const MAX_LOCATOR_PATH_BYTES: usize = 1_024;
 const MAX_QUALIFIED_NAME_BYTES: usize = 1_024;
 const MAX_NESTED_NAME_CANDIDATES: usize = 64;
 
+struct KotlinLosses {
+    budget: SourceLossBudget,
+    report: ProductionLossReport,
+}
+
+impl KotlinLosses {
+    fn new(limit: usize) -> Self {
+        Self {
+            budget: SourceLossBudget::new(limit),
+            report: ProductionLossReport {
+                exhaustive: true,
+                losses: Vec::new(),
+            },
+        }
+    }
+
+    fn record(&mut self, loss: ProductionLoss) {
+        self.budget.record(&mut self.report, loss, 0);
+        self.report.exhaustive = !self.budget.exhausted;
+    }
+
+    fn open(&mut self) {
+        self.record(ProductionLoss::Unscoped);
+    }
+
+    fn missing(&mut self, entry: &str, reason: &str) {
+        if !self.budget.exhausted {
+            self.record(match accountable_source_entry(entry) {
+                Some(source_entry) => ProductionLoss::MissingEntry {
+                    source_entry,
+                    reason: reason.to_owned(),
+                },
+                None => ProductionLoss::Unscoped,
+            });
+        }
+    }
+
+    // Use the owner or member spelling consulted by gapped_member_surface.
+    // Missing owners, ambiguous identities and limits stay open separately.
+    fn declaration(&mut self, key: &str, reason: &str) {
+        if !self.budget.exhausted {
+            self.record(ProductionLoss::VerifiedDeclaration {
+                key: VerifiedDeclarationLossKey::new(key.to_owned()),
+                reason: reason.to_owned(),
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 struct KnownTypes {
     exact: brokk_bifrost_core::hash::HashSet<String>,
@@ -182,7 +235,7 @@ impl KotlinSourceJarPackProducer {
         artifact: &ExactArtifact,
     ) -> ArtifactProduction {
         let mut diagnostics = BoundedProducerDiagnostics::new(limits);
-        let mut semantic_loss = false;
+        let mut losses = KotlinLosses::new(limits.max_records);
         let entries = match crate::analyzer::jvm::source_archive_entries(
             artifact,
             &[".kt"],
@@ -191,7 +244,10 @@ impl KotlinSourceJarPackProducer {
             limits,
             cancellation,
             &mut diagnostics,
-            &mut semantic_loss,
+            |entry| match entry {
+                Some((name, reason)) => losses.missing(name, reason),
+                None => losses.open(),
+            },
         ) {
             Ok(entries) => entries,
             Err(mut production) => {
@@ -212,15 +268,15 @@ impl KotlinSourceJarPackProducer {
                 Vec::new(),
                 Vec::new(),
                 diagnostics,
-                true,
+                losses.report,
             );
         }
 
         let mut known_types = KnownTypes::default();
         let mut inventoried_records = 0usize;
-        let mut inventoried_entries = 0usize;
-        let mut inventory_diagnostics = BoundedProducerDiagnostics::new(limits);
-        for (name, source) in &entries {
+        let mut inventoried = Vec::new();
+        let mut entries = entries.into_iter();
+        for (name, source) in entries.by_ref() {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 let mut failed = brokk_bifrost_semantic_model::analyzer::semantic_model::producer::failed_artifact_production(
                     "artifact.cancelled",
@@ -230,11 +286,11 @@ impl KotlinSourceJarPackProducer {
                 failed.artifact_sha256 = Some(artifact.sha256().to_owned());
                 return failed;
             }
-            inventoried_entries += 1;
-            let Some((_, parsed)) = parse_entry(name, source, &mut inventory_diagnostics) else {
-                semantic_loss = true;
+            let Some((_, parsed)) = parse_entry(&name, &source, &mut diagnostics, &mut losses)
+            else {
                 continue;
             };
+            inventoried.push((name, source));
             let available = limits.max_records.saturating_sub(inventoried_records);
             for name in parsed
                 .declarations()
@@ -252,7 +308,9 @@ impl KotlinSourceJarPackProducer {
                 .declarations()
                 .len()
                 .saturating_add(usize::from(!parsed.package_name.is_empty()));
-            semantic_loss |= records > available;
+            if records > available {
+                losses.open();
+            }
             inventoried_records = inventoried_records
                 .saturating_add(records)
                 .min(limits.max_records);
@@ -262,19 +320,19 @@ impl KotlinSourceJarPackProducer {
         }
         // The name index deliberately stops retaining an overfull candidate
         // family; its missing candidates cannot certify a complete receipt.
-        semantic_loss |= known_types
+        if known_types
             .by_simple_name
             .values()
-            .any(|values| values.len() > MAX_NESTED_NAME_CANDIDATES);
+            .any(|values| values.len() > MAX_NESTED_NAME_CANDIDATES)
+        {
+            losses.open();
+        }
         let mut types = Vec::new();
         let mut members = Vec::new();
         let mut remaining = limits.max_records;
-        let mut limit_hit = false;
+        let mut limit_hit = !entries.as_slice().is_empty();
         let mut signature_limit_hit = false;
-        if inventoried_entries < entries.len() {
-            limit_hit = true;
-        }
-        for (name, source) in entries.into_iter().take(inventoried_entries) {
+        for (name, source) in inventoried {
             if remaining == 0 {
                 limit_hit = true;
                 break;
@@ -288,8 +346,8 @@ impl KotlinSourceJarPackProducer {
                 failed.artifact_sha256 = Some(artifact.sha256().to_owned());
                 return failed;
             }
-            let Some((tree, parsed)) = parse_entry(&name, &source, &mut diagnostics) else {
-                semantic_loss = true;
+            let Some((tree, parsed)) = parse_entry(&name, &source, &mut diagnostics, &mut losses)
+            else {
                 continue;
             };
             let mut stack = vec![tree.root_node()];
@@ -305,7 +363,7 @@ impl KotlinSourceJarPackProducer {
                 stack.extend(node.named_children(&mut cursor));
             }
             if context_function_type {
-                semantic_loss = true;
+                losses.open();
                 diagnostics.warning_for_source_entry(
                     "kotlin.source.context_function_type",
                     Some(name.clone()),
@@ -323,13 +381,13 @@ impl KotlinSourceJarPackProducer {
                 &mut signature_limit_hit,
                 &mut remaining,
                 &mut limit_hit,
-                &mut semantic_loss,
+                &mut losses,
             );
             types.append(&mut entry_types);
             members.append(&mut entry_members);
         }
         if limit_hit {
-            semantic_loss = true;
+            losses.open();
             diagnostics.warning(
                 "limit.records",
                 None,
@@ -340,7 +398,7 @@ impl KotlinSourceJarPackProducer {
             );
         }
         if signature_limit_hit {
-            semantic_loss = true;
+            losses.open();
             diagnostics.warning(
                 "limit.signature_depth",
                 None,
@@ -358,7 +416,7 @@ impl KotlinSourceJarPackProducer {
                 .any(|alias| alias == KOTLIN_PACKAGE_MARKER)
                 && !owners.insert(ty.id.clone())
             {
-                semantic_loss = true;
+                losses.open();
             }
         }
         merge_types(&mut types);
@@ -368,7 +426,9 @@ impl KotlinSourceJarPackProducer {
         });
         members.dedup_by(|left, right| {
             let duplicate = left.id == right.id;
-            semantic_loss |= duplicate;
+            if duplicate {
+                losses.open();
+            }
             duplicate
         });
         finish(
@@ -377,7 +437,7 @@ impl KotlinSourceJarPackProducer {
             types,
             members,
             diagnostics,
-            semantic_loss,
+            losses.report,
         )
     }
 }
@@ -386,13 +446,18 @@ fn parse_entry(
     name: &str,
     source: &str,
     diagnostics: &mut BoundedProducerDiagnostics,
+    losses: &mut KotlinLosses,
 ) -> Option<(Tree, ParsedFile)> {
-    let tree = crate::analyzer::jvm::parse_source_tree(
+    let Some(tree) = crate::analyzer::jvm::parse_source_tree(
         language::LANGUAGE.into(),
         source,
         "Kotlin language",
-    )?;
+    ) else {
+        losses.open();
+        return None;
+    };
     if tree.root_node().has_error() {
+        losses.missing(name, "unsupported Kotlin syntax");
         diagnostics.warning_for_source_entry(
             "kotlin.source.parse",
             Some(name.to_owned()),
@@ -402,6 +467,7 @@ fn parse_entry(
         return None;
     }
     if !source_shape_within_limits(tree.root_node(), source) {
+        losses.open();
         diagnostics.warning_for_source_entry(
             "kotlin.source.name_limit",
             Some(name.to_owned()),
@@ -508,7 +574,7 @@ fn entry_facts(
     signature_limit_hit: &mut bool,
     remaining: &mut usize,
     limit_hit: &mut bool,
-    semantic_loss: &mut bool,
+    losses: &mut KotlinLosses,
 ) -> (Vec<TypeFact>, Vec<MemberFact>) {
     let parents = parent_index(parsed);
     let mut declarations = parsed.declarations().iter().collect::<Vec<_>>();
@@ -525,12 +591,12 @@ fn entry_facts(
     }
     for declaration in declarations.iter().copied().filter(|unit| unit.is_class()) {
         let Some(visibility) =
-            effective_visibility(tree, source, parsed, declaration, &parents, semantic_loss)
+            effective_visibility(tree, source, parsed, declaration, &parents, losses)
         else {
             continue;
         };
         let Some(node) = declaration_node(tree, parsed, declaration) else {
-            *semantic_loss = true;
+            losses.open();
             continue;
         };
         if !take_record(remaining, limit_hit) {
@@ -538,7 +604,7 @@ fn entry_facts(
         }
         let name = declaration.fq_name();
         if name.len() > MAX_QUALIFIED_NAME_BYTES {
-            *semantic_loss = true;
+            losses.open();
             continue;
         }
         let id = type_declaration_id(TypeIdentity {
@@ -547,7 +613,7 @@ fn entry_facts(
         });
         let kind = type_kind(node, parsed.type_aliases.contains(declaration));
         if kind == TypeKind::TypeAlias && direct_alias_type(node).is_none() {
-            *semantic_loss = true;
+            losses.declaration(&name, "missing alias target");
         }
         type_ids.insert(declaration.clone(), id.clone());
         type_kinds.insert(declaration.clone(), kind);
@@ -588,7 +654,9 @@ fn entry_facts(
                 .then(|| {
                     direct_alias_type(node).map(|value| {
                         let text = node_source_text_trimmed(value, source);
-                        *semantic_loss |= text.len() > MAX_QUALIFIED_NAME_BYTES;
+                        if text.len() > MAX_QUALIFIED_NAME_BYTES {
+                            losses.open();
+                        }
                         StructuredTypeExpression {
                             display: bounded_text(text),
                             referenced_types: vec![qualified_type_ref(
@@ -610,11 +678,11 @@ fn entry_facts(
                 .get(declaration)
                 .into_iter()
                 .flatten()
-                .filter_map(|name| {
+                .filter_map(|base| {
                     let qualified =
-                        qualified_type_name(name, parsed, known_types, &hierarchy_owners);
+                        qualified_type_name(base, parsed, known_types, &hierarchy_owners);
                     if qualified.is_none() {
-                        *semantic_loss = true;
+                        losses.declaration(&name, "unresolved supertype");
                     }
                     qualified
                 })
@@ -652,7 +720,7 @@ fn entry_facts(
             break;
         }
         if declaration.fq_name().len() > MAX_QUALIFIED_NAME_BYTES {
-            *semantic_loss = true;
+            losses.open();
             continue;
         }
         let owner = parents.get(declaration);
@@ -661,9 +729,8 @@ fn entry_facts(
         {
             // Excluded private/internal owners cannot publish their members.
             // A visible owner missing from the emitted inventory is a loss.
-            if effective_visibility(tree, source, parsed, owner, &parents, semantic_loss).is_some()
-            {
-                *semantic_loss = true;
+            if effective_visibility(tree, source, parsed, owner, &parents, losses).is_some() {
+                losses.open();
             }
             continue;
         }
@@ -672,7 +739,7 @@ fn entry_facts(
             .cloned()
             .or_else(|| package_owner.clone())
         else {
-            *semantic_loss = true;
+            losses.open();
             continue;
         };
         let constructor = declaration.is_function()
@@ -696,11 +763,11 @@ fn entry_facts(
         let ranges = parsed.declaration_ranges(declaration);
         let metadata = parsed.signature_metadata.get(declaration);
         if ranges.is_empty() {
-            *semantic_loss = true;
+            losses.open();
         }
         for (ordinal, range) in ranges.iter().enumerate() {
             let Some(node) = exact_node(tree.root_node(), range.start_byte, range.end_byte) else {
-                *semantic_loss = true;
+                losses.open();
                 continue;
             };
             let Some(visibility) = effective_member_visibility(
@@ -710,7 +777,7 @@ fn entry_facts(
                 declaration,
                 node,
                 &parents,
-                semantic_loss,
+                losses,
             ) else {
                 continue;
             };
@@ -737,6 +804,7 @@ fn entry_facts(
                 .as_ref()
                 .expect("lexical owners initialized")
                 .1;
+            let mut incomplete_signature = false;
             let signature = signature(
                 node,
                 source,
@@ -746,8 +814,21 @@ fn entry_facts(
                 lexical_owners,
                 max_signature_depth,
                 signature_limit_hit,
-                semantic_loss,
+                &mut incomplete_signature,
             );
+            if incomplete_signature {
+                let owner_name = owner.map_or(parsed.package_name.as_str(), CodeUnit::fq_name_str);
+                // A default-package top-level declaration has no package
+                // fact. Only a retained owner can witness a member gap.
+                if owner_name.is_empty() {
+                    losses.open();
+                } else {
+                    losses.declaration(
+                        &format!("{owner_name}.{name}"),
+                        "incomplete member signature",
+                    );
+                }
+            }
             let declaration_type_parameters = type_parameters(node, source);
             let extension_receiver = node.child_by_field_name("receiver").map(|receiver| {
                 qualified_type_ref_with_parameters_in_scope(
@@ -853,7 +934,7 @@ fn entry_facts(
         source,
         &parents,
         known_types,
-        semantic_loss,
+        losses,
     );
     (types, members)
 }
@@ -924,12 +1005,12 @@ fn effective_visibility(
     parsed: &ParsedFile,
     declaration: &CodeUnit,
     parents: &HashMap<CodeUnit, CodeUnit>,
-    semantic_loss: &mut bool,
+    losses: &mut KotlinLosses,
 ) -> Option<Visibility> {
     let enclosing = std::iter::successors(Some(declaration), |candidate| parents.get(*candidate))
         .map(|candidate| {
             let Some(node) = declaration_node(tree, parsed, candidate) else {
-                *semantic_loss = true;
+                losses.open();
                 return None;
             };
             match kotlin_declared_visibility(node, source) {
@@ -949,7 +1030,7 @@ fn effective_member_visibility(
     declaration: &CodeUnit,
     node: Node<'_>,
     parents: &HashMap<CodeUnit, CodeUnit>,
-    semantic_loss: &mut bool,
+    losses: &mut KotlinLosses,
 ) -> Option<Visibility> {
     let visibility = match kotlin_declared_visibility(node, source) {
         KotlinDeclaredVisibility::Public => Visibility::Public,
@@ -959,7 +1040,7 @@ fn effective_member_visibility(
     let enclosing = std::iter::successors(parents.get(declaration), |owner| parents.get(*owner))
         .map(|owner| {
             let Some(node) = declaration_node(tree, parsed, owner) else {
-                *semantic_loss = true;
+                losses.open();
                 return None;
             };
             match kotlin_declared_visibility(node, source) {
@@ -994,10 +1075,10 @@ fn signature(
     lexical_owners: &[String],
     max_depth: usize,
     depth_limit_hit: &mut bool,
-    semantic_loss: &mut bool,
+    incomplete_signature: &mut bool,
 ) -> Option<Signature> {
     if metadata.is_none() && first_named_descendant_of_kind(node, "parameter").is_some() {
-        *semantic_loss = true;
+        *incomplete_signature = true;
     }
     let type_parameters = type_parameters(node, source);
     let mut vararg_seen = false;
@@ -1008,7 +1089,7 @@ fn signature(
             let Some(parameter_node) =
                 exact_node(node, parameter.start_byte(), parameter.end_byte())
             else {
-                *semantic_loss = true;
+                *incomplete_signature = true;
                 return None;
             };
             let name = first_named_child_of_kind(parameter_node, "simple_identifier")
@@ -1712,7 +1793,7 @@ fn apply_extension_surfaces(
     source: &str,
     parents: &HashMap<CodeUnit, CodeUnit>,
     known_types: &KnownTypes,
-    semantic_loss: &mut bool,
+    losses: &mut KotlinLosses,
 ) {
     let ids = types
         .iter()
@@ -1739,7 +1820,7 @@ fn apply_extension_surfaces(
             .map(CodeUnit::fq_name)
             .unwrap_or_else(|| parsed.package_name.clone());
         let Some(owner_id) = ids.get(&owner_name) else {
-            *semantic_loss = true;
+            losses.open();
             continue;
         };
         let receiver = declaration_node(tree, parsed, declaration)
@@ -1747,7 +1828,7 @@ fn apply_extension_surfaces(
             .and_then(|node| kotlin_type_spelling(node, source))
             .and_then(|name| qualified_type_name(&name, parsed, known_types, &[]));
         let Some(receiver) = receiver else {
-            *semantic_loss = true;
+            losses.open();
             continue;
         };
         surfaces.entry(owner_id.clone()).or_default().push(receiver);
@@ -1793,7 +1874,7 @@ fn finish(
     types: Vec<TypeFact>,
     members: Vec<MemberFact>,
     mut bounded: BoundedProducerDiagnostics,
-    semantic_loss: bool,
+    report: ProductionLossReport,
 ) -> ArtifactProduction {
     if types.is_empty() {
         bounded.error(
@@ -1835,17 +1916,15 @@ fn finish(
         shards,
     );
     if let Some(pack) = &mut production.pack {
-        let completeness = if semantic_loss {
+        let completeness = if !report.exhaustive || !report.losses.is_empty() {
             Completeness::Partial
         } else {
             Completeness::Complete
         };
         pack.completeness = completeness;
         production.completeness = completeness;
-        production.loss_report.exhaustive = true;
-        if semantic_loss {
-            production.loss_report.losses.push(brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ProductionLoss::Unscoped);
-        }
+        pack.producer.version = super::jvm_pack_producer_version().to_owned();
+        production.loss_report = report;
     }
     production
 }
@@ -1951,13 +2030,16 @@ fun id(v: List<List<String>>): String = """#,
             let visible = run(64);
             let suppressed = run(0);
             assert_eq!(visible.loss_report, suppressed.loss_report);
-            assert!(visible.loss_report.exhaustive);
+            assert_eq!(visible.loss_report.exhaustive, !record_limit);
+            if unowned {
+                assert_eq!(visible.loss_report.losses, [ProductionLoss::Unscoped]);
+            }
             assert_eq!(
                 visible
                     .loss_report
                     .losses
                     .contains(&ProductionLoss::Unscoped),
-                broken || depth_limit || record_limit || long_path || unowned || unresolved
+                depth_limit || record_limit || long_path || unowned
             );
             let left = visible.pack.as_ref().expect("valid sibling pack");
             let right = suppressed.pack.as_ref().expect("valid sibling pack");
@@ -1978,6 +2060,51 @@ fun id(v: List<List<String>>): String = """#,
             assert_eq!(left.manifest_bytes, right.manifest_bytes);
             assert_eq!(left.shards, right.shards);
         }
+    }
+
+    #[test]
+    #[hardwon("#20708: invalid source identities and truncated Kotlin loss ledgers must stay open")]
+    fn kotlin_source_loss_budget_and_invalid_paths_fail_closed() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+            dependency::structured_loss_report_accounting, producer::ProductionLoss,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("source.jar");
+        for (path, expected_entries) in [("a/./A.kt", 1), ("a/A.kt", 2)] {
+            write_zip(
+                &archive,
+                &[
+                    (path, "class {"),
+                    ("b/B.kt", "class {"),
+                    ("c/C.kt", "class {"),
+                    ("demo/Good.kt", "package demo\ninterface Good"),
+                ],
+            );
+            let production = KotlinSourceJarPackProducer.produce_exact_artifact(
+                &request(archive.clone()),
+                &ArtifactProducerLimits {
+                    max_records: 2,
+                    max_diagnostics: 0,
+                    ..Default::default()
+                },
+            );
+            let pack = production.pack.unwrap();
+            assert_eq!(pack.completeness, Completeness::Partial);
+            let receipt =
+                structured_loss_report_accounting(&production.loss_report, pack.completeness);
+            assert!(!receipt.warning_only_and_fully_accounted());
+            assert_eq!(receipt.source_entries.len(), expected_entries);
+            assert_eq!(
+                production.loss_report.losses.last(),
+                Some(&ProductionLoss::Unscoped)
+            );
+        }
+        std::fs::write(&archive, b"not a ZIP").unwrap();
+        let failed = KotlinSourceJarPackProducer
+            .produce_exact_artifact(&request(archive), &ArtifactProducerLimits::default());
+        assert!(failed.pack.is_none());
+        assert!(!failed.loss_report.exhaustive);
+        assert_eq!(failed.diagnostics[0].code, "kotlin.archive.invalid");
     }
 
     #[test]
@@ -2396,7 +2523,8 @@ fun id(v: List<List<String>>): String = """#,
             parse_entry(
                 "commonMain/kotlin/example.kt",
                 "class Example(",
-                &mut diagnostics
+                &mut diagnostics,
+                &mut KotlinLosses::new(1)
             )
             .is_none()
         );

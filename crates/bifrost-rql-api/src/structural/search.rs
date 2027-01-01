@@ -344,10 +344,9 @@ pub fn seed_is_value_local(seed: &CodeQuerySeed) -> bool {
         return false;
     }
     !(seed.mentions_kind(NormalizedKind::Call)
-        && covers_language(|language| {
-            brokk_bifrost_analysis::analyzer::languages::language_knowledge(language)
-                .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
-        }))
+        && covers_language(
+            brokk_bifrost_analysis::analyzer::languages::has_resolution_decided_applications,
+        ))
 }
 
 pub fn is_occurrence_target_field(field: &str) -> bool {

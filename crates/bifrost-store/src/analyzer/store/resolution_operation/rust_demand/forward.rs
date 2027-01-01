@@ -300,14 +300,18 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
             let Some(site) =
                 source.definition_source_site(mount, endpoint.node(), self.cancellation)?
             else {
-                return Err(StoreError::new("cancelled reading reverse export names"));
+                return Err(StoreError::cancelled(
+                    "cancelled reading reverse export names",
+                ));
             };
             let (site, halves) = match site {
                 Some(site) => (
                     i64::from(site.get()),
                     source
                         .root_export_halves(mount, site, self.cancellation)?
-                        .ok_or_else(|| StoreError::new("cancelled reading reverse export names"))?,
+                        .ok_or_else(|| {
+                            StoreError::cancelled("cancelled reading reverse export names")
+                        })?,
                 ),
                 None => (0, Vec::new()),
             };

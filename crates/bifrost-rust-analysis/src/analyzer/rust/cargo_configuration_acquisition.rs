@@ -2080,7 +2080,7 @@ mod tests {
                 configuration.acquisition_is_complete(directory),
                 configuration.source_effect(directory),
                 configuration.configured_build_targets(directory).0,
-                configuration.has_extern_rustflags(directory),
+                configuration.has_extern_flags(directory),
             )
         };
         let mut warm = super::super::RustAnalyzer::new(Arc::new(project.clone()));

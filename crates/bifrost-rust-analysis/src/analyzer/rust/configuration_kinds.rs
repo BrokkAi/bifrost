@@ -1017,6 +1017,9 @@ impl DerivationKind for RustUnitConfiguration {
                                 let mut relation_count = 0usize;
                                 let mut absent_paths = std::collections::BTreeSet::new();
                                 let mut present_paths = std::collections::BTreeSet::new();
+                                // Member coordinates selected by Cargo acquisition replay through
+                                // its whole-view read key, not the filesystem absence receipt.
+                                let mut selected_members = std::collections::BTreeSet::new();
                                 // A parsed [project] is Cargo's package alias, but the
                                 // shared discovery does not yet model it (#16529).
                                 // Its unknown reach refuses every certificate as Content.
@@ -1101,7 +1104,7 @@ impl DerivationKind for RustUnitConfiguration {
                                         let member_dir = manifest.parent().ok_or("Cargo member has no directory")?;
                                         for ancestor in member_dir.ancestors().take_while(|ancestor| ancestor.starts_with(&directory)) {
                                             directories.insert(ancestor.to_path_buf());
-                                            if directories.len().saturating_mul(2).saturating_add(absent_paths.len()).saturating_add(present_paths.len()) > MAX_REACHING_RELATIONS {
+                                            if directories.len().saturating_mul(2).saturating_add(absent_paths.len()).saturating_add(present_paths.len()).saturating_add(selected_members.len()) > MAX_REACHING_RELATIONS {
                                                 let error = format!("Cargo invocation configuration probe limit exceeded; configuration gaps: {all_gaps:?}; current gaps: {gaps:?}; global gaps: {global_config_gaps:?}");
                                                 let failure = reaching_failure(ReachabilityFailureClass::Content, error.clone(), collected_reaching_gaps(&all_gaps, &global_config_gaps, &gaps));
                                                 prepared.reaching = Some(deterministic_reaching_failure(failure.clone(), absent_paths, present_paths, observations));
@@ -1117,42 +1120,59 @@ impl DerivationKind for RustUnitConfiguration {
                                         if invocation_dir == directory { continue; }
                                         let config_dir = invocation_dir.join(".cargo");
                                         let legacy = config_dir.join("config");
+                                        // An existing legacy file masks `config.toml` entirely, as in acquisition.
+                                        let mut legacy_present = false;
                                         for path in [legacy.clone(), config_dir.join("config.toml")] {
                                             if local_layers.iter().any(|layer| layer.path == path)
-                                                || (path != legacy && local_layers.iter().any(|layer| layer.path == legacy)) {
+                                                || (path != legacy && (legacy_present || local_layers.iter().any(|layer| layer.path == legacy))) {
                                                 continue;
                                             }
                                             if absent_paths.contains(&path) { continue; }
                                             if present_paths.contains(&path) {
+                                                legacy_present |= path == legacy;
                                                 member_configuration_may_override = true;
                                                 gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
                                                 continue;
                                             }
-                                            if absent_paths.len().saturating_add(present_paths.len()) >= MAX_REACHING_RELATIONS {
+                                            if absent_paths.len().saturating_add(present_paths.len()).saturating_add(selected_members.len()) >= MAX_REACHING_RELATIONS {
                                                 let error = format!("Cargo invocation configuration probe limit exceeded; configuration gaps: {all_gaps:?}; current gaps: {gaps:?}; global gaps: {global_config_gaps:?}");
                                                 let failure = reaching_failure(ReachabilityFailureClass::Content, error.clone(), collected_reaching_gaps(&all_gaps, &global_config_gaps, &gaps));
                                                 prepared.reaching = Some(deterministic_reaching_failure(failure.clone(), absent_paths, present_paths, observations));
                                                 reach_failure = Some(failure);
                                                 return Err(error);
                                             }
-                                            let absent = derivation_host::with_current_analyzer(|analyzer| {
-                                                observations.probe(analyzer, &path)
+                                            use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+                                            let status = derivation_host::with_current_analyzer(|analyzer| {
+                                                analyzer.project().selected_configuration_coordinate_status(&path)
                                             });
-                                            if absent {
-                                                absent_paths.insert(path);
-                                            } else {
-                                                let present = derivation_host::with_current_analyzer(|analyzer| analyzer.project().file_by_rel_path(&path).is_some());
-                                                if present {
-                                                    present_paths.insert(path.clone());
-                                                    member_configuration_may_override = true;
-                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
-                                                } else {
-                                                    member_configuration_may_override = true;
-                                                    gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
-                                                    cacheable_failures = false;
-                                                    failures.push((directory.clone(), format!("Cargo configuration presence unavailable: {}", path.display())));
+                                            let present = match status {
+                                                Ok(Some(Status::Absent)) => {
+                                                    selected_members.insert(path);
+                                                    continue;
                                                 }
+                                                Ok(Some(Status::Held)) => {
+                                                    selected_members.insert(path.clone());
+                                                    true
+                                                }
+                                                Ok(Some(Status::Unavailable(_))) => false,
+                                                Ok(None) | Err(_) => {
+                                                    if derivation_host::with_current_analyzer(|analyzer| observations.probe(analyzer, &path)) {
+                                                        absent_paths.insert(path);
+                                                        continue;
+                                                    }
+                                                    let listed = derivation_host::with_current_analyzer(|analyzer| analyzer.project().file_by_rel_path(&path).is_some());
+                                                    if listed { present_paths.insert(path.clone()); }
+                                                    listed
+                                                }
+                                            };
+                                            if present {
+                                                legacy_present |= path == legacy;
+                                            } else {
+                                                cacheable_failures = false;
+                                                failures.push((directory.clone(), format!("Cargo configuration presence unavailable: {}", path.display())));
                                             }
+                                            member_configuration_may_override = true;
+                                            gaps.push(Gap::UnevaluatedInvocationConfiguration(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)));
                                         }
                                     }
                                     all_gaps.push((directory.clone(), gaps.clone()));
@@ -1164,7 +1184,7 @@ impl DerivationKind for RustUnitConfiguration {
                                     let mut probe_limit_exceeded = false;
                                     let reached = workspace.validate_invocation_with_members(&directory, &members, configuration, member_configuration_may_override, &parsed.workspace_failures, &mut |path| {
                                         if absent_paths.contains(path) { return true; }
-                                        if absent_paths.len().saturating_add(present_paths.len()) >= MAX_REACHING_RELATIONS {
+                                        if absent_paths.len().saturating_add(present_paths.len()).saturating_add(selected_members.len()) >= MAX_REACHING_RELATIONS {
                                             probe_limit_exceeded = true;
                                             return false;
                                         }
@@ -1397,7 +1417,7 @@ impl DerivationKind for RustUnitConfiguration {
                                         &mut || if inventory.selected_read_cancellation().is_cancelled() { Err("cancelled".into()) } else { Ok(()) })
                                 })?;
                                 apply_unprovable_target_edition(&mut facts, &target_edition);
-                                facts.standard_root_rustflags_extern |= parsed.direct.has_extern_rustflags(directory);
+                                facts.standard_root_rustflags_extern |= parsed.direct.has_extern_flags(directory);
                                 // Cargo's per-package target applies to dependencies built
                                 // from that package. A closure-wide check is conservative.
                                 if reaching.unmodeled_target_roots.contains(directory)
@@ -1416,7 +1436,6 @@ impl DerivationKind for RustUnitConfiguration {
                                     all.extern_name_gaps.extend(facts.extern_name_gaps);
                                     all.standard_root_acquisition_complete &= facts.standard_root_acquisition_complete;
                                     all.standard_root_rustflags_extern |= facts.standard_root_rustflags_extern;
-                                    all.rustflags_extern |= facts.rustflags_extern;
                                     match (&mut all.standard_root_config_gaps, facts.standard_root_config_gaps) {
                                         (Some(left), Some(right)) => left.extend(right),
                                         (left, _) => *left = None,
@@ -1483,7 +1502,7 @@ impl DerivationKind for RustUnitConfiguration {
                                 })?;
                                 let target_edition = workspace.check_target_editions(manifest);
                                 apply_unprovable_target_edition(&mut facts, &target_edition);
-                                facts.standard_root_rustflags_extern |= parsed.direct.has_extern_rustflags(&owner);
+                                facts.standard_root_rustflags_extern |= parsed.direct.has_extern_flags(&owner);
                                 if let Some(gaps) = &mut facts.standard_root_config_gaps {
                                     gaps.extend(failure.gaps.iter().cloned());
                                 }
@@ -1542,7 +1561,7 @@ impl DerivationKind for RustUnitConfiguration {
         hash.value(format!("{:?}", value.1).as_bytes());
         hash.value(&[u8::from(facts.extern_names_complete)]);
         hash.value(format!("{:?}", facts.extern_name_gaps).as_bytes());
-        hash.value(&[u8::from(facts.rustflags_extern), u8::from(facts.complete)]);
+        hash.value(&[u8::from(facts.complete)]);
     }
 }
 
@@ -1617,7 +1636,7 @@ fn configuration_from_acquired(
     // evidence; a parse failure is already carried by the acquired gap and
     // cannot make this best-effort scan authorize a certificate.
     let direct = direct_configuration(inputs);
-    facts.standard_root_rustflags_extern |= direct.has_extern_rustflags(directory);
+    facts.standard_root_rustflags_extern |= direct.has_extern_flags(directory);
     Ok(facts)
 }
 
@@ -2712,7 +2731,6 @@ mod tests {
                     enabled_dependencies: Default::default(),
                     edition: RustCargoEdition::Rust2021,
                     extern_names: Default::default(),
-                    rustflags_extern: false,
                     complete: false,
                 },
                 None,
@@ -2748,7 +2766,6 @@ mod tests {
                 enabled_dependencies: Default::default(),
                 edition: RustCargoEdition::Rust2021,
                 extern_names: Default::default(),
-                rustflags_extern: false,
                 complete: true,
             }
         }

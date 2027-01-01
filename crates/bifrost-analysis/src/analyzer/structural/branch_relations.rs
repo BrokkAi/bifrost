@@ -34,7 +34,7 @@ use super::identity::{
 };
 use super::kinds::NormalizedKind;
 use super::lexical_environment::{BindingOfOutcome, EnvironmentFileResult, binding_of};
-use super::occurrences::{Namespace, OccurrenceRole};
+use super::occurrences::{Namespace, OccurrenceClass, OccurrenceRole};
 use super::resolution::BindingKind;
 use crate::analyzer::CodeUnit;
 use crate::analyzer::branch_boolean::{
@@ -362,17 +362,26 @@ fn collect_reference_sites_charged(
     if facts.nodes().len() > MAX_TREE_NODES {
         return Err(BranchOpenReason::ComparisonBudget);
     }
-    let value_roles_supported = support
-        .knowledge()
-        .structural_spec()
+    let spec = support.knowledge().structural_spec();
+    let value_roles_supported = spec
         .occurrence_role_support()
         .is_supported(OccurrenceRole::ValueReference);
+    let mut unresolved_references = Vec::new();
     let mut value_references = Vec::new();
     let mut non_values = Vec::new();
     for (index, node) in facts.nodes().iter().enumerate() {
         let index = u32::try_from(index).expect("bounded facts count fits u32");
         let roles = facts.occurrence_roles(index);
-        if roles.contains(&OccurrenceRole::ValueReference)
+        if spec.withholds_ambiguous_occurrence_roles(roles)
+            && !roles.is_empty()
+            && roles
+                .iter()
+                .all(|role| role.class() == OccurrenceClass::Reference)
+        {
+            // Every interpretation needs resolution, but a value-only lookup
+            // can see through a shadowing type to an unrelated outer binding.
+            unresolved_references.push((node.range.start_byte, node.range.end_byte));
+        } else if roles.contains(&OccurrenceRole::ValueReference)
             || roles.contains(&OccurrenceRole::ReceiverPosition)
             || roles.contains(&OccurrenceRole::CalleePosition)
         {
@@ -381,6 +390,8 @@ fn collect_reference_sites_charged(
             non_values.push((node.range.start_byte, node.range.end_byte));
         }
     }
+    unresolved_references.sort_unstable();
+    unresolved_references.dedup();
     non_values.sort_unstable();
     non_values.dedup();
     value_references.sort_unstable();
@@ -456,8 +467,7 @@ fn collect_reference_sites_charged(
             })
         });
         if let Some(site) = site {
-            // Bare reads require occurrence evidence and a complete lexical
-            // negative. Selectors use the resolver's own grammar focus.
+            // Selectors use the resolver's own grammar focus.
             let bare = site.range == (node.start_byte(), node.end_byte());
             let is_value = if value_roles_supported {
                 value_references.binary_search(&site.range).is_ok()
@@ -469,16 +479,20 @@ fn collect_reference_sites_charged(
             } else {
                 false
             };
-            let unbound = matches!(
-                binding_of(
-                    env,
-                    &syntax.source()[site.range.0..site.range.1],
-                    site.range.0,
-                    Some(Namespace::Value)
-                ),
-                BindingOfOutcome::NoBinding
-            );
-            if (!bare || is_value) && (!is_value || unbound) {
+            let admit = if is_value {
+                matches!(
+                    binding_of(
+                        env,
+                        &syntax.source()[site.range.0..site.range.1],
+                        site.range.0,
+                        Some(Namespace::Value)
+                    ),
+                    BindingOfOutcome::NoBinding
+                )
+            } else {
+                !bare || unresolved_references.binary_search(&site.range).is_ok()
+            };
+            if admit {
                 sites.push(site);
                 if sites.len() > MAX_REFERENCE_SITES {
                     return Err(BranchOpenReason::ComparisonBudget);

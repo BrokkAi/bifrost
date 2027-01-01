@@ -806,6 +806,96 @@ fn index_matches_scans_across_witnesses_and_escapes() {
             fixtures.push((format!("{what}, {position}"), files));
         }
     }
+    check_parity_fixtures(fixtures);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#23090: from-import of a ModuleType member (from os import __dict__) replaced module members without refusing them"
+)]
+fn namespace_imports_escape() {
+    let mut fixtures = Vec::new();
+    for (stem, source, expected) in [
+        (
+            "alias",
+            "from os import __dict__ as d\nd['getenv'] = f",
+            [false, false],
+        ),
+        (
+            "group",
+            "from os import (getenv, __setattr__ as s)",
+            [false, false],
+        ),
+        ("child", "from os.path import __dict__", [true, false]),
+        ("relative", "from .pkg import __class__", [false, false]),
+        ("ordinary", "from os import getenv", [true, true]),
+    ] {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("target.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        resolve_analyzer::<PythonAnalyzer>(analyzer)
+            .unwrap()
+            .isolate_input_epoch_for_test();
+        let _request = AnalyzerQueryScope::new(analyzer);
+        for (module, free) in [
+            ("other", stem != "relative"),
+            ("os", expected[0]),
+            ("os.path", expected[1]),
+        ] {
+            let direct = record_module_answer(analyzer, module, "getenv", &|| true, |stop| {
+                direct_member_mutation_free(analyzer, module, "getenv", usize::MAX, stop)
+            });
+            assert_eq!(direct, Some(free), "{stem}: {module}");
+            assert_eq!(
+                module_member_mutation_free(analyzer, module, "getenv", usize::MAX, &|| true),
+                direct,
+                "{stem}: {module}"
+            );
+        }
+        for (position, files) in parity_files_with(stem, source) {
+            fixtures.push((format!("{stem}, {position}"), files));
+        }
+    }
+    check_parity_fixtures(fixtures);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22765: writes through importlib.import_module/__import__ call results replaced module members while the proof stayed certified"
+)]
+fn importer_result_writer_survives_reach_indexing() {
+    for writer in [true, false] {
+        let mut project = InlineTestProject::with_language(Language::Python)
+            .file("caller.py", "import os\nos.chmod(path, mode)\n");
+        if writer {
+            project = project.file(
+                "writer.py",
+                "import importlib\nimportlib.import_module('os').chmod = f\n",
+            );
+        }
+        let project = project.build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        resolve_analyzer::<PythonAnalyzer>(analyzer)
+            .unwrap()
+            .isolate_input_epoch_for_test();
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let ask = |module, member| {
+            module_member_mutation_free(analyzer, module, member, usize::MAX, &|| true)
+        };
+        assert_eq!(ask("json", "dumps"), Some(true));
+        let indexed = ask("os", "chmod");
+        let direct = record_module_answer(analyzer, "os", "chmod", &|| true, |stop| {
+            direct_member_mutation_free(analyzer, "os", "chmod", usize::MAX, stop)
+        });
+        assert_eq!(indexed, direct);
+        assert_eq!(direct, Some(!writer));
+    }
+}
+
+fn check_parity_fixtures(fixtures: Vec<(String, Vec<(String, &str)>)>) {
     for (label, files) in fixtures {
         let mut project = InlineTestProject::with_language(Language::Python);
         for (path, source) in &files {
@@ -4202,5 +4292,83 @@ fn a_caller_stop_after_the_last_file_answers_nothing() {
             }
             assert_eq!(scans.get(), after_fill, "{what}: the ordinary fill is kept");
         }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22591: the saved-default memo and workspace oracle certified a survey with an unattributed read"
+)]
+fn saved_default_survey_requires_certified_reads_even_on_retained_hits() {
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        IcfgProviderBehaviorIdentity, WorkspaceIcfgProvider,
+    };
+
+    // An unknown receiver forces escape analysis to survey the file's module name.
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "dirty.py",
+            "def mutate(obj):\n    obj.__kwdefaults__ = {}\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(Default::default());
+    let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+    python.isolate_input_epoch_for_test();
+    let question = LookupQuestion::WorkspaceFact {
+        family: WorkspaceFactFamily::PythonSavedDefaults,
+        language: Language::Python,
+        subject: FactSubject::Whole,
+    };
+    for armed in [true, false] {
+        UNCERTIFIED_NAMING.with_borrow_mut(|s| *s = armed.then(|| "dirty.py".into()));
+        python.advance_isolated_input_epoch_for_test();
+        let survey = || capture_query_reads(python, || python.saved_default_argument_safety());
+        let (built, building) = survey();
+        let (hit, cached) = survey();
+        assert!(std::sync::Arc::ptr_eq(&built, &hit));
+        let expected = (!armed).then(|| built.fact_fingerprint());
+
+        // Construction retains the survey outside this capture. Recomputing the
+        // identity consults the oracle's retained survey directly.
+        let provider = WorkspaceIcfgProvider::new(&workspace);
+        let (_, oracle) = capture_query_reads(python, || {
+            IcfgProviderBehaviorIdentity::for_test_workspace_with_domains(
+                &provider,
+                (b"behavior", b"reads"),
+            )
+        });
+        for (path, reads) in [("build", building), ("hit", cached), ("oracle", oracle)] {
+            let facts = reads
+                .keys()
+                .into_iter()
+                .filter_map(|key| match key {
+                    ReadKey::Lookup {
+                        kind: LookupKind::WorkspaceFact,
+                        question:
+                            recorded @ LookupQuestion::WorkspaceFact {
+                                family: WorkspaceFactFamily::PythonSavedDefaults,
+                                ..
+                            },
+                        digest,
+                    } => {
+                        assert_eq!(recorded, question);
+                        Some(digest)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(facts, expected.as_slice(), "{path}");
+            assert_eq!(reads.unattributed_reads() > 0, armed, "{path}");
+        }
+        assert_eq!(
+            replay_lookup(
+                &workspace,
+                LookupKind::WorkspaceFact,
+                &question,
+                Default::default(),
+                &NoSummaryAnswers
+            ),
+            expected
+        );
     }
 }

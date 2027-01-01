@@ -508,7 +508,7 @@ impl PartialEq for PathState {
     /// invariant silently holding).
     ///
     /// Provenance and owning authority are included even when the oid is
-    /// unchanged (D-2d). Equal bytes do not make disk, an unsaved buffer and
+    /// unchanged (D-2d). Equal bytes do not make disk, a live overlay and
     /// an immutable revision interchangeable: readers select different
     /// authoritative derived state for the three sources, so an
     /// `ImmutableRevision` <-> `FilesystemHashed` transition at the same OID

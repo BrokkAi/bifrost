@@ -214,7 +214,7 @@ fn candidate_selection_gap_refuses_exhausted_memory_budget() {
         &analyzer,
         &mut diagnostics,
         &mut reuse,
-        "candidate selection incomplete",
+        pipeline::OccurrenceGap::Selection,
         None,
         None,
     ));
@@ -256,7 +256,7 @@ fn candidate_selection_gap_refuses_exhausted_memory_budget() {
             &analyzer,
             &mut diagnostics,
             &mut reuse,
-            "candidate selection incomplete",
+            pipeline::OccurrenceGap::Selection,
             None,
             None,
         ));
@@ -286,7 +286,11 @@ fn occurrence_target_operational_gap_is_global() {
     let mut groups = pipeline::OccurrenceTargetGroups::new();
     for cause in [None, Some(DerivationExecutionCause::Budget)] {
         groups
-            .entry((file.clone(), "incomplete", cause))
+            .entry((
+                file.clone(),
+                pipeline::OccurrenceGap::Target("incomplete"),
+                cause,
+            ))
             .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity)
             .record(
                 Some((
@@ -303,7 +307,7 @@ fn occurrence_target_operational_gap_is_global() {
             );
     }
     groups
-        .get_mut(&(file, "incomplete", None))
+        .get_mut(&(file, pipeline::OccurrenceGap::Target("incomplete"), None))
         .unwrap()
         .record(None, "unplaced");
     let mut diagnostics = Vec::new();
@@ -338,7 +342,7 @@ fn occurrence_target_non_utf8_path_has_global_origin() {
     let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
     let mut groups = pipeline::OccurrenceTargetGroups::new();
     groups
-        .entry((file, "incomplete", None))
+        .entry((file, pipeline::OccurrenceGap::Target("incomplete"), None))
         .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity)
         .record(None, "missing");
     let mut diagnostics = Vec::new();
@@ -426,13 +430,17 @@ fn occurrence_target_columns_and_duplicate_observations() {
             };
             let spelling = format!("name{i}");
             let group = groups
-                .entry((file.clone(), "incomplete", None))
+                .entry((
+                    file.clone(),
+                    pipeline::OccurrenceGap::Target("incomplete"),
+                    None,
+                ))
                 .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
             GapCapture::record_gap_site(
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                 pipeline::occurrence_target_gap_site(
                     &file,
-                    "incomplete",
+                    &pipeline::OccurrenceGap::Target("incomplete"),
                     i,
                     i + 1,
                     &spelling,
@@ -474,11 +482,22 @@ fn occurrence_target_columns_and_duplicate_observations() {
     for companion in [None, Some(1usize)] {
         let mut groups = pipeline::OccurrenceTargetGroups::new();
         let group = groups
-            .entry((file.clone(), "incomplete", None))
+            .entry((
+                file.clone(),
+                pipeline::OccurrenceGap::Target("incomplete"),
+                None,
+            ))
             .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
         GapCapture::record_gap_site(
             CodeQueryDiagnosticCode::SemanticAnalysisPartial,
-            pipeline::occurrence_target_gap_site(&file, "incomplete", 0, 1, "name0", &range_for(0)),
+            pipeline::occurrence_target_gap_site(
+                &file,
+                &pipeline::OccurrenceGap::Target("incomplete"),
+                0,
+                1,
+                "name0",
+                &range_for(0),
+            ),
         );
         group.record(Some((0, 1, range_for(0))), "name0");
         if let Some(other) = companion {
@@ -487,7 +506,7 @@ fn occurrence_target_columns_and_duplicate_observations() {
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
                 pipeline::occurrence_target_gap_site(
                     &file,
-                    "incomplete",
+                    &pipeline::OccurrenceGap::Target("incomplete"),
                     other,
                     other + 1,
                     &spelling,
@@ -1491,13 +1510,6 @@ fn java_result_obligation_workspace() -> (
     super::inline_project::BuiltInlineTestProject,
     crate::analyzer::WorkspaceAnalyzer,
 ) {
-    use crate::analyzer::{
-        JvmAnalyzerConfig, JvmDependencyDiscoveryConfig, JvmDependencyDiscoveryMode,
-        JvmStandardLibraryDiscoveryConfig,
-    };
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
     let project = InlineTestProject::with_language(Language::Java)
         .file(
             "src/App.java",
@@ -1536,6 +1548,22 @@ fn java_result_obligation_workspace() -> (
             "interface Trimmer { String trim(); } class Left implements Trimmer { public String trim() { return \"left\"; } } class Right implements Trimmer { public String trim() { return \"right\"; } } class Virtual { void run(Trimmer value) { value.trim(); } }",
         )
         .build();
+    java_result_workspace_with_jdk(project)
+}
+
+fn java_result_workspace_with_jdk(
+    project: super::inline_project::BuiltInlineTestProject,
+) -> (
+    super::inline_project::BuiltInlineTestProject,
+    crate::analyzer::WorkspaceAnalyzer,
+) {
+    use crate::analyzer::{
+        JvmAnalyzerConfig, JvmDependencyDiscoveryConfig, JvmDependencyDiscoveryMode,
+        JvmStandardLibraryDiscoveryConfig,
+    };
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
     std::fs::create_dir_all(project.root().join(".bifrost")).expect("configuration directory");
     std::fs::write(
         project.root().join(".bifrost/jvm-toolchains.json"),
@@ -1921,6 +1949,78 @@ fn java_result_obligation_requires_selected_jdk_source_and_discarded_use() {
         &filter,
     );
     assert_eq!(filtered.results.len(), 2, "{}", filtered.render_text());
+}
+
+#[test]
+#[hardwon("#22048: Java lambda result use ignored a same-package Kotlin functional interface")]
+fn java_lambda_result_use_with_peer_targets() {
+    use crate::analyzer::AnalyzerQueryScope;
+    use crate::analyzer::read_ledger::{IndexFamily, ReadKey, ReadLedger};
+
+    let query =
+        CodeQuery::from_source(r#"(call-result-obligations (call-shape (call :callee "trim")))"#)
+            .unwrap();
+    for peer in [false, true] {
+        let project = InlineTestProject::new()
+            .file(
+                "src/p/Action.java",
+                "package p; public interface Action { void run(); }",
+            )
+            .file(
+                "src/p/Query.java",
+                "package p; public interface Query { String run(); }",
+            )
+            .file(
+                "src/a/Use.java",
+                r#"package a;
+import p.*;
+class Use {
+    Action action(String value) { return () -> value.trim(); }
+    Query query(String value) { return () -> value.trim(); }
+}"#,
+            );
+        let project = if peer {
+            project.file("src/a/Targets.kt", "package a\nfun interface Action { fun run(): String }\nfun interface Query { fun run() }")
+        } else {
+            project
+        };
+        let (_project, workspace) = java_result_workspace_with_jdk(project.build());
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        activate_java_result_obligation_workspace(&workspace, &catalog);
+        let ledger = std::sync::Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let rows: Vec<_> = result
+            .results
+            .iter()
+            .map(|item| {
+                let CodeQueryResultValue::CallResultObligation { value } = &item.value else {
+                    panic!("{item:#?}");
+                };
+                (value.result_use, value.coverage, value.reason)
+            })
+            .collect();
+        let expected = if peer {
+            [("unknown", "open", Some("result_use_unclassified")); 2]
+        } else {
+            [
+                ("discarded", "open", Some("model_unavailable")),
+                ("other_context", "exhaustive", None),
+            ]
+        };
+        assert_eq!(rows, expected, "peer={peer}: {result:#?}");
+        for name in ["Action", "Query"] {
+            assert!(
+                ledger
+                    .keys()
+                    .contains(&ReadKey::index(IndexFamily::DefinitionIdentifier, name))
+            );
+        }
+    }
 }
 
 #[test]
@@ -5109,6 +5209,14 @@ fn execute_conditional_result_contract_files_with_operation(
     files: &[(&str, &str)],
     operation: &str,
 ) -> CodeQueryResult {
+    execute_conditional_result_contract_files_with_cancellation(files, operation, None)
+}
+
+fn execute_conditional_result_contract_files_with_cancellation(
+    files: &[(&str, &str)],
+    operation: &str,
+    cancellation: Option<&CancellationToken>,
+) -> CodeQueryResult {
     let mut project = InlineTestProject::with_language(Language::Go);
     for (path, source) in files {
         project = project.file(*path, *source);
@@ -6398,11 +6506,20 @@ fn execute_conditional_result_contract_files_with_operation(
         })
     })
     .expect("conditional result-contract use query");
-    execute_workspace(
+    let flow_state = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let Some(cancellation) = cancellation else {
+        return execute_workspace(&workspace, &flow_state, &query);
+    };
+    match execute_workspace_request_with_cancellation(
         &workspace,
-        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &flow_state,
         &query,
-    )
+        CodeQueryExecutionLimits::default(),
+        cancellation,
+    ) {
+        CodeQueryResponse::Results(result) => result,
+        other => panic!("results mode returns results: {other:?}"),
+    }
 }
 
 fn call_result_contract_value(value: &CodeQueryResultValue) -> &CodeQueryCallResultContract {
@@ -6534,12 +6651,22 @@ fn assert_open_unknown_result_contract_uses(
 }
 
 #[test]
-#[hardwon("#7379: a store through a nil pointer was not a nil-dereference operation")]
+#[hardwon("#7379+#17915: pointer stores were missed and increments counted the same access twice")]
 fn go_nilness_selects_pointer_stores_with_exact_and_unknown_facts() {
     let project = InlineTestProject::with_language(Language::Go)
         .file(
             "main.go",
             r#"package main
+type holder struct{ p *int; a *nested }
+type nested struct{ b int }
+func ptrInc() { var c *int; (*c)++ }
+func ptrDec() { var c *int; (*c)-- }
+func fieldInc() { var c *counter; c.n++ }
+func fieldDec() { var c *counter; c.n-- }
+func ptrChain() { var c *holder; (*c.p)++ }
+func fieldChain() { var s *holder; s.a.b++ }
+func explicitAssignment() { var c *int; *c = *c + 1 }
+func indexedField(a []*counter, i int) { a[i].n++ }
 func nilStore(r *int) { var c *int; *c = *r }
 func allocatedStore(r *int) { c := new(int); *c = *r }
 func unknownStore(c *int, r *int) { *c = *r }
@@ -6555,6 +6682,14 @@ func functionField(c *callbackHolder, p *int) { c.callback(); _ = *p }
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     for (name, expected_count, expected_fact, expected_proof, expected_coverage) in [
+        ("ptrInc", 1, "nil", "exact", "exhaustive"),
+        ("ptrDec", 1, "nil", "exact", "exhaustive"),
+        ("fieldInc", 1, "nil", "exact", "exhaustive"),
+        ("fieldDec", 1, "nil", "exact", "exhaustive"),
+        ("ptrChain", 2, "nil", "exact", "exhaustive"),
+        ("fieldChain", 2, "nil", "exact", "exhaustive"),
+        ("explicitAssignment", 2, "nil", "exact", "exhaustive"),
+        ("indexedField", 1, "unknown", "unknown", "open"),
         ("nilStore", 2, "nil", "exact", "exhaustive"),
         ("allocatedStore", 2, "non_nil", "exact", "exhaustive"),
         ("unknownStore", 2, "unknown", "unknown", "open"),
@@ -8189,6 +8324,11 @@ func captured(path string) string {
         ),
         "{result:#?}"
     );
+    assert!(result.diagnostics.iter().any(|d| d.code()
+        == CodeQueryDiagnosticCode::ResultContractDerivationIncomplete
+        && d.incompleteness() == Incompleteness::Content
+        && semantic_diagnostic(d).origin_paths()
+            == &DiagnosticOriginPaths::single_portable_path("main.go")));
     let [item] = result.results.as_slice() else {
         panic!("one projected result contract: {result:#?}")
     };
@@ -16245,7 +16385,7 @@ fn candidate_selection_label_survives_bounding_and_primary_ties() {
         let group = groups
             .entry((
                 file.clone(),
-                "candidate selection incomplete",
+                pipeline::OccurrenceGap::Selection,
                 Some(DerivationExecutionCause::Provider),
             ))
             .or_insert_with(pipeline::OccurrenceTargetSummary::with_capacity);
@@ -16449,4 +16589,137 @@ func exitCode(err error, choose bool, other **problem) {
         })
         .expect("target dereference");
     assert_ne!(row.fact, "nil", "{result:#?}");
+}
+
+#[test]
+#[hardwon(
+    "#23398: result-contract guard, use-validation and failure-arm diagnostics reported a flow-state stop as a content gap"
+)]
+fn result_contract_flow_stop_diagnostics_are_operational() {
+    use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
+    let source = "package main\n\nimport \"os\"\n\nfunc read(path string) string {\n\tf, err := os.Open(path)\n\tif err != nil {\n\t\treturn f.Name()\n\t}\n\treturn f.Name()\n}\n";
+    for (operation, messages) in [
+        (
+            "result_contract_uses",
+            [
+                "success-guard projection did not establish one exhaustive result-contract answer in `main.go`",
+                "result-use validation did not establish one exhaustive success-guard answer in `main.go`",
+            ],
+        ),
+        (
+            "result_contract_failure_uses",
+            [
+                "success-guard projection did not establish one exhaustive result-contract answer in `main.go`",
+                "failure-arm projection did not establish an exact condition edge in `main.go`",
+            ],
+        ),
+    ] {
+        // The soft deadline passes during flow-state derivation, after the
+        // contract row is projected, so the stop reaches the result-contract
+        // projections as a flow-state reason.
+        let cancellation = CancellationToken::soft_deadline_after_checks_for_test(8);
+        let result = execute_conditional_result_contract_files_with_cancellation(
+            &[("main.go", source)],
+            operation,
+            Some(&cancellation),
+        );
+        assert_eq!(
+            result.completion(),
+            CodeQueryCompletion::Cancelled,
+            "{result:#?}"
+        );
+        assert!(!result.results.is_empty(), "{result:#?}");
+        for message in messages {
+            let diagnostic = result
+                .diagnostics
+                .iter()
+                .find(|d| {
+                    d.code() == CodeQueryDiagnosticCode::ResultContractDerivationIncomplete
+                        && d.message() == message
+                })
+                .unwrap_or_else(|| panic!("{operation}: `{message}`: {result:#?}"));
+            assert_eq!(
+                diagnostic.incompleteness(),
+                Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+                "{operation}: {diagnostic:#?}"
+            );
+            assert_eq!(
+                semantic_diagnostic(diagnostic).origin_paths(),
+                &DiagnosticOriginPaths::Global,
+                "{operation}: {diagnostic:#?}"
+            );
+            assert!(
+                !diagnostic.reuse_verdict().is_content(),
+                "{operation}: {diagnostic:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#23398: a result-use index refused by an exhausted budget was reported as cancellation once the token was cancelled, including on a cached refusal"
+)]
+fn result_use_index_refusal_keeps_its_budget_cause() {
+    use super::super::effects::EffectTraversalCache;
+    use super::super::flow_state::FlowStateTraversalCache;
+    use super::super::semantic::SemanticQueryContext;
+    use crate::analyzer::read_ledger::DerivationExecutionCause;
+    let project = InlineTestProject::with_language(Language::Go)
+        .file(
+            "main.go",
+            "package main\n\nimport \"os\"\n\nfunc read(path string) string {\n\tf, _ := os.Open(path)\n\treturn f.Name()\n}\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let file = project.file("main.go");
+    let mut semantic =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let outcome = semantic
+        .materialized_outcome(&file)
+        .unwrap_or_else(|_| panic!("Go artifact materializes"));
+    let artifact = outcome
+        .available_value()
+        .cloned()
+        .expect("Go artifact remains available");
+    let procedure = artifact
+        .procedure_handle(artifact.procedures().first().expect("one procedure").id())
+        .expect("procedure handle");
+    let mut flow_cache = FlowStateTraversalCache::default();
+    let state = flow_cache.for_materialized_procedure(&workspace, &file, outcome, &procedure, None);
+    let derivation = state
+        .procedures
+        .iter()
+        .find(|candidate| candidate.procedure == procedure.id())
+        .expect("flow state for read");
+
+    // The resident budget refuses first; the token is cancelled afterwards.
+    let cancellation = CancellationToken::default();
+    let mut refused = SemanticQueryContext::new(
+        &workspace,
+        Some(&cancellation),
+        CodeQuerySemanticLimits {
+            max_rows_per_dimension: 1,
+            ..CodeQuerySemanticLimits::default()
+        },
+    );
+    assert!(refused.materialized_outcome(&file).is_err());
+    assert!(refused.budget_exhausted_for_test());
+    cancellation.cancel();
+    let mut cache = EffectTraversalCache::default();
+    assert_eq!(
+        cache.result_use_index_refusal(&mut refused, &file, &procedure, derivation),
+        Some(DerivationExecutionCause::Budget)
+    );
+    // A cached refusal keeps its cause even where a fresh charge would now
+    // report the cancellation.
+    let mut cancelled = SemanticQueryContext::new(
+        &workspace,
+        Some(&cancellation),
+        CodeQuerySemanticLimits::default(),
+    );
+    assert_eq!(
+        cache.result_use_index_refusal(&mut cancelled, &file, &procedure, derivation),
+        Some(DerivationExecutionCause::Budget)
+    );
 }

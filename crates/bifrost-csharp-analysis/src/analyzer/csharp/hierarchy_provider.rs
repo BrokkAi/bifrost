@@ -165,7 +165,10 @@ use brokk_bifrost_analysis::analyzer::store::resolution_operation::*;
 use brokk_bifrost_core::analyzer::capabilities::{
     Cancelled, HierarchyQuery, MemberFamilyAncestors,
 };
-use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason;
+use brokk_bifrost_core::analyzer::usages::resolution_session::{
+    BoundedResolution, ResolutionSession,
+};
 
 fn unavailable_descendants() -> HierarchyAnswer {
     // Native reverse discovery is tracked in #11897.
@@ -250,19 +253,18 @@ impl CSharpAnalyzer {
                     }
                 }
             });
-        let mut ancestors = |unit: &CodeUnit| {
+        let read = |unit: &CodeUnit| {
             let Some(operation) = (*operation).as_ref() else {
                 return stopped();
             };
             let operation: &dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedOperation<'_> =
                 &**operation;
             let resolve = || -> brokk_bifrost_analysis::analyzer::store::Result<HierarchyAnswer> {
-                if cancellation.is_cancelled() {
-                    return Ok(stopped());
-                }
                 brokk_bifrost_analysis::CodeUnitIndex::get_declarations(&self.inner, unit.source());
-                let SelectedResolutionOperationOutcome::Native(raw) =
-                    operation.selected_normalized_direct_parents(unit, &cancellation, &session)?
+                let BoundedResolution::Complete {
+                    value: SelectedResolutionOperationOutcome::Native(raw),
+                    ..
+                } = operation.selected_normalized_direct_parents(unit, &cancellation, &session)?
                 else {
                     return Ok(stopped());
                 };
@@ -308,9 +310,33 @@ impl CSharpAnalyzer {
                 }
             }
         };
+        let stop = || {
+            // Match ResolutionSession::finish: a prior request failure wins
+            // even when the caller has since cancelled its token.
+            if session.store_failed() {
+                Some(HierarchyAnswer::incomplete(
+                    HierarchyOpenReason::MemberFamily(MemberFamilyReason::ProviderUnavailable),
+                ))
+            } else if cancellation.is_cancelled() {
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                Some(stopped())
+            } else {
+                None
+            }
+        };
+        let mut ancestors = |unit: &CodeUnit| {
+            if let Some(answer) = stop() {
+                return answer;
+            }
+            let answer = read(unit);
+            stop().unwrap_or(answer)
+        };
         run(&mut NativeQuery {
             ancestors: &mut ancestors,
         });
+        brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(self, &session);
     }
 }
 
@@ -332,5 +358,198 @@ impl TypeHierarchyProvider for LegacyQuery<'_> {
         scope: &DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, Cancelled> {
         self.0.legacy_direct_descendants_within(unit, scope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::CodeUnitIndex;
+    use brokk_bifrost_analysis::analyzer::store::StoreError;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context;
+    use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, resolve_analyzer};
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#21349: a failed C# hierarchy session reported cancellation with a live token")]
+    fn csharp_hierarchy_session_stop() {
+        if std::env::var_os("BIFROST_TRIAL_NATIVE_CSHARP").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("BIFROST_TRIAL_NATIVE_CSHARP", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let fixture = InlineTestProject::with_language(Language::CSharp)
+            .file("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />")
+            .file(
+                "App/Types.cs",
+                "public class Base {} public class Child : Base {}",
+            )
+            .build();
+        let project = fixture.project_dyn();
+        let context = ephemeral_store_context(project.as_ref()).unwrap();
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            project,
+            Default::default(),
+            context,
+        )
+        .unwrap();
+        brokk_bifrost_analysis::test_support::ensure_workspace_resolution(&workspace);
+        let analyzer = resolve_analyzer::<CSharpAnalyzer>(workspace.analyzer()).unwrap();
+        let child = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_class() && unit.identifier() == "Child")
+            .expect("child class");
+
+        let failure = StoreError::new("previous C# request failure");
+        let cases = [(true, false), (true, true), (false, true)];
+        for warm in [false, true] {
+            for (fail, cancel) in cases {
+                let scope = AnalyzerQueryScope::new(analyzer);
+                let token = CancellationToken::new();
+                let services = selected_analyzer_services(analyzer);
+                let SelectedOperationOpenOutcome::Ready(operation) =
+                    open_native_point_operation_with_services(&analyzer.inner, &services, &token)
+                        .unwrap()
+                else {
+                    panic!("selected C# operation");
+                };
+                if warm {
+                    assert!(matches!(
+                        operation
+                            .selected_hierarchy_definition(
+                                &child,
+                                &token,
+                                &ResolutionSession::unbounded()
+                            )
+                            .unwrap(),
+                        LocatedSemantic::Found(_)
+                    ));
+                }
+                if fail {
+                    analyzer.record_query_failure(failure.clone());
+                }
+                if cancel {
+                    token.cancel();
+                }
+                let session = ResolutionSession::unbounded();
+                let outcome = operation
+                    .selected_normalized_direct_parents(&child, &token, &session)
+                    .unwrap();
+                if fail {
+                    assert!(
+                        matches!(
+                            outcome,
+                            BoundedResolution::Unavailable {
+                                reason: "native_store_error",
+                                ..
+                            }
+                        ),
+                        "warm={warm}, cancel={cancel}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            BoundedResolution::Complete {
+                                value: SelectedResolutionOperationOutcome::Cancelled(_),
+                                ..
+                            }
+                        ),
+                        "{outcome:?}"
+                    );
+                }
+                assert_eq!(token.is_cancelled(), cancel);
+                assert_eq!(
+                    scope.request_store_error().as_ref(),
+                    fail.then_some(&failure)
+                );
+            }
+        }
+
+        // A bounded caller can stop independently of the operation token.
+        {
+            use brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict;
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let token = CancellationToken::new();
+            let services = selected_analyzer_services(analyzer);
+            let SelectedOperationOpenOutcome::Ready(operation) =
+                open_native_point_operation_with_services(&analyzer.inner, &services, &token)
+                    .unwrap()
+            else {
+                panic!("selected C# operation");
+            };
+            let limited = ResolutionSession::bounded_with_total_work(Default::default(), 0, None);
+            let cancelled = ResolutionSession::bounded(Default::default(), None);
+            cancelled.cancellation().unwrap().cancel();
+            let read = |session: &ResolutionSession| {
+                operation
+                    .selected_normalized_direct_parents(&child, &token, session)
+                    .unwrap()
+            };
+            assert!(matches!(read(&limited), BoundedResolution::Exceeded { .. }));
+            assert!(matches!(
+                read(&cancelled),
+                BoundedResolution::Cancelled { .. }
+            ));
+            assert!(!limited.reuse_verdict().is_content());
+            assert!(!cancelled.reuse_verdict().is_content());
+            assert!(!token.is_cancelled());
+            assert!(scope.request_store_error().is_none());
+        }
+
+        // The public query reuses one session across ancestor lookups.
+        for (fail, cancel) in cases {
+            let token = CancellationToken::new();
+            let scope = AnalyzerQueryScope::with_cancellation(analyzer, &token);
+            analyzer.with_hierarchy_query(&mut |query| {
+                let first = query.direct_ancestors(&child);
+                assert!(
+                    first.edges.iter().any(|edge| edge.identifier() == "Base"),
+                    "{first:?}"
+                );
+                if fail {
+                    analyzer.record_query_failure(failure.clone());
+                }
+                if cancel {
+                    token.cancel();
+                }
+                let expected = if fail {
+                    HierarchyAnswer::incomplete(HierarchyOpenReason::MemberFamily(
+                        MemberFamilyReason::ProviderUnavailable,
+                    ))
+                } else {
+                    stopped()
+                };
+                assert_eq!(query.direct_ancestors(&child), expected);
+            });
+            let cause = scope.read_completion().unwrap_err().execution_cause();
+            let expected = if fail {
+                DerivationExecutionCause::Provider
+            } else {
+                DerivationExecutionCause::Cancelled
+            };
+            assert_eq!(cause, Some(expected));
+            assert_eq!(
+                scope.request_store_error().as_ref(),
+                fail.then_some(&failure)
+            );
+        }
     }
 }

@@ -1184,17 +1184,27 @@ impl PythonAnalyzer {
                     brokk_bifrost_analysis::analyzer::common::complete_budgeted_self_charged_cell_pool(
                         self,
                         memo,
-                        || default_arguments::saved_default_argument_safety(self),
-                        || default_arguments::saved_default_argument_safety(self),
+                        || self.certified_saved_default_survey(),
+                        || self.certified_saved_default_survey(),
                     )
                 },
-                |safety| AuthorityInputs::Fact {
-                    language: Language::Python,
-                    subject: FactSubject::Whole,
-                    answer: safety.fact_fingerprint(),
-                },
+                |safety| safety.authority_inputs(),
             )
         })
+    }
+
+    /// The survey under its own capture: its named inputs are subsumed by the
+    /// whole-value Fact, but a read it could not name withholds that Fact, so
+    /// the retained value never certifies it on a later hit (#22591).
+    fn certified_saved_default_survey(&self) -> SavedDefaultArgumentSafety {
+        let (mut safety, unattributed) =
+            brokk_bifrost_analysis::analyzer::capture_subsumed_query_reads(self, || {
+                default_arguments::saved_default_argument_safety(self)
+            });
+        if unattributed > 0 {
+            safety.withhold_fact();
+        }
+        safety
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1865,6 +1875,7 @@ impl CodeUnitIndex for PythonAnalyzer {
         analyzed_files,
         class_range_index,
         declarations,
+        declarations_named,
         declarations_sharing_name,
         declares,
         definitions,
@@ -3165,9 +3176,9 @@ impl LanguageSupport for PythonSupport {
             (WorkspaceFactFamily::PythonParentWriteOpens, FactSubject::Whole) => {
                 native_request::parent_write_answer(python)
             }
-            (WorkspaceFactFamily::PythonSavedDefaults, FactSubject::Whole) => {
-                Some(python.saved_default_argument_safety().fact_fingerprint())
-            }
+            (WorkspaceFactFamily::PythonSavedDefaults, FactSubject::Whole) => python
+                .saved_default_argument_safety()
+                .certified_fact_fingerprint(),
             (
                 WorkspaceFactFamily::PythonModuleMemberMutation,
                 FactSubject::NamedMember { owner, member },
@@ -3825,10 +3836,11 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome,
         brokk_bifrost_analysis::analyzer::store::StoreError,
     > {
+        use brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite as Site;
         use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome as Outcome;
         let snapshots = self.inner.selected_workspace_snapshots();
         let Some(snapshot) = snapshots.get("python") else {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::SnapshotMissing));
         };
         let generation = self.reconcile_generation_for(snapshot);
         #[cfg(any(test, feature = "test-support"))]
@@ -3836,16 +3848,12 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
             .fail_reconcile_for_test
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            if !self.finish_reconcile(
-                generation,
-                Some(Err((
-                    snapshot.clone(),
-                    "Python runtime environment reconciliation failed: induced test failure".into(),
-                ))),
-            ) {
-                return Ok(Outcome::NotPrepared);
+            let detail =
+                "Python runtime environment reconciliation failed: induced test failure".to_owned();
+            if !self.finish_reconcile(generation, Some(Err((snapshot.clone(), detail.clone())))) {
+                return Ok(Outcome::NotPrepared(Site::ReconcileErrorSuperseded));
             }
-            return Ok(Outcome::Failed);
+            return Ok(Outcome::Failed(detail));
         }
         let result = native_request::workspace_profile(self, cancellation)
             .map_err(|error| match error {
@@ -3870,18 +3878,13 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
                 return Err(error);
             }
             if error.is_candidate_build_active() {
-                return Ok(Outcome::NotPrepared);
+                return Ok(Outcome::NotPrepared(Site::CandidateBuildActive));
             }
-            if !self.finish_reconcile(
-                generation,
-                Some(Err((
-                    snapshot.clone(),
-                    format!("Python runtime environment reconciliation failed: {error}"),
-                ))),
-            ) {
-                return Ok(Outcome::NotPrepared);
+            let detail = format!("Python runtime environment reconciliation failed: {error}");
+            if !self.finish_reconcile(generation, Some(Err((snapshot.clone(), detail.clone())))) {
+                return Ok(Outcome::NotPrepared(Site::ReconcileErrorSuperseded));
             }
-            return Ok(Outcome::Failed);
+            return Ok(Outcome::Failed(detail));
         }
         let version = store.pending_resolution_statistics_version();
         let lock = match store.db_path() {
@@ -3918,7 +3921,7 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
             }
         }
         if !self.finish_reconcile(generation, Some(Ok(snapshot.clone()))) {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::ReconcileSuccessSuperseded));
         }
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -4536,6 +4539,16 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
         }
     }
 
+    fn ancestor_metadata(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::AncestorMetadata> {
+        Some(brokk_bifrost_analysis::analyzer::store::AncestorMetadata {
+            is_source: |path| path.extension().is_some_and(|extension| extension == "py"),
+            names: &brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES,
+            root_names: &external::PYTHON_TOOLCHAIN_DECLARATION_NAMES,
+        })
+    }
+
     fn include_native_metadata_paths_capturing_unavailable(
         &self,
         project: &dyn brokk_bifrost_analysis::analyzer::Project,
@@ -4547,26 +4560,13 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
         >,
     ) -> std::io::Result<()> {
         use brokk_bifrost_analysis::analyzer::store::workspace_inputs::{
-            OptionalMetadata, classify_optional_metadata_rel, metadata_ancestor_directories,
+            OptionalMetadata, classify_optional_metadata_rel,
         };
         let mut visited = std::collections::BTreeSet::new();
-        let directories = metadata_ancestor_directories(files.iter().filter(|file| {
-            file.rel_path()
-                .extension()
-                .is_some_and(|extension| extension == "py")
-        }));
-        let paths = directories
-            .into_iter()
-            .flat_map(|directory| {
-                brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES
-                    .into_iter()
-                    .map(move |name| directory.join(name))
-            })
-            .chain(
-                external::PYTHON_TOOLCHAIN_DECLARATION_NAMES
-                    .into_iter()
-                    .map(std::path::PathBuf::from),
-            );
+        let paths = self
+            .ancestor_metadata()
+            .expect("Python metadata domain")
+            .paths(files.iter());
         for path in paths {
             if visited.insert(path.clone()) && self.is_configuration_input_path(&path) {
                 match classify_optional_metadata_rel(project, &path) {

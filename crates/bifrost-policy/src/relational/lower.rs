@@ -721,6 +721,7 @@ pub fn lower_relational_assertion_plan(
             .schema
             .index_of(&column)
             .is_none()
+            || !matches!(&relations[relation.index()].op, IrRelationOp::Group { aggregates, .. } if aggregates.iter().any(|aggregate| aggregate.output == column))
         {
             return Err(RelationalAssertionPlanError::UnknownAggregate {
                 group: assertion.group.as_str().to_string(),

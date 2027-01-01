@@ -176,7 +176,7 @@ impl ScalaSourceJarPackProducer {
             limits,
             cancellation,
             &mut diagnostics,
-            &mut semantic_loss,
+            |_| semantic_loss = true,
         ) {
             Ok(entries) => entries,
             Err(production) => return *production,

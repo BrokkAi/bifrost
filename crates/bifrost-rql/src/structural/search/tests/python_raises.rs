@@ -33,6 +33,36 @@ fn python_rule_facts(result: &CodeQueryResult) -> Vec<&CodeQueryPythonRuleFact> 
 }
 
 #[test]
+#[hardwon(
+    "#23259: every raise proved its class's ancestry again, so 3,135 raises of three classes outlasted a 60 s rule deadline"
+)]
+fn raises_of_one_class_share_its_ancestry_proof() {
+    use super::super::python_rule_facts::class_proof_derivations;
+
+    let source = |raises: usize| {
+        format!(
+            "class LocalError(Exception):\n    pass\n\nclass Plain:\n    pass\n\ndef check(value):\n{}",
+            "    if value:\n        raise LocalError()\n    raise Plain()\n".repeat(raises)
+        )
+    };
+    let derivations = [1, 20].map(|raises| {
+        class_proof_derivations::take();
+        let result = execute_python_query(&source(raises), "python-raise-legality");
+        let facts = python_rule_facts(&result);
+        for outcome in ["legal", "illegal"] {
+            assert_eq!(
+                facts.iter().filter(|fact| fact.outcome == outcome).count(),
+                raises,
+                "{result:#?}"
+            );
+        }
+        class_proof_derivations::take()
+    });
+    assert!(derivations[0] > 0, "the rule proves class ancestry");
+    assert_eq!(derivations[0], derivations[1]);
+}
+
+#[test]
 #[brokk_bifrost_test_macros::hardwon(
     "#4645: resolved builtin exception roots were treated as open in workspace ancestry"
 )]

@@ -252,8 +252,10 @@ where
 /// A worker retires on its first non-Native item outcome. It fills the slots it
 /// already filled and every unclaimed slot with that item's own outcome, so the
 /// lowest-index failure always carries a real cause and outcome kind; each
-/// failing item keeps its own failure. Empty slots were not dispatched before
-/// the shared deadline or cancellation.
+/// failing item keeps its own failure. Retirement closes the queue in one
+/// atomic step, so siblings claim no further items; an item already running
+/// finishes.
+/// Empty slots were not dispatched before the shared deadline or cancellation.
 /// The owner must use its inline path for one worker or single-connection stores.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -319,6 +321,7 @@ pub fn schedule_selected_queue<I: Sync, A: WorkerAnswer>(
             scope.spawn(move |_| {
                 context.run(|| {
                     let mut claimed = Vec::new();
+                    let mut panic_payload = None;
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_selected_worker(store, input, cancellation, |operation| {
                             while !stop.load(Ordering::Relaxed)
@@ -433,22 +436,23 @@ pub fn schedule_selected_queue<I: Sync, A: WorkerAnswer>(
                     }))
                     .unwrap_or_else(|panic| {
                         // The item-level rethrow above arrives here too; a hosted
-                        // server must keep unwinding to the request boundary.
-                        let panic = brokk_bifrost_core::hosted_resident::rethrow_if_enabled(panic);
-                        Err(StoreError::new(format!(
+                        // server keeps unwinding only after retirement below.
+                        let error = Err(StoreError::new(format!(
                             "selected worker panicked: {}",
                             brokk_bifrost_core::panic_report::panic_payload_message(panic.as_ref()),
-                        )))
+                        )));
+                        panic_payload = Some(panic);
+                        error
                     });
                     if matches!(outcome, Ok(SelectedResolutionOperationOutcome::Native(_))) {
                         return;
                     }
                     // Open, item, and finish failures share retirement: claim the
-                    // remaining queue so failure leaves no undispatched slots.
-                    while let Some(&index) =
-                        dispatch_order.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
-                        claimed.push(index);
+                    // remaining queue so failure leaves no undispatched slots. One
+                    // atomic step closes the queue, so no sibling claims after it.
+                    let start = next.fetch_max(dispatch_order.len(), Ordering::Relaxed);
+                    if let Some(remaining) = dispatch_order.get(start..) {
+                        claimed.extend_from_slice(remaining);
                     }
                     for index in claimed {
                         let failure = match &outcome {
@@ -477,6 +481,11 @@ pub fn schedule_selected_queue<I: Sync, A: WorkerAnswer>(
                                 "queue owner is receiving"
                             );
                         }
+                    }
+                    if let Some(panic) = panic_payload {
+                        drop(brokk_bifrost_core::hosted_resident::rethrow_if_enabled(
+                            panic,
+                        ));
                     }
                 })
             });

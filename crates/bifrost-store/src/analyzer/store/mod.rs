@@ -196,6 +196,8 @@ pub use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 
+use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+use brokk_bifrost_core::analyzer::rust_facts::RustCfgInstruction;
 use brokk_bifrost_core::analyzer::rust_facts::RustExportFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustIdentifierOccurrence;
 use brokk_bifrost_core::analyzer::rust_facts::RustImportTargetFact;
@@ -207,6 +209,7 @@ use brokk_bifrost_core::analyzer::rust_facts::RustModuleRouteFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustModuleScopeFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustRulesItemMacroDefinition;
 use brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts;
+use brokk_bifrost_core::analyzer::rust_facts::RustVisibility;
 use brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition;
 use brokk_bifrost_core::analyzer::rust_facts::decode_rust_include_binding_kind;
 use brokk_bifrost_core::analyzer::rust_facts::decode_rust_visibility;
@@ -1432,6 +1435,7 @@ pub struct AnalyzerStore {
     pub cache_budget: cache_budget::StoreCacheBudget,
     retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget,
     content_digests: brokk_bifrost_core::content_digest::ContentDigestCache,
+    rust_source_placement_indexes: rust_crates::source_placements::RustSourcePlacementMemo,
     toolchain_verifications:
         Arc<brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications>,
     #[cfg(any(test, feature = "test-support"))]
@@ -2868,7 +2872,7 @@ fn ensure_store_not_cancelled(
     message: &'static str,
 ) -> Result<()> {
     if cancellation.is_cancelled() {
-        Err(StoreError::new(message))
+        Err(StoreError::cancelled(message))
     } else {
         Ok(())
     }
@@ -4282,6 +4286,7 @@ impl AnalyzerStore {
             anchors,
             configuration,
             unavailable,
+            None,
             foreign_source_paths,
             refusals,
             inventories,
@@ -4306,6 +4311,7 @@ impl AnalyzerStore {
         anchors: &[WorkspaceAnchorRow],
         configuration: &[WorkspaceConfigurationInput],
         unavailable: &[UnavailableConfigurationInput],
+        listing_omissions: Option<&[(String, String)]>,
         foreign_source_paths: &[String],
         refusals: &[WorkspaceSourceRefusalRow],
         inventories: &[WorkspaceFileDefinitionInventory],
@@ -4335,6 +4341,7 @@ impl AnalyzerStore {
         let acquired = acquired.cloned();
         let configuration = configuration.to_vec();
         let unavailable = unavailable.to_vec();
+        let listing_omissions = listing_omissions.map(<[_]>::to_vec);
         let refusals = refusals.to_vec();
         let foreign_source_paths = foreign_source_paths
             .iter()
@@ -4426,6 +4433,7 @@ impl AnalyzerStore {
                     lang,
                     generation,
                     &unavailable,
+                    listing_omissions.as_deref(),
                 )?;
             let head_before = tx
                 .query_row(
@@ -5826,6 +5834,16 @@ impl AnalyzerStore {
                 } else {
                     lang_digest
                 };
+                let lang_digest = brokk_bifrost_store_api::workspace_inputs::bind_listing_omissions(
+                    lang_digest,
+                    &workspace_inputs::listing_omissions(
+                        &tx,
+                        &workspace_id,
+                        lang,
+                        generation,
+                        None,
+                    )?,
+                );
                 assert!(
                     digest.is_none_or(|digest| digest == lang_digest),
                     "storage languages of one analyzer share its configuration: {rows:?}"
@@ -5939,6 +5957,8 @@ impl AnalyzerStore {
             cache_budget: cache_budget::StoreCacheBudget::new(budget),
             retention_budget: budget.clone(),
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
+            rust_source_placement_indexes:
+                rust_crates::source_placements::RustSourcePlacementMemo::new(budget),
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_selection_counters: Arc::new(WorkspaceSelectionCounters::default()),
@@ -6073,6 +6093,8 @@ impl AnalyzerStore {
             cache_budget: cache_budget::StoreCacheBudget::new(budget),
             retention_budget: budget.clone(),
             content_digests: brokk_bifrost_core::content_digest::ContentDigestCache::new(budget),
+            rust_source_placement_indexes:
+                rust_crates::source_placements::RustSourcePlacementMemo::new(budget),
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_selection_counters: Arc::new(WorkspaceSelectionCounters::default()),
@@ -15535,11 +15557,8 @@ pub fn read_rust_usage_facts_bulk_with_session(
                     )
                     .map_err(StoreError::corrupt)?
                 },
-                visibility: decode_rust_visibility(&visibility)
-                    .unwrap_or_else(|| panic!("unknown persisted Rust visibility: {visibility}")),
-                cfg_condition: decode_rust_cfg_condition(&cfg_condition).unwrap_or_else(|| {
-                    panic!("unknown persisted Rust cfg condition: {cfg_condition}")
-                }),
+                visibility: persisted_rust_visibility(&visibility, "visibility")?,
+                cfg_condition: persisted_rust_cfg(&cfg_condition, "cfg condition")?,
                 owner_module: row.get(7)?,
                 owner_start: i64_to_usize(owner_start)?,
                 owner_end: i64_to_usize(owner_end)?,
@@ -15547,7 +15566,9 @@ pub fn read_rust_usage_facts_bulk_with_session(
                     (Some(start), Some(end)) => Some((i64_to_usize(start)?, i64_to_usize(end)?)),
                     (None, None) => None,
                     mismatched => {
-                        panic!("half-open persisted local import extent: {mismatched:?}")
+                        return Err(StoreError::corrupt(format!(
+                            "half-open persisted local import extent: {mismatched:?}"
+                        )));
                     }
                 },
             };
@@ -15588,9 +15609,7 @@ pub fn read_rust_usage_facts_bulk_with_session(
                 is_inline: row.get::<_, i64>(2)? != 0,
                 start_byte: i64_to_usize(row.get::<_, i64>(3)?)?,
                 end_byte: i64_to_usize(row.get::<_, i64>(4)?)?,
-                cfg_condition: decode_rust_cfg_condition(&cfg_condition).unwrap_or_else(|| {
-                    panic!("unknown persisted Rust module cfg condition: {cfg_condition}")
-                }),
+                cfg_condition: persisted_rust_cfg(&cfg_condition, "module cfg condition")?,
             });
         }
         drop(rows);
@@ -16003,8 +16022,9 @@ fn read_rust_module_walk_chunk(
             module_specifier: row.get(3)?,
             imported_name: row.get(4)?,
             scope_start: i64_to_usize(row.get::<_, i64>(5)?)?,
-            kind: decode_rust_include_binding_kind(&kind)
-                .unwrap_or_else(|| panic!("unknown persisted include binding kind: {kind}")),
+            kind: decode_rust_include_binding_kind(&kind).ok_or_else(|| {
+                StoreError::corrupt(format!("unknown persisted include binding kind: {kind}"))
+            })?,
         };
         edge.host_bindings.push(binding);
     }
@@ -16026,6 +16046,24 @@ pub(crate) fn read_rust_usage_facts_with_session(
         return Ok(None);
     };
     Ok(Some(by_oid.remove(&oid).unwrap_or_default()))
+}
+
+fn persisted_rust_visibility(encoded: &str, field: &str) -> Result<RustVisibility> {
+    decode_rust_visibility(encoded)
+        .ok_or_else(|| StoreError::corrupt(format!("unknown persisted Rust {field}: {encoded}")))
+}
+
+fn persisted_rust_cfg(encoded: &str, field: &str) -> Result<RustCfgCondition> {
+    // The text codec accepts any instruction array. Evaluation and normalization
+    // require one complete postfix expression, including for rows from older writers.
+    decode_rust_cfg_condition(encoded)
+        .filter(|condition| match condition {
+            RustCfgCondition::Expression(program) => {
+                RustCfgInstruction::is_complete_program(program)
+            }
+            _ => true,
+        })
+        .ok_or_else(|| StoreError::corrupt(format!("unknown persisted Rust {field}: {encoded}")))
 }
 
 fn decode_rust_macro_use_form(code: i64) -> Result<RustMacroUseForm> {
@@ -16054,9 +16092,7 @@ fn decode_rust_module_scope_row(
                 .map(brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId::new),
             module_name,
             path_attribute,
-            visibility: decode_rust_visibility(&visibility).unwrap_or_else(|| {
-                panic!("unknown persisted Rust module visibility: {visibility}")
-            }),
+            visibility: persisted_rust_visibility(&visibility, "module visibility")?,
             imports_macros,
             resolution_scope: resolution_scope
                 .map(|scope| {
@@ -16093,13 +16129,10 @@ fn decode_rust_module_route_row(
             ),
             module_name,
             path_attribute,
-            visibility: decode_rust_visibility(&visibility)
-                .unwrap_or_else(|| panic!("unknown persisted Rust visibility: {visibility}")),
+            visibility: persisted_rust_visibility(&visibility, "visibility")?,
             imports_macros,
             test_gated,
-            cfg_condition: decode_rust_cfg_condition(&cfg_condition).unwrap_or_else(|| {
-                panic!("unknown persisted Rust module-route cfg condition: {cfg_condition}")
-            }),
+            cfg_condition: persisted_rust_cfg(&cfg_condition, "module-route cfg condition")?,
             declaration_start: i64_to_usize(declaration_start)?,
             declaration_end: i64_to_usize(declaration_end)?,
             gates: Vec::new(),
@@ -26207,6 +26240,84 @@ pub mod resolution_producer_tests;
 #[doc(hidden)]
 pub mod tests {
     #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23322: Python member publication returned untyped StoreError on cancellation, so is_cancelled() was false"
+    )]
+    fn typed_cancellation_python_member_sites() {
+        use brokk_bifrost_core::analyzer::resolution_facts::*;
+
+        let site = ResolutionSiteId::new(0);
+        let facts = FileResolutionFacts {
+            sites: vec![ResolutionSiteFact {
+                id: site,
+                scope: ResolutionScopeId::new(0),
+                kind: ResolutionSiteKind::ValueDeclaration,
+                start_byte: 0,
+                end_byte: 1,
+            }],
+            type_slots: vec![ResolutionTypeSlotFact {
+                id: ResolutionTypeSlotId::new(0),
+                site,
+                role: ResolutionTypeSlotRole::DeclaredValue,
+            }],
+            ..Default::default()
+        };
+        let cancellation = crate::CancellationToken::new();
+        cancellation.cancel();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let err = super::python_member_rows::publish(&tx, 1, &facts, &cancellation).unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23322: Rust context projection returned untyped StoreError on cancellation, so is_cancelled() was false"
+    )]
+    fn typed_cancellation_rust_contexts() {
+        use super::resolution_operation::{
+            rust_declaration_context_sources, rust_reference_context_sources,
+        };
+        use brokk_bifrost_core::analyzer::rust_facts::{
+            RustSourceContextFact, RustSourceContextKind,
+        };
+        use brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId;
+
+        let mut facts = super::structural_format_isolation_tests::empty_facts(0);
+        facts.rust_items.contexts.push(RustSourceContextFact {
+            context: SourceOccurrenceId::new(0),
+            parent: None,
+            owner: None,
+            kind: RustSourceContextKind::FileRoot,
+            expanding_attribute_starts: vec![],
+        });
+        let cancellation = crate::CancellationToken::new();
+        cancellation.cancel();
+        let references = rust_reference_context_sources(&facts, &cancellation).unwrap_err();
+        let declarations =
+            rust_declaration_context_sources(&facts, &[], &cancellation).unwrap_err();
+        assert!(
+            references.is_cancelled() && declarations.is_cancelled(),
+            "{references:?} {declarations:?}"
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23322: store guard returned untyped StoreError on cancellation, so is_cancelled() was false"
+    )]
+    fn typed_cancellation_store_guard() {
+        let cancellation = crate::CancellationToken::new();
+        cancellation.cancel();
+        let err = super::ensure_store_not_cancelled(&cancellation, "cancelled").unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+    }
+
+    #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
 
     #[cfg(test)]
@@ -26376,6 +26487,108 @@ pub mod tests {
     pub(super) use super::test_support::*;
 
     use super::*;
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#7255: malformed persisted Rust facts panicked during SQLite reads")]
+    fn malformed_rust_usage_rows_report_corruption() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(|conn| {
+            let tx = conn.transaction().unwrap();
+            let oid = Oid::zero();
+            let key = BlobKey::unvaried(oid, "rust");
+            let oids = [oid.to_string()];
+            tx.execute(
+                "INSERT INTO blobs(id, blob_oid, lang, generation) VALUES(1, ?1, 'rust', 1)",
+                [&oids[0]],
+            )
+            .unwrap();
+            // Shadow the reader's projections so even fields sharing a source
+            // property can be corrupted independently of publication checks.
+            for table in [
+                "source_rust_import_targets",
+                "rust_modules",
+                "rust_module_scopes",
+                "source_rust_module_scopes",
+                "rust_module_routes",
+                "source_rust_module_routes",
+                "rust_include_edges",
+                "rust_include_host_bindings",
+            ] {
+                tx.execute_batch(&format!(
+                    "CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} LIMIT 0"
+                ))
+                .unwrap();
+            }
+            tx.execute_batch(
+                "INSERT INTO source_rust_import_targets(blob_id, ordinal, module_path,
+                    bound_name, imported_name, is_glob, leading_absolute, visibility,
+                    owner_module, owner_start, owner_end, local_start, local_end,
+                    cfg_condition, is_extern_crate, is_macro_use)
+                 VALUES(1, 0, '', 'X', 'X', 0, 0, 'private', '', 0, 100, 10, 50, 'always', 0, 0);
+                 INSERT INTO rust_modules(blob_id, ordinal, module_name, is_inline,
+                    start_byte, end_byte, cfg_condition) VALUES(1, 0, '', 1, 0, 100, 'always');
+                 INSERT INTO source_rust_module_scopes(blob_id, ordinal) VALUES(1, 0);
+                 INSERT INTO rust_module_scopes(blob_id, ordinal, module_name, visibility,
+                    imports_macros, body_start, body_end) VALUES(1, 0, '', 'private', 0, 0, 100);
+                 INSERT INTO source_rust_module_routes(blob_id, ordinal, declaration_id)
+                    VALUES(1, 0, 0);
+                 INSERT INTO rust_module_routes(blob_id, ordinal, scope_ordinal, module_name,
+                    visibility, imports_macros, test_gated, cfg_condition,
+                    declaration_start, declaration_end)
+                 VALUES(1, 0, 0, 'child', 'public', 0, 0, 'always', 60, 70);
+                 INSERT INTO rust_include_edges(blob_id, ordinal, relative_path, file_name,
+                    include_start) VALUES(1, 0, 'part.rs', 'part.rs', 25);
+                 INSERT INTO rust_include_host_bindings(blob_id, edge_ordinal, ordinal,
+                    local_name, module_specifier, imported_name, scope_start, kind)
+                 VALUES(1, 0, 0, 'X', 'child', 'X', 10, 'named');",
+            )
+            .unwrap();
+            let read = || read_rust_usage_facts_bulk_with_session(&tx, &key, &oids, None);
+            assert_eq!(read().unwrap().unwrap()[&oids[0]].import_targets.len(), 1);
+            let visibility = "unknown persisted Rust visibility";
+            let cfg = "unknown persisted Rust cfg condition";
+            let extent = "half-open persisted local import extent";
+            for (mutation, expected) in [
+                (
+                    "source_rust_import_targets SET visibility='bad'",
+                    visibility,
+                ),
+                ("source_rust_import_targets SET cfg_condition='bad'", cfg),
+                (
+                    "source_rust_import_targets SET cfg_condition='expression []'",
+                    cfg,
+                ),
+                ("source_rust_import_targets SET local_start=NULL", extent),
+                ("source_rust_import_targets SET local_end=NULL", extent),
+                (
+                    "rust_include_host_bindings SET kind='bad'",
+                    "unknown persisted include binding kind",
+                ),
+                (
+                    "rust_modules SET cfg_condition='bad'",
+                    "unknown persisted Rust module cfg condition",
+                ),
+                (
+                    "rust_module_scopes SET visibility='bad'",
+                    "unknown persisted Rust module visibility",
+                ),
+                ("rust_module_routes SET visibility='bad'", visibility),
+                (
+                    "rust_module_routes SET cfg_condition='bad'",
+                    "unknown persisted Rust module-route cfg condition",
+                ),
+            ] {
+                tx.execute_batch("SAVEPOINT malformed").unwrap();
+                assert_eq!(tx.execute(&format!("UPDATE {mutation}"), []).unwrap(), 1);
+                let error = read().unwrap_err();
+                assert!(error.is_corrupt(), "{mutation}: {error}");
+                assert!(error.to_string().contains(expected), "{mutation}: {error}");
+                tx.execute_batch("ROLLBACK TO malformed; RELEASE malformed")
+                    .unwrap();
+            }
+        });
+    }
 
     /// Persist coordinated import identities alongside legacy scoped imports,
     /// include bindings and independently classified macros. The producer facts

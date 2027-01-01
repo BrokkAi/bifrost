@@ -1730,6 +1730,178 @@ mod tests {
         }
     }
 
+    fn stored_java_evidence(
+        inputs: Vec<(&str, Vec<u8>)>,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+        use brokk_bifrost_analysis::analyzer::store::{
+            WorkspaceConfigurationInput, WorkspaceId, WorkspaceSnapshots,
+            dependency_file_evidence::NonQueryEvidenceReadRecorder,
+        };
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let configs: Vec<_> = inputs
+            .into_iter()
+            .map(|(p, b)| WorkspaceConfigurationInput::new(p.into(), b.into()))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&dir.path().join("evidence.db")).unwrap();
+        let workspace = WorkspaceId("b".repeat(64));
+        let generation = store
+            .ensure_language_epoch_value("java", "21267-acquisition")
+            .unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &workspace,
+                "java",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &configs,
+                &[],
+                &[],
+            )
+            .unwrap();
+        store
+            .dependency_file_evidence(
+                &WorkspaceSnapshots::from_iter([("java".into(), snapshot)]),
+                Language::Java,
+                &NonQueryEvidenceReadRecorder,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22530: unavailable Gradle settings dropped unowned catalog rows when a build survived"
+    )]
+    fn unavailable_gradle_settings_preserve_catalog_rows_across_store_and_direct_reads() {
+        use super::super::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyEvidenceGapKind, DependencyEvidenceKind, DependencyFileEvidenceLimits,
+        };
+        use brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs;
+        use brokk_bifrost_core::analyzer::{model::ProjectFile, project::ProjectSourceSnapshot};
+
+        let root = tempfile::tempdir().unwrap();
+        let limits = DependencyFileEvidenceLimits::default();
+        let catalog = "gradle/libs.versions.toml";
+        let readable = [
+            (
+                "app/build.gradle.kts",
+                r#"dependencies { implementation("g:app:1") }"#,
+            ),
+            (catalog, "[libraries]\ncat = \"g:cat:1.0\"\n"),
+        ];
+        let configs = || {
+            readable
+                .into_iter()
+                .map(|(path, text)| (path, text.as_bytes().to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let snapshot = |(path, text): (&str, &str)| {
+            (
+                ProjectFile::new(root.path(), path),
+                ProjectSourceSnapshot::disk(text),
+            )
+        };
+        let mut inputs = configs();
+        inputs.push(("settings.gradle.kts", vec![0xff]));
+        let stored = stored_java_evidence(inputs);
+        assert!(
+            stored
+                .gaps
+                .iter()
+                .any(|g| g.kind == DependencyEvidenceGapKind::Malformed)
+        );
+        let direct = collect_jvm_dependency_evidence_with_unavailable(
+            &readable.map(snapshot),
+            SelectedUnavailableDependencyInputs {
+                paths: &[(
+                    "settings.gradle.kts".into(),
+                    DependencyEvidenceGapKind::Malformed,
+                )],
+                truncated: false,
+            },
+            &limits,
+        );
+
+        // No settings here. The readable build and catalog sort before enough
+        // lockfiles to overflow both the selection and the unavailable path list.
+        let locks: Vec<_> = (0..2 * limits.max_files)
+            .map(|i| format!("z{i:06}/gradle.lockfile"))
+            .collect();
+        let mut inputs = configs();
+        inputs.extend(locks.iter().map(|path| (path.as_str(), Vec::new())));
+        let capped = stored_java_evidence(inputs);
+        let admitted = limits.max_files - readable.len();
+        assert!(
+            capped
+                .gaps
+                .iter()
+                .any(|g| g.kind == DependencyEvidenceGapKind::Limit
+                    && g.build_file == Path::new(&locks[admitted]))
+        );
+        let mut selected = readable.map(snapshot).to_vec();
+        selected.extend(
+            locks[..admitted]
+                .iter()
+                .map(|path| snapshot((path.as_str(), ""))),
+        );
+        let unavailable: Vec<_> = locks[admitted..]
+            .iter()
+            .take(limits.max_files)
+            .map(|path| (PathBuf::from(path), DependencyEvidenceGapKind::Limit))
+            .collect();
+        let truncated = collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            SelectedUnavailableDependencyInputs {
+                paths: &unavailable,
+                truncated: true,
+            },
+            &limits,
+        );
+
+        assert_eq!(
+            [&direct.rows, &capped.rows, &truncated.rows],
+            [&stored.rows; 3],
+            "direct settings, store truncated, direct truncated vs store settings"
+        );
+        for (label, evidence) in [
+            ("store settings", &stored),
+            ("direct settings", &direct),
+            ("store truncated", &capped),
+            ("direct truncated", &truncated),
+        ] {
+            assert!(
+                evidence.rows.iter().all(|row| row.declared_by.is_none()),
+                "{label}: {:?}",
+                evidence.rows
+            );
+            assert!(
+                evidence
+                    .rows
+                    .iter()
+                    .any(|row| row.build_file == Path::new(catalog)
+                        && row.package == "g:cat"
+                        && row.kind == DependencyEvidenceKind::Constraint),
+                "{label}: {:?}",
+                evidence.rows
+            );
+            assert!(
+                evidence
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.kind == DependencyEvidenceGapKind::Unresolved
+                        && gap.build_file == Path::new(catalog)),
+                "{label}: {:?}",
+                evidence.gaps
+            );
+        }
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#21267: settings acquisition gaps cannot retain Gradle ownership in stored evidence"
@@ -1739,11 +1911,6 @@ mod tests {
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             DependencyEvidenceGapKind, DependencyFileEvidenceLimits,
         };
-        use brokk_bifrost_analysis::analyzer::store::{
-            WorkspaceConfigurationInput, WorkspaceId, WorkspaceSnapshots,
-            dependency_file_evidence::NonQueryEvidenceReadRecorder,
-        };
-        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
         for case in 0..3 {
             let mut inputs = vec![
                 ("a/settings.gradle.kts", b"rootProject.name = \"a\"".to_vec()),
@@ -1763,39 +1930,7 @@ mod tests {
                     },
                 ));
             }
-            let configs: Vec<_> = inputs
-                .into_iter()
-                .map(|(p, b)| WorkspaceConfigurationInput::new(p.into(), b.into()))
-                .collect();
-            let dir = tempfile::tempdir().unwrap();
-            let store = AnalyzerStore::open_persistent(&dir.path().join("evidence.db")).unwrap();
-            let workspace = WorkspaceId("b".repeat(64));
-            let generation = store
-                .ensure_language_epoch_value("java", "21267-acquisition")
-                .unwrap();
-            let snapshot = store
-                .sync_workspace_inputs_for_workspace(
-                    &workspace,
-                    "java",
-                    generation,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    &configs,
-                    &[],
-                    &[],
-                )
-                .unwrap();
-            let evidence = store
-                .dependency_file_evidence(
-                    &WorkspaceSnapshots::from_iter([("java".into(), snapshot)]),
-                    Language::Java,
-                    &NonQueryEvidenceReadRecorder,
-                )
-                .unwrap();
+            let evidence = stored_java_evidence(inputs);
             assert!(
                 evidence
                     .rows

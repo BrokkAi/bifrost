@@ -332,6 +332,7 @@ pub trait GoSelectedOperation<'input>: GraphStageOperation<'input> {
         rename_context: &GoReverseRenameContext,
         target: &CodeUnit,
         edited_sites: &[(u32, u32)],
+        edited_files: &[(u32, &str)],
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>>;
@@ -399,6 +400,12 @@ pub trait GoSelectedOperation<'input>: GraphStageOperation<'input> {
             [u8; 32],
         )>,
     >;
+    fn go_outside_build_files(
+        &self,
+        target: &CodeUnit,
+        destination: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>>;
     fn go_static_type_member(
         &mut self,
         prepared: GoPreparedImportContext,
@@ -1214,6 +1221,8 @@ pub struct GoReverseCandidateSet {
     pub candidates: Vec<GoReverseCandidate>,
     #[doc(hidden)]
     pub candidate_inventory_complete: bool,
+    #[doc(hidden)]
+    pub linkname: bool,
     /// The target is an unexported method that no interface can require, so
     /// every call of it is a site in its own package.
     #[doc(hidden)]
@@ -1301,6 +1310,8 @@ pub struct GoReverseConfirmed {
     pub completion: ResolutionCompletion,
     #[doc(hidden)]
     pub candidate_inventory_complete: bool,
+    #[doc(hidden)]
+    pub linkname: bool,
     /// See [`GoReverseCandidateSet::callable_only_in_package`].
     #[doc(hidden)]
     pub callable_only_in_package: bool,

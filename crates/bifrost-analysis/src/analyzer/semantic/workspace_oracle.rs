@@ -601,11 +601,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         crate::analyzer::workspace_authority::record_workspace_authority_read(
             self.workspace.analyzer(),
             crate::analyzer::WorkspaceFactFamily::PythonSavedDefaults,
-            crate::analyzer::AuthorityInputs::Fact {
-                language: crate::analyzer::Language::Python,
-                subject: crate::analyzer::FactSubject::Whole,
-                answer: safety.fact_fingerprint(),
-            },
+            safety.authority_inputs(),
         );
         Some(safety)
     }

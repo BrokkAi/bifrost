@@ -694,8 +694,14 @@ class SearchToolsClient:
         """Build a rooted caller -> callee reference graph.
 
         With ``paths``, declarations in those files are roots and ``depth``
-        bounds outbound expansion. Without ``paths``, every workspace
-        declaration is a root and depth one is the complete workspace graph.
+        bounds outbound expansion. Without ``paths``, the whole workspace is
+        rooted and depth one is the complete workspace graph. Roots and nodes
+        are non-synthetic classes and callables plus Java module descriptors
+        (the ``module-info.java`` file scope). Fields are never nodes, so the
+        graph makes no claim about field references. Unless ``include_tests``
+        is true, test files supply no outgoing references and a test file
+        selected by ``paths`` supplies no roots; without ``paths``, test-file
+        declarations can still appear as nodes.
         Each edge carries its reference locations in ``UsageGraphEdge.sites``
         (``{path, line}``, with ``len(edge.sites) == edge.weight``).
 

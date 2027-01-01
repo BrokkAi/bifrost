@@ -16,6 +16,7 @@ use git2::{Oid, Repository};
 use growable_bloom_filter::GrowableBloom;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
+use crate::analyzer::store_error::StoreError;
 use crate::cache_blob_cost::{
     BACKGROUND_BLOB_ROW_LIMIT, PARSED_BLOB_HEADER_ROWS_SQL, background_blob_rows,
     rust_placement_root_route_cascade_payload_bytes_sql,
@@ -698,7 +699,7 @@ impl AnalyzerCacheBuildLock {
     /// the processes that wait for it, such as "building the analyzer for
     /// /src/app".
     pub fn acquire(db_path: &Path, purpose: &str) -> Result<Self, String> {
-        Self::wait_for_lock(db_path, purpose, None)
+        Self::wait_for_lock(db_path, purpose, None).map_err(|error| error.to_string())
     }
 
     /// Take the lock, giving up when the caller's request is cancelled.
@@ -713,6 +714,17 @@ impl AnalyzerCacheBuildLock {
         purpose: &str,
         cancellation: &crate::CancellationToken,
     ) -> Result<Self, String> {
+        Self::acquire_cancellable_typed(db_path, purpose, cancellation)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Like [`Self::acquire_cancellable`], preserving cancellation for analyzer callers.
+    #[doc(hidden)]
+    pub fn acquire_cancellable_typed(
+        db_path: &Path,
+        purpose: &str,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<Self, StoreError> {
         Self::wait_for_lock(db_path, purpose, Some(cancellation))
     }
 
@@ -731,14 +743,16 @@ impl AnalyzerCacheBuildLock {
         db_path: &Path,
         purpose: &str,
         cancellation: Option<&crate::CancellationToken>,
-    ) -> Result<Self, String> {
-        let work = ForegroundStoreWork::for_store(analyzer_cache_registry_key(db_path)?);
+    ) -> Result<Self, StoreError> {
+        let work = ForegroundStoreWork::for_store(
+            analyzer_cache_registry_key(db_path).map_err(StoreError::new)?,
+        );
         let _foreground = work.register();
         let mut wait = FileLockWait::new();
         let started = wait.started;
         let waiting_since = unix_millis_now();
         loop {
-            let (file, lock_path) = open_build_lock_file(db_path)?;
+            let (file, lock_path) = open_build_lock_file(db_path).map_err(StoreError::new)?;
             #[cfg(test)]
             run_after_build_lock_open();
             let outcome = poll_file_lock(
@@ -748,36 +762,27 @@ impl AnalyzerCacheBuildLock {
                 cancellation,
                 || describe_build_lock_wait(&lock_path, db_path, waiting_since),
                 &mut wait,
-            )?;
-            match outcome {
-                Some(file) => {
-                    let unlinked = cache_db::held_lock_file_was_unlinked(&file, &lock_path);
-                    if !matches!(unlinked, Ok(false)) {
-                        unlock_file(&file, &lock_path);
-                        unlinked?;
-                    } else {
-                        wait.report_acquired(&lock_path, "analyzer cache build lock");
-                        report_build_lock_wait(&lock_path, started.elapsed());
-                        return Ok(Self::holding(file, db_path, purpose));
-                    }
-                }
-                None => {
+            )
+            .map_err(StoreError::new)?;
+            if let Some(file) = outcome {
+                let unlinked = cache_db::held_lock_file_was_unlinked(&file, &lock_path);
+                if matches!(unlinked, Ok(false)) {
+                    wait.report_acquired(&lock_path, "analyzer cache build lock");
                     report_build_lock_wait(&lock_path, started.elapsed());
-                    return Err(format!(
-                        "{}; this request was cancelled after waiting {}",
-                        describe_build_lock_wait(&lock_path, db_path, waiting_since),
-                        display_duration(started.elapsed())
-                    ));
+                    return Ok(Self::holding(file, db_path, purpose));
+                }
+                unlock_file(&file, &lock_path);
+                unlinked.map_err(StoreError::new)?;
+                if !cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+                    continue;
                 }
             }
-            if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                report_build_lock_wait(&lock_path, started.elapsed());
-                return Err(format!(
-                    "{}; this request was cancelled after waiting {}",
-                    describe_build_lock_wait(&lock_path, db_path, waiting_since),
-                    display_duration(started.elapsed())
-                ));
-            }
+            report_build_lock_wait(&lock_path, started.elapsed());
+            return Err(StoreError::cancelled(format!(
+                "{}; this request was cancelled after waiting {}",
+                describe_build_lock_wait(&lock_path, db_path, waiting_since),
+                display_duration(started.elapsed())
+            )));
         }
     }
 

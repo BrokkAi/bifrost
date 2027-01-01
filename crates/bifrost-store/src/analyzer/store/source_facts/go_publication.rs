@@ -30,8 +30,14 @@ pub fn cost(facts: &GoSourceFacts) -> (usize, usize) {
         + facts.aliases.len()
         + facts.fields.len()
         + facts.callables.len()
-        + facts.embeddings.len();
+        + facts.embeddings.len()
+        + facts.linknames.len();
     let mut bytes = 0usize;
+    for directive in &facts.linknames {
+        bytes += directive.local_name.len()
+            + directive.target.as_ref().map_or(0, String::len)
+            + directive.target_name().map_or(0, str::len);
+    }
     for fact in &facts.types {
         match &fact.shape {
             GoSourceTypeShape::Named(name) => {
@@ -95,6 +101,19 @@ fn insert(
         return Err(StoreError::corrupt(format!(
             "Go source facts for blob {blob_id} have invalid links or ownership: {facts:?}"
         )));
+    }
+    if !facts.linknames.is_empty() {
+        let mut statement = tx.prepare_cached("INSERT INTO source_go_linknames(blob_id, ordinal, local_name, target, target_name) VALUES(?1, ?2, ?3, ?4, ?5)")?;
+        for (ordinal, directive) in facts.linknames.iter().enumerate() {
+            check_cancelled(cancellation)?;
+            statement.execute(params![
+                blob_id,
+                ordinal,
+                directive.local_name,
+                directive.target,
+                directive.target_name()
+            ])?;
+        }
     }
     // The rest of the former manifest trigger holds by construction. Type ids,
     // embedding ordinals, type-name, type-child and parameter ordinals are

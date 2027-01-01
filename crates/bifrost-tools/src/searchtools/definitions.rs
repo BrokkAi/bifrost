@@ -507,72 +507,53 @@ pub(crate) fn resolve_definition_context_symbol(
         }
     }
 
-    let mut anchored_is_dotted_guess = false;
+    // Only explicit anchors scope the lookup before the fuzzy stage; a
+    // slash-free dotted prefix is a basename guess made after it misses
+    // (#21197, #22681).
     let anchored = match split_workspace_definition_selector(analyzer, symbol) {
-        DefinitionSelector::FileAnchored { anchor, lookup } => Some((anchor, lookup)),
+        DefinitionSelector::FileAnchored { anchor, lookup } => Some((anchor, lookup, false)),
         DefinitionSelector::Name(_) => {
-            match split_path_qualified_definition_selector(analyzer, symbol) {
-                Some(PathQualifiedSelector::Resolved { anchor, lookup }) => Some((anchor, lookup)),
+            match split_explicit_path_qualified_definition_selector(analyzer, symbol) {
+                Some(PathQualifiedSelector::Resolved { anchor, lookup }) => {
+                    Some((anchor, lookup, false))
+                }
                 Some(PathQualifiedSelector::DottedGuess { anchor, lookup }) => {
-                    // The dotted-file fallback is a guess: only adopt it when
-                    // the anchor actually names the symbol. Otherwise the input
-                    // is a dotted symbol spelling whose first segment collides
-                    // with a file's basename, and the fuzzy stage below must
-                    // see it (#2409).
-                    anchored_is_dotted_guess = true;
-                    Some((anchor, lookup))
+                    Some((anchor, lookup, true))
                 }
-                Some(PathQualifiedSelector::AmbiguousPath(item)) => {
-                    return Err(vec![DefinitionDiagnostic {
-                        claim: None,
-                        kind: "ambiguous_path".to_string(),
-                        message: format!(
-                            "`{}` is ambiguous; matches: {}",
-                            item.input,
-                            item.matches.join(", ")
-                        ),
-                    }]);
-                }
-                Some(PathQualifiedSelector::Blocked { input, kind }) => {
-                    return Err(vec![DefinitionDiagnostic {
-                        claim: None,
-                        kind: blocked_input_kind(kind).to_string(),
-                        message: blocked_input_message(&input, kind),
-                    }]);
-                }
+                Some(path_error) => return Err(definition_context_path_error(path_error)),
                 None => None,
             }
         }
     };
-    if let Some((anchor, lookup)) = anchored {
-        let scoped = anchor_scoped_codeunit_resolution(analyzer, &anchor, lookup);
-        let in_anchor = |resolution: &CodeUnitResolution| match resolution {
-            CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units
-                .iter()
-                .any(|unit| rel_path_string(unit.source()) == anchor),
-            CodeUnitResolution::NotFound => false,
-        };
-        // A guess counts only on a usable hit; deciding on the probe keeps a
-        // discarded guess from recording coverage (#21856).
-        let resolution = if anchored_is_dotted_guess {
-            scoped.answer_if(analyzer, in_anchor)
-        } else {
-            scoped.answer(analyzer)
-        };
-        let candidates = match resolution {
-            CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units,
-            CodeUnitResolution::NotFound => Vec::new(),
-        };
-        let narrowed: Vec<_> = candidates
-            .into_iter()
-            .filter(|unit| rel_path_string(unit.source()) == anchor)
-            .collect();
-        if !(anchored_is_dotted_guess && narrowed.is_empty()) {
-            return group_definition_context_symbols(analyzer, token, symbol, narrowed);
-        }
+    let explicit_path = anchored.is_some();
+    if let Some((anchor, lookup, is_dotted_guess)) = anchored
+        && let Some(units) =
+            definition_context_anchor_units(analyzer, &anchor, lookup, is_dotted_guess)
+    {
+        return group_definition_context_symbols(analyzer, token, symbol, units);
     }
 
-    match resolve_codeunit_fuzzy(analyzer, symbol).answer(analyzer) {
+    let fuzzy = resolve_codeunit_fuzzy(analyzer, symbol);
+    if !explicit_path
+        && fuzzy.is(|found| matches!(found, CodeUnitResolution::NotFound))
+        && let Some(path_selector) = dotted_slash_free_file_symbol_selector(analyzer, symbol)
+    {
+        let guessed = match path_selector {
+            PathQualifiedSelector::DottedGuess { anchor, lookup } => {
+                definition_context_anchor_units(analyzer, &anchor, lookup, true).map(Ok)
+            }
+            PathQualifiedSelector::Resolved { .. } => {
+                unreachable!("a slash-free dotted prefix is only ever a guess")
+            }
+            path_error => Some(Err(definition_context_path_error(path_error))),
+        };
+        if let Some(guessed) = guessed {
+            // The guess answers in place of the fuzzy miss, which owes nothing.
+            fuzzy.probe();
+            return group_definition_context_symbols(analyzer, token, symbol, guessed?);
+        }
+    }
+    match fuzzy.answer(analyzer) {
         CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => {
             group_definition_context_symbols(analyzer, token, symbol, units)
         }
@@ -585,6 +566,68 @@ pub(crate) fn resolve_definition_context_symbol(
             )
             .unwrap_or_else(|| format!("`{symbol}` does not resolve to a workspace symbol")),
         }]),
+    }
+}
+
+/// The definitions a file-scoped reference names in `anchor`, or `None` when a
+/// dotted-file guess names nothing there.
+///
+/// The dotted-file fallback is a guess: only adopt it when the anchor actually
+/// names the symbol. Otherwise the input is a dotted symbol spelling whose
+/// first segment collides with a file's basename, and the fuzzy stage must see
+/// it (#2409). Deciding on the probe keeps a discarded guess from recording
+/// coverage (#21856).
+fn definition_context_anchor_units(
+    analyzer: &dyn IAnalyzer,
+    anchor: &str,
+    lookup: &str,
+    is_dotted_guess: bool,
+) -> Option<Vec<CodeUnit>> {
+    let scoped = anchor_scoped_codeunit_resolution(analyzer, anchor, lookup);
+    let in_anchor = |resolution: &CodeUnitResolution| match resolution {
+        CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units
+            .iter()
+            .any(|unit| rel_path_string(unit.source()) == anchor),
+        CodeUnitResolution::NotFound => false,
+    };
+    let resolution = if is_dotted_guess {
+        scoped.answer_if(analyzer, in_anchor)
+    } else {
+        scoped.answer(analyzer)
+    };
+    let candidates = match resolution {
+        CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units,
+        CodeUnitResolution::NotFound => Vec::new(),
+    };
+    let narrowed: Vec<_> = candidates
+        .into_iter()
+        .filter(|unit| rel_path_string(unit.source()) == anchor)
+        .collect();
+    (!(is_dotted_guess && narrowed.is_empty())).then_some(narrowed)
+}
+
+/// The diagnostic for a path selector whose anchor is ambiguous or blocked.
+fn definition_context_path_error(
+    path_error: PathQualifiedSelector<'_>,
+) -> Vec<DefinitionDiagnostic> {
+    match path_error {
+        PathQualifiedSelector::AmbiguousPath(item) => vec![DefinitionDiagnostic {
+            claim: None,
+            kind: "ambiguous_path".to_string(),
+            message: format!(
+                "`{}` is ambiguous; matches: {}",
+                item.input,
+                item.matches.join(", ")
+            ),
+        }],
+        PathQualifiedSelector::Blocked { input, kind } => vec![DefinitionDiagnostic {
+            claim: None,
+            kind: blocked_input_kind(kind).to_string(),
+            message: blocked_input_message(&input, kind),
+        }],
+        PathQualifiedSelector::Resolved { .. } | PathQualifiedSelector::DottedGuess { .. } => {
+            unreachable!("only a path error has a diagnostic")
+        }
     }
 }
 

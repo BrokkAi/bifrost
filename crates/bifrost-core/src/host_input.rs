@@ -66,10 +66,9 @@ fn open_without_symlinks(path: &Path) -> io::Result<File> {
     open_regular_file_beneath(root, path.strip_prefix(root).expect("absolute host path"))
 }
 
-#[cfg(target_os = "linux")]
-const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_PATH;
-#[cfg(all(unix, not(target_os = "linux")))]
-const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_RDONLY;
+#[cfg(unix)]
+const DIRECTORY_FLAGS: libc::c_int =
+    libc::O_DIRECTORY | crate::contained_read::LOOKUP_DIRECTORY_ACCESS;
 
 #[cfg(unix)]
 fn open_relative_without_symlinks(mut directory: File, rel: &Path) -> io::Result<File> {

@@ -80,6 +80,49 @@ pub fn dependency_evidence_languages_for_ecosystems(
     Some(languages)
 }
 
+/// Known selections with no publisher, once each in request order.
+/// Unknown names retain the unscoped read without asserting a missing domain.
+pub fn missing_dependency_evidence_ecosystems(
+    ecosystems: &[String],
+    languages: &BTreeSet<crate::analyzer::Language>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for ecosystem in ecosystems {
+        let domain = dependency_evidence_languages_for_ecosystems(std::slice::from_ref(ecosystem));
+        if domain.is_some_and(|domain| !domain.iter().any(|language| languages.contains(language)))
+            && !missing.contains(ecosystem)
+        {
+            missing.push(ecosystem.clone());
+        }
+    }
+    missing
+}
+
+fn check_dependency_publishers<A: IAnalyzer + ?Sized>(
+    analyzer: &A,
+    ecosystems: &[String],
+) -> Vec<String> {
+    use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    let missing = missing_dependency_evidence_ecosystems(ecosystems, &analyzer.languages());
+    if !missing.is_empty() {
+        refuse_request_row_read_reuse();
+        analyzer.join_reuse_verdict(ReuseVerdict::ExecutionDependent(ExecutionCause::Other));
+    }
+    missing
+}
+
+pub(super) fn missing_dependency_publisher_gap(
+    ecosystem: String,
+) -> crate::analyzer::semantic_model::DependencyEvidenceGap {
+    use crate::analyzer::semantic_model::{DependencyEvidenceGap, DependencyEvidenceGapKind};
+    DependencyEvidenceGap {
+        kind: DependencyEvidenceGapKind::Missing,
+        build_file: Default::default(),
+        byte_range: 0..0,
+        message: format!("no workspace delegate for {ecosystem} selected dependency publication"),
+    }
+}
+
 /// In-memory declaration placement witness for a selected workspace view.
 #[doc(hidden)]
 pub trait DeclarationPlacementReadiness: Send + Sync {
@@ -1999,6 +2042,15 @@ pub fn record_request_row_read_cancelled() {
     record_query_incomplete_on_current_contexts(QueryReadIncomplete::Cancelled);
 }
 
+/// Poll a query token and record a stop on enclosing query scopes.
+pub fn query_stop_observed(token: Option<&CancellationToken>) -> bool {
+    if token.is_some_and(CancellationToken::is_cancelled) {
+        record_query_incomplete_on_current_contexts(QueryReadIncomplete::Cancelled);
+        return true;
+    }
+    false
+}
+
 /// Record a certified request-row selection on every active capture.
 pub fn record_request_row_selection_read(key: crate::analyzer::ReadKey) {
     let contexts: Vec<_> = current_query_contexts().collect();
@@ -2060,6 +2112,9 @@ enum QueryCompletionBoundary {
 #[derive(Debug)]
 pub struct AnalyzerQueryContext {
     outer_rust_placement_retry_owner: Option<usize>,
+    /// Whether declaration placement reads of this request use the placement
+    /// provider's source-only reader. Nested scopes inherit it.
+    source_declaration_placement: bool,
     path_module_failures_override: Option<Arc<PathModuleRequestFailures>>,
     rust_placement_unpublished_observed: Option<Arc<std::sync::atomic::AtomicBool>>,
     generation_snapshot:
@@ -2887,6 +2942,13 @@ pub(crate) fn assert_rust_placement_stop_consumed() {
     );
 }
 
+/// Whether the current request reads declaration placements from source facts
+/// alone (`AnalyzerQueryScope::with_source_declaration_placement`).
+#[doc(hidden)]
+pub fn source_declaration_placement_requested() -> bool {
+    current_query_context().is_some_and(|context| context.source_declaration_placement)
+}
+
 /// Notify the current retry attempt without crossing completion boundaries.
 pub(crate) fn observe_rust_placement_unpublished() {
     #[cfg(any(test, feature = "test-support"))]
@@ -2910,6 +2972,8 @@ impl Default for AnalyzerQueryContext {
             path_module_failures_override: None,
             outer_rust_placement_retry_owner: current_query_context()
                 .and_then(|context| context.outer_rust_placement_retry_owner),
+            source_declaration_placement: current_query_context()
+                .is_some_and(|context| context.source_declaration_placement),
             rust_placement_unpublished_observed: current_query_context()
                 .and_then(|context| context.rust_placement_unpublished_observed.clone()),
             generation_snapshot: None,
@@ -4741,6 +4805,83 @@ fn indexed_source_batch_complete_in_declared_scope(batch: &QueryBatch<ProjectFil
     })
 }
 
+/// The listed source files of one language and the listing omissions that
+/// may hide one of them.
+#[doc(hidden)]
+pub struct LanguageSourceListing {
+    pub files: Vec<ProjectFile>,
+    /// Known paths, absent from the listing, where a source of the language
+    /// could be.
+    pub unavailable_paths: Vec<std::path::PathBuf>,
+    /// The listing failed or left out paths it cannot name (a directory it did
+    /// not enter, an unknown cause), so sources may be hidden anywhere.
+    pub domain_open: bool,
+}
+
+/// List the sources of `language` and say which omissions may hide one.
+///
+/// The selected files and the omissions come from one listing observation.
+/// [`WorkspaceListingOmissions`] decides which omissions may hide a source at
+/// all (not a path the listing supplied, not a dangling link or non-regular
+/// entry), and only those that can hide a source of `language` count, so an
+/// omission another language owns does not open this language's domain. A
+/// recorded scoped selection's workspace-root `NotSelected` row is the
+/// caller's declared domain, not a hidden source.
+#[doc(hidden)]
+pub fn language_source_listing(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    language: crate::analyzer::Language,
+) -> LanguageSourceListing {
+    let project = analyzer.project();
+    let failed = |error: std::io::Error| {
+        analyzer.record_query_failure(StoreError::new(format!(
+            "listing {language:?} source inventory under {:?}: {error}",
+            project.root()
+        )));
+        LanguageSourceListing {
+            files: Vec::new(),
+            unavailable_paths: Vec::new(),
+            domain_open: true,
+        }
+    };
+    let observed = match project.all_files_with_ignore_observation() {
+        Ok(observed) => observed,
+        Err(error) => return failed(error),
+    };
+    let files = match brokk_bifrost_core::analyzer::project::analyzable_files_of(
+        project, &observed, language,
+    ) {
+        Ok(files) => files,
+        Err(error) => return failed(error),
+    };
+    let omissions = WorkspaceListingOmissions::new(
+        Some(Arc::clone(observed.listing.files())),
+        Arc::clone(observed.listing.omissions()),
+    );
+    let mut domain_open = false;
+    let mut unavailable_paths = Vec::new();
+    for entry in omissions.hiding_source() {
+        let omission = entry.omission.as_ref();
+        if is_scoped_selection_boundary(&omission.path, omission.reason)
+            || !super::languages::omission_hides_source(language, omission)
+        {
+            continue;
+        }
+        if brokk_bifrost_core::analyzer::project::omission_may_hide_source(omission.reason) {
+            domain_open = true;
+        } else {
+            unavailable_paths.push(omission.path.clone());
+        }
+    }
+    unavailable_paths.sort();
+    unavailable_paths.dedup();
+    LanguageSourceListing {
+        files: files.into_iter().collect(),
+        unavailable_paths,
+        domain_open,
+    }
+}
+
 /// A selected inventory and whether its certificate can be reused.
 pub struct SelectedGenerationInventory {
     pub files: BTreeSet<ProjectFile>,
@@ -5585,12 +5726,17 @@ impl WorkspaceListingOmissions {
     }
 
     fn may_hide_source(&self, omission: &WorkspaceFileOmission) -> bool {
-        use WorkspaceFileOmissionReason::{DanglingSymlink, NonRegular, NotSelected};
+        use WorkspaceFileOmissionReason::{
+            DanglingSymlink, NonRegular, NotSelected, SymlinkToNonRegular,
+        };
         // A dangling symlink and a non-regular entry hold no content, so even
         // a known path cannot hide a source the query could have searched. The
         // core rule defers them to a content-owning language hook; RQL has no
         // such hook and would otherwise refuse an empty path.
-        if matches!(omission.reason, DanglingSymlink | NonRegular) {
+        if matches!(
+            omission.reason,
+            DanglingSymlink | NonRegular | SymlinkToNonRegular
+        ) {
             return false;
         }
         // A recorded scoped selection is incomplete for a whole-workspace
@@ -5641,7 +5787,14 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _wait: &crate::CancellationToken,
     ) -> Result<crate::analyzer::ResolutionEnsureOutcome, crate::analyzer::store::StoreError> {
         if self.analyzer_store_for_reads().is_some() {
-            Ok(crate::analyzer::ResolutionEnsureOutcome::NotPrepared { missing_count: 1 })
+            Ok(crate::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                cause: crate::analyzer::ResolutionNotPreparedCause {
+                    language: None,
+                    site: crate::analyzer::ResolutionNotPreparedSite::ToolProviderMissing,
+                    detail: None,
+                },
+                missing_count: 1,
+            })
         } else {
             Ok(crate::analyzer::ResolutionEnsureOutcome::Ready(
                 Default::default(),
@@ -6471,27 +6624,34 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         Ok(Vec::new())
     }
 
-    /// Read locations, conservatively retaining all ecosystems by default.
+    /// Retain all locations by default, refusing reuse for missing publishers.
     fn dependency_file_locations_for_ecosystems(
         &self,
-        _ecosystems: &[String],
+        ecosystems: &[String],
     ) -> brokk_bifrost_store_api::error::Result<
         Vec<(
             String,
             crate::analyzer::semantic_model::DependencyEvidenceLocation,
         )>,
     > {
+        check_dependency_publishers(self, ecosystems);
         self.dependency_file_locations()
     }
 
-    /// Read evidence, conservatively retaining all ecosystems by default.
+    /// Retain all evidence by default. Report a gap and refuse reuse for each
+    /// known ecosystem with no publisher among this analyzer's languages.
     fn dependency_file_evidence_for_ecosystems(
         &self,
-        _ecosystems: &[String],
+        ecosystems: &[String],
     ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::semantic_model::DependencyFileEvidence,
     > {
-        self.dependency_file_evidence()
+        let missing = check_dependency_publishers(self, ecosystems);
+        let mut evidence = self.dependency_file_evidence()?;
+        evidence
+            .gaps
+            .extend(missing.into_iter().map(missing_dependency_publisher_gap));
+        Ok(evidence)
     }
 
     /// Read bounded static dependency facts from this immutable store selection.
@@ -6623,7 +6783,11 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         false
     }
 
-    fn record_read(&self, _key: crate::analyzer::read_ledger::ReadKey) {}
+    /// An analyzer that cannot name the read reports it as unattributed, so
+    /// an open capture refuses reuse instead of losing the key (#20817).
+    fn record_read(&self, _key: crate::analyzer::read_ledger::ReadKey) {
+        self.record_unattributed_read();
+    }
 
     /// The identity of the live indexed source for `file`, resolved through
     /// the same path `indexed_source` records its read with. Resolving does
@@ -6686,11 +6850,25 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         self.record_unattributed_reads(1);
     }
 
+    /// The default routes through the active attribution frame and this
+    /// analyzer's own ledger registry; a wrapper that does not forward still
+    /// records (#20817).
     #[track_caller]
-    fn record_unattributed_reads(&self, _count: usize) {}
+    fn record_unattributed_reads(&self, count: usize) {
+        record_unattributed_reads(
+            count,
+            || self.read_ledger_attached(),
+            || self.read_ledger_contexts(),
+        );
+    }
 
     #[track_caller]
-    fn refuse_read_reuse(&self) {}
+    fn refuse_read_reuse(&self) {
+        record_reuse_refusal(
+            || self.read_ledger_attached(),
+            || self.read_ledger_contexts(),
+        );
+    }
 
     /// Owned capability for static relational frontier handles. Unsupported
     /// analyzers fail closed if a frontier is read under capture.
@@ -6712,7 +6890,13 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     }
 
     #[track_caller]
-    fn mark_execution_dependent_reads(&self, _count: usize) {}
+    fn mark_execution_dependent_reads(&self, count: usize) {
+        record_execution_dependence(
+            count,
+            || self.read_ledger_attached(),
+            || self.read_ledger_contexts(),
+        );
+    }
 
     /// Attribute `count` of the execution dependences already marked to a
     /// refused budget charge, through the same routing as
@@ -6727,14 +6911,26 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// Record `count` execution dependences of the cause `record` counts (see
     /// [`AttributeDependences`]), through the same routing as
     /// [`Self::mark_execution_dependent_reads`].
-    fn record_attributed_dependences(&self, _record: AttributeDependences, _count: usize) {}
+    fn record_attributed_dependences(&self, record: AttributeDependences, count: usize) {
+        record_attributed_dependence(
+            record,
+            count,
+            || self.read_ledger_attached(),
+            || self.read_ledger_contexts(),
+        );
+    }
 
     /// Join a live producer verdict into the consuming captures, through the
     /// same routing as [`Self::mark_execution_dependent_reads`].
     fn join_reuse_verdict(
         &self,
-        _verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+        verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
     ) {
+        record_reuse_verdict(
+            verdict,
+            || self.read_ledger_attached(),
+            || self.read_ledger_contexts(),
+        );
     }
 
     /// Forward a previously captured ledger verdict without synthesizing a
@@ -7047,8 +7243,8 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// (`WorkspaceQueryScope::finish`). Without it a failed workspace listing
     /// or store probe reads as genuine absence (#2325).
     ///
-    /// The default is a no-op because an analyzer that opens no request
-    /// boundary has no context to record on.
+    /// The default records on the calling thread's current query contexts, so
+    /// an analyzer that opens no request boundary of its own still reports.
     #[doc(hidden)]
     fn record_query_failure(&self, error: StoreError) {
         record_store_error_on_current_contexts(error);
@@ -7056,9 +7252,11 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
 
     /// Records a typed reason a collection-returning read could not establish
     /// a complete answer, on the current request context and its enclosing chain.
+    /// The default reads the shared request-domain completion; it never
+    /// certifies a scope that recorded a gap (#20817).
     #[doc(hidden)]
     fn current_query_read_completion(&self) -> Result<(), QueryReadIncomplete> {
-        Ok(())
+        current_domain_read_completion()
     }
 
     /// Real declarations and ranges from one selected file reading. Missing
@@ -7091,7 +7289,12 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         })
     }
 
-    fn record_query_incomplete(&self, _reason: QueryReadIncomplete) {}
+    /// The default records on the calling thread's current query contexts, so
+    /// a wrapper that does not forward cannot turn a gap into a complete
+    /// answer (#20817).
+    fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+        record_query_incomplete_on_current_contexts(reason);
+    }
 
     /// Apply language-specific obligations for a consumed read key, even when
     /// no read ledger is attached to this request.
@@ -9199,6 +9402,21 @@ impl<'a> AnalyzerQueryScope<'a> {
 
     pub fn new(analyzer: &'a dyn IAnalyzer) -> Self {
         Self::with_context(analyzer, AnalyzerQueryContext::default())
+    }
+
+    /// Open a scope whose declaration names and placements come from source
+    /// facts and build configuration alone, where the language's placement
+    /// provider has such a reader. Reads under it neither wait for nor prepare
+    /// whole-language resolution; a declaration the source reader cannot place
+    /// is reported incomplete.
+    pub fn with_source_declaration_placement(analyzer: &'a dyn IAnalyzer) -> Self {
+        Self::with_context(
+            analyzer,
+            AnalyzerQueryContext {
+                source_declaration_placement: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Open an unpinned query scope whose `semantic_model_input` stays `None`
@@ -12258,6 +12476,53 @@ mod request_model_view_activation_tests {
         );
     }
 
+    #[test]
+    #[hardwon(
+        "#20817: IAnalyzer no-op defaults let a wrapper that skips the ledger hooks turn a partial answer Complete and dropped EmptyAnalyzer execution verdicts"
+    )]
+    fn default_ledger_hooks_record_without_a_forwarding_override() {
+        use crate::analyzer::{EmptyAnalyzer, FileSetProject, Project, ReadLedger};
+        use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+
+        // (a) A wrapper that forwards none of the ledger hooks still reports the gap.
+        let wrapper = UnscopedEvidenceAnalyzer {
+            inner: crate::analyzer::MultiAnalyzer::default(),
+        };
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&wrapper);
+        assert!(scope.read_completion().is_ok());
+        wrapper.record_query_incomplete(QueryReadIncomplete::ProviderNotPrepared);
+        assert_eq!(
+            scope.read_completion(),
+            Err(QueryReadIncomplete::ProviderNotPrepared)
+        );
+        assert_eq!(
+            wrapper.current_query_read_completion(),
+            Err(QueryReadIncomplete::ProviderNotPrepared)
+        );
+        drop(scope);
+
+        // (b) The production EmptyAnalyzer routes execution verdicts to the open ledger.
+        let root = std::env::temp_dir();
+        let project: Arc<dyn Project> = Arc::new(FileSetProject::new(
+            root,
+            std::iter::empty::<std::path::PathBuf>(),
+        ));
+        let empty = EmptyAnalyzer::new(project);
+        let ledger = Arc::new(ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(&empty, Arc::clone(&ledger));
+        assert_eq!(ledger.execution_dependences(), 0);
+        empty.mark_execution_dependent_reads(2);
+        assert_eq!(ledger.execution_dependences(), 2);
+        empty.join_reuse_verdict(ReuseVerdict::ExecutionDependent(
+            ExecutionCause::ConfiguredCap,
+        ));
+        assert_eq!(
+            ledger.explicit_verdict(),
+            ReuseVerdict::ExecutionDependent(ExecutionCause::ConfiguredCap)
+        );
+        drop(scope);
+    }
+
     struct MismatchedAnalyzer {
         inner: crate::analyzer::MultiAnalyzer,
         read: SemanticModelActivationRead,
@@ -12666,6 +12931,11 @@ mod read_ledger_scope_tests {
                     || endpoint.record_query_incomplete(stop()),
                     || {
                         Ok::<_, StoreError>(ResolutionEnsureOutcome::NotPrepared {
+                            cause: crate::analyzer::ResolutionNotPreparedCause {
+                                language: Some(crate::analyzer::Language::Rust),
+                                site: crate::analyzer::ResolutionNotPreparedSite::MissingRows,
+                                detail: None,
+                            },
                             missing_count: 1,
                         })
                     },
@@ -12980,7 +13250,16 @@ mod read_ledger_scope_tests {
                     .record_store_error(StoreError::new("retained attempt"));
                 7
             },
-            || Ok::<_, StoreError>(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 }),
+            || {
+                Ok::<_, StoreError>(ResolutionEnsureOutcome::NotPrepared {
+                    cause: crate::analyzer::ResolutionNotPreparedCause {
+                        language: Some(crate::analyzer::Language::Rust),
+                        site: crate::analyzer::ResolutionNotPreparedSite::MissingRows,
+                        detail: None,
+                    },
+                    missing_count: 1,
+                })
+            },
             |_, answer| (answer, true),
         );
         assert_eq!(answer, 7);

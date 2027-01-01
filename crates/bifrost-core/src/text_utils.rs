@@ -151,6 +151,27 @@ pub fn is_unicode_identifier_char(c: char) -> bool {
     c == '_' || unicode_ident::is_xid_continue(c)
 }
 
+/// A Unicode letter (general category Lu, Ll, Lt, Lm or Lo), as Go's
+/// `unicode.IsLetter` defines one.
+pub fn is_unicode_letter(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    matches!(
+        get_general_category(c),
+        G::UppercaseLetter
+            | G::LowercaseLetter
+            | G::TitlecaseLetter
+            | G::ModifierLetter
+            | G::OtherLetter
+    )
+}
+
+/// A Unicode decimal digit (general category Nd), as Go's `unicode.IsDigit`
+/// defines one.
+pub fn is_unicode_decimal_digit(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    get_general_category(c) == G::DecimalNumber
+}
+
 /// Whether `name` is a bare identifier spelling suitable for rename.
 ///
 /// A name is accepted only when it is a valid identifier in the language
@@ -177,16 +198,9 @@ pub fn is_bare_identifier(name: &str, language: Language) -> bool {
     }
     let classify = |c: char| {
         let category = get_general_category(c);
-        let letter = matches!(
-            category,
-            G::UppercaseLetter
-                | G::LowercaseLetter
-                | G::TitlecaseLetter
-                | G::ModifierLetter
-                | G::OtherLetter
-        );
+        let letter = is_unicode_letter(c);
         let number_letter = category == G::LetterNumber;
-        let digit = category == G::DecimalNumber;
+        let digit = is_unicode_decimal_digit(c);
         let mark = matches!(category, G::NonspacingMark | G::SpacingMark);
         let connector = category == G::ConnectorPunctuation;
         let underscore = c == '_';

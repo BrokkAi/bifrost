@@ -49,9 +49,10 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceFactRows, SourceOccurrenceId,
 };
-use brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child;
 use brokk_bifrost_core::analyzer::structural::resolution::HoistingClass;
-use brokk_bifrost_core::analyzer::tree_walk::{TreeWalkAction, first_named_child_matching};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    TreeWalkAction, first_named_child_matching, first_non_extra_named_child,
+};
 use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -540,6 +541,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         }
     }
 
+    pub(crate) fn capture_linkname(&mut self, comment: &str) {
+        if let Some(directive) =
+            brokk_bifrost_core::analyzer::go_facts::GoLinkname::from_comment(comment)
+        {
+            self.source_properties.add_linkname(directive);
+        }
+    }
+
     pub(crate) fn enter(&mut self, node: Node<'tree>) -> TreeWalkAction {
         assert_ne!(
             node.kind(),
@@ -710,7 +719,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 TreeWalkAction::Descend
             }
             "expression_statement" => {
-                if let Some(expression) = first_named_child(node) {
+                if let Some(expression) = first_non_extra_named_child(node) {
                     self.lower_expression(expression);
                 }
                 TreeWalkAction::Descend
@@ -733,7 +742,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 TreeWalkAction::Descend
             }
             "inc_statement" | "dec_statement" => {
-                let Some(operand) = first_named_child(node) else {
+                let Some(operand) = first_non_extra_named_child(node) else {
                     return self.gap_and_skip(
                         node,
                         ResolutionSiteKind::UnsupportedExpression,
@@ -785,7 +794,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             "communication_case" => self.enter_communication_case(node),
             "default_case" => self.enter_default_case(node),
             "go_statement" | "defer_statement" => {
-                if let Some(call) = first_named_child(node) {
+                if let Some(call) = first_non_extra_named_child(node) {
                     self.lower_expression(call);
                     // Lower the call expression once, then keep walking its
                     // syntax so function-literal callees and arguments get
@@ -3637,7 +3646,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     && node.end_byte() <= literal.activation_end
             })
         {
-            let values = first_named_child(node)
+            let values = first_non_extra_named_child(node)
                 .map(expression_children)
                 .unwrap_or_default();
             if values.len() > 1 {
@@ -3672,7 +3681,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             );
             return;
         };
-        let values = first_named_child(node)
+        let values = first_non_extra_named_child(node)
             .map(expression_children)
             .unwrap_or_default();
         if values.is_empty() {
@@ -3870,7 +3879,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         let target_slot = self.lower_expression(target);
         let mut bare_target = target;
         while bare_target.kind() == "parenthesized_expression" {
-            let Some(inner) = first_named_child(bare_target) else {
+            let Some(inner) = first_non_extra_named_child(bare_target) else {
                 self.add_gap(
                     self.slot(target_slot).site,
                     ResolutionGapKind::UnsupportedExpressionType,
@@ -4723,7 +4732,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 }
                 "variadic_argument" => {
                     stack.push((node, true));
-                    if let Some(argument) = first_named_child(node) {
+                    if let Some(argument) = first_non_extra_named_child(node) {
                         stack.push((argument, false));
                     }
                 }
@@ -4904,7 +4913,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.expression_slots_by_node.insert(node.id(), output);
             }
             "variadic_argument" => {
-                if first_named_child(node).is_some() {
+                if first_non_extra_named_child(node).is_some() {
                     self.lower_unsupported_expression_type(node);
                 } else {
                     self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
@@ -4961,7 +4970,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     // composite literal even though its value is not addressable.
                     let mut unwrapped = operand;
                     while unwrapped.kind() == "parenthesized_expression" {
-                        let Some(inner) = first_named_child(unwrapped) else {
+                        let Some(inner) = first_non_extra_named_child(unwrapped) else {
                             self.lower_unsupported_expression(node);
                             return;
                         };
@@ -5477,7 +5486,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 loop {
                     match base.kind() {
                         "parenthesized_expression" => {
-                            let Some(inner) = first_named_child(base) else {
+                            let Some(inner) = first_non_extra_named_child(base) else {
                                 self.finish_unsupported_call(node, call);
                                 return;
                             };
@@ -5621,7 +5630,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 } else {
                     let mut base = operand;
                     while base.kind() == "parenthesized_expression" {
-                        let Some(inner) = first_named_child(base) else {
+                        let Some(inner) = first_non_extra_named_child(base) else {
                             self.finish_unsupported_call(node, call);
                             return;
                         };
@@ -5660,7 +5669,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         if function.is_some_and(|function| go_node_text(function, self.source).trim() == "new")
             && let Some(type_node) = node
                 .child_by_field_name("arguments")
-                .and_then(first_named_child)
+                .and_then(first_non_extra_named_child)
                 .filter(|argument| self.go_builtin_type_argument(node, *argument))
         {
             // new(T) is &T{} without a literal body. Keep the construction
@@ -5803,7 +5812,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
     ) -> Option<(ResolutionSiteId, Option<ResolutionTypeSlotId>)> {
         let mut base = operand;
         while base.kind() == "parenthesized_expression" {
-            base = first_named_child(base)?;
+            base = first_non_extra_named_child(base)?;
         }
         if base.kind() == "selector_expression" {
             let (Some(receiver), Some(field)) = (
@@ -6076,7 +6085,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             return false;
         }
         call.child_by_field_name("arguments")
-            .and_then(first_named_child)
+            .and_then(first_non_extra_named_child)
             .is_some_and(|first| first.id() == argument.id())
     }
 
@@ -6181,7 +6190,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 .filter(|child| child.kind() != "comment")
             {
                 let element = if container_element.kind() == "literal_element" {
-                    first_named_child(container_element)
+                    first_non_extra_named_child(container_element)
                 } else {
                     Some(container_element)
                 };
@@ -6287,7 +6296,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
     ) {
         let mut value = element;
         while value.kind() == "literal_element" {
-            let Some(child) = first_named_child(value) else {
+            let Some(child) = first_non_extra_named_child(value) else {
                 self.mark_unsupported_literal_element(value);
                 return;
             };
@@ -6521,7 +6530,7 @@ fn go_gap_blocks_reference_enumeration(kind: ResolutionGapKind) -> bool {
 fn go_is_nil_expression(root: Node<'_>) -> bool {
     let mut current = root;
     while current.kind() == "parenthesized_expression" {
-        let Some(inner) = first_named_child(current) else {
+        let Some(inner) = first_non_extra_named_child(current) else {
             return false;
         };
         current = inner;
@@ -6556,7 +6565,7 @@ fn go_is_constant_expression(root: Node<'_>, source: &str, allow_iota: bool) -> 
             "iota" if allow_iota => {}
             "identifier" if allow_iota && go_node_text(node, source).trim() == "iota" => {}
             "parenthesized_expression" => {
-                let Some(inner) = first_named_child(node) else {
+                let Some(inner) = first_non_extra_named_child(node) else {
                     return false;
                 };
                 pending.push(inner);
@@ -6632,7 +6641,7 @@ fn go_untyped_constant_type(
             pending.push((node, true));
             match node.kind() {
                 "parenthesized_expression" => {
-                    if let Some(inner) = first_named_child(node) {
+                    if let Some(inner) = first_non_extra_named_child(node) {
                         pending.push((inner, false));
                     }
                 }
@@ -6664,9 +6673,8 @@ fn go_untyped_constant_type(
             "identifier" if allow_iota && go_node_text(node, source).trim() == "iota" => {
                 Some("untyped int")
             }
-            "parenthesized_expression" => {
-                first_named_child(node).and_then(|inner| types.get(&inner.id()).copied().flatten())
-            }
+            "parenthesized_expression" => first_non_extra_named_child(node)
+                .and_then(|inner| types.get(&inner.id()).copied().flatten()),
             "unary_expression" => {
                 let operator = node
                     .child_by_field_name("operator")
@@ -6795,7 +6803,7 @@ fn go_channel_constructor(node: Node<'_>) -> Option<ResolutionTypeConstructorKin
 
 fn go_literal_type_constructor(mut syntax: Node<'_>) -> Option<ResolutionTypeConstructorKind> {
     while syntax.kind() == "parenthesized_type" {
-        syntax = first_named_child(syntax)?;
+        syntax = first_non_extra_named_child(syntax)?;
     }
     match syntax.kind() {
         "map_type" => Some(ResolutionTypeConstructorKind::Map),
@@ -6811,7 +6819,7 @@ fn go_literal_component_type(
     component: ResolutionTypeTransferKind,
 ) -> Option<Node<'_>> {
     while syntax.kind() == "parenthesized_type" {
-        syntax = first_named_child(syntax)?;
+        syntax = first_non_extra_named_child(syntax)?;
     }
     match (syntax.kind(), component) {
         ("map_type", ResolutionTypeTransferKind::ComponentKey) => syntax.child_by_field_name("key"),
@@ -6831,7 +6839,7 @@ fn go_literal_component_type(
 
 fn unwrap_literal_element(mut node: Node<'_>) -> Node<'_> {
     while node.kind() == "literal_element" {
-        let Some(child) = first_named_child(node) else {
+        let Some(child) = first_non_extra_named_child(node) else {
             break;
         };
         node = child;
@@ -8210,6 +8218,38 @@ func assign(box Box, value int) {
             identifier.role == ResolutionIdentifierRole::Declaration
                 && name(&facts, identifier.name) == "created"
         }));
+    }
+
+    #[test]
+    #[hardwon(
+        "#23502: Go lowering took a leading comment extra as the go, defer or parenthesized operand"
+    )]
+    fn leading_comments_do_not_replace_lowered_operands() {
+        let source = r#"package p
+func spawned() {}
+func deferred() {}
+func wrapped() {}
+func use(counter int) {
+    go /* later */ spawned()
+    defer /* last */ deferred()
+    (/* callee */ wrapped)()
+    (/* operand */ counter)++
+}
+"#;
+        let tree = crate::parse::parse_go(source).expect("leading comment fixture tree");
+        let facts = output_from_tree(&tree, source).facts;
+        ast_reference_oracle(tree.root_node(), source, &facts, "leading comment fixture")
+            .unwrap_or_else(|error| panic!("{error}"));
+        for expected in ["spawned", "deferred", "wrapped", "counter"] {
+            assert!(
+                facts.identifiers.iter().any(|identifier| {
+                    identifier.role == ResolutionIdentifierRole::Reference
+                        && name(&facts, identifier.name) == expected
+                }),
+                "{expected} must be lowered as a reference: {:?}",
+                facts.identifiers
+            );
+        }
     }
 
     #[test]

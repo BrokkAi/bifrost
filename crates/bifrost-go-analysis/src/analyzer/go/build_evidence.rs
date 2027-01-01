@@ -98,8 +98,12 @@ struct DeclarationFile<'a> {
 
 /// Acquire declarations, checksum observations and unvalidated vendor rows.
 /// Root requirements deliberately do not establish the complete MVS graph.
+///
+/// `unavailable` names inputs the caller could not supply, and whether more
+/// of them may exist. The caller reports their gaps.
 pub fn collect_go_build_evidence(
     snapshots: &[GoBuildSnapshot<'_>],
+    unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<'_>,
     limits: &DependencyFileEvidenceLimits,
     cancellation: Option<&CancellationToken>,
 ) -> DependencyFileEvidence {
@@ -113,6 +117,17 @@ pub fn collect_go_build_evidence(
     let mut declarations = HashMap::new();
     let mut integrity = Vec::new();
     let mut seen = HashSet::new();
+    // Whether every supplied go.work was read, parsed completely and has only
+    // `use` paths inside the snapshot. Until then, any of them may `use` a
+    // module and so unvalidate its listing. This is deliberately global: one
+    // such go.work anywhere, even under testdata or vendor, unvalidates every
+    // module listing. A go.work the caller could not supply, or may have
+    // omitted, is unknown too (#23169).
+    let mut workfiles_known = !unavailable.truncated
+        && !unavailable
+            .paths
+            .iter()
+            .any(|(path, _)| path.file_name().is_some_and(|name| name == "go.work"));
     let mut attempted_files = 0;
     for snapshot in snapshots {
         let name = snapshot.path.file_name().and_then(|name| name.to_str());
@@ -128,6 +143,7 @@ pub fn collect_go_build_evidence(
                 DependencyEvidenceGapKind::Cancelled,
                 "Go acquisition cancelled",
             );
+            workfiles_known = false;
             break;
         }
         if attempted_files >= limits.max_files
@@ -141,6 +157,7 @@ pub fn collect_go_build_evidence(
                 DependencyEvidenceGapKind::Limit,
                 "Go build-file acquisition limit",
             );
+            workfiles_known = false;
             break;
         }
         // Rejected paths and duplicate snapshots still consume acquisition
@@ -150,6 +167,7 @@ pub fn collect_go_build_evidence(
         let path = match validate_workspace_relative_path(snapshot.path) {
             Ok(path) if path == snapshot.path => path,
             _ => {
+                workfiles_known &= name != Some("go.work");
                 gap(
                     &mut result,
                     snapshot.path,
@@ -161,6 +179,7 @@ pub fn collect_go_build_evidence(
             }
         };
         if !seen.insert(path.clone()) {
+            workfiles_known &= name != Some("go.work");
             // Conflicting snapshots cannot make the first supplied file
             // authoritative, especially during vendor reconciliation.
             declarations.remove(&path);
@@ -185,6 +204,7 @@ pub fn collect_go_build_evidence(
             for error in &document.issues {
                 syntax_gap(&mut result, &path, error.kind, error.range.clone());
             }
+            workfiles_known &= name != Some("go.work") || document.complete();
             let mut identities =
                 document
                     .entries
@@ -229,6 +249,31 @@ pub fn collect_go_build_evidence(
     // workspace or changes row identity. Nothing survives the return.
     let mut paths: Vec<_> = declarations.keys().cloned().collect();
     paths.sort();
+    // Supplied go.mod files that some supplied go.work `use`s. Membership is
+    // proved only by an exact match on a supplied go.mod. Any other `use`
+    // (absolute, outside the snapshot, with a backslash, or naming a missing
+    // or differently spelled directory, which a case-insensitive or symlinked
+    // filesystem may alias to a module here) leaves membership unknown. Go
+    // refuses to build a workspace whose member it cannot load.
+    let mut workspace_members = HashSet::new();
+    for (path, file) in &declarations {
+        if path.file_name().is_none_or(|name| name != "go.work") {
+            continue;
+        }
+        for entry in &file.document.entries {
+            let GoDirective::Use(member) = &entry.directive else {
+                continue;
+            };
+            match relative_reference(path, &member.value).map(|root| root.join("go.mod")) {
+                Some(manifest)
+                    if !member.value.contains('\\') && declarations.contains_key(&manifest) =>
+                {
+                    workspace_members.insert(manifest);
+                }
+                _ => workfiles_known = false,
+            }
+        }
+    }
     for path in &paths {
         let file = &declarations[path];
         for entry in &file.document.entries {
@@ -327,8 +372,20 @@ pub fn collect_go_build_evidence(
             } else {
                 owner
             };
+            // In workspace mode the go command reads only the workspace's own
+            // vendor directory and ignores every module's listing (#23140).
+            // A default build from the module directory enters the first
+            // go.work at or above it, whatever that file contains; a build
+            // from any workspace that uses the module ignores the listing too.
+            let module_root = declaration_path.parent().expect("go.mod has a parent");
+            let workspace_mode = !workfiles_known
+                || workspace_members.contains(&declaration_path)
+                || module_root
+                    .ancestors()
+                    .any(|directory| seen.contains(&directory.join("go.work")));
             let validated = document.complete()
                 && document.workspace.is_none()
+                && !workspace_mode
                 && declaring.is_some_and(|file| module_vendor_consistent(file, &document));
             if !validated {
                 gap(
@@ -792,15 +849,39 @@ fn module_vendor_consistent(
     if !file.document.complete() || file.owner.is_none() {
         return false;
     }
-    // Older language versions list no `## explicit` markers to compare. Go
-    // reads `go 1.14` as 1.14.0, so its prereleases fall below the cutoff;
-    // they are the only versions between 1.14 and 1.14.0 in this ordering.
-    let language = GoToolchainVersion::parse("1.14").expect("valid Go version");
-    let release = GoToolchainVersion::parse("1.14.0").expect("valid Go version");
-    if file
+    // Without a `go` line the go command neither selects the vendor
+    // directory by default nor checks the listing beyond pre-1.14 rules, so
+    // the listing does not show what the build compiles.
+    let Some(language) = file
         .document
-        .go_language_version()
-        .is_none_or(|version| version != language && version < release)
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.directive {
+            GoDirective::Go(version) => Some(version.value.as_str()),
+            _ => None,
+        })
+        .and_then(|version| GoToolchainVersion::parse(version).ok())
+    else {
+        return false;
+    };
+    // Both cutoffs predate Go 1.21, so 1.N equals 1.N.0.
+    let at_least =
+        |minor: &str| language >= GoToolchainVersion::parse(minor).expect("valid Go version");
+    // Older language versions list no `## explicit` markers to compare.
+    if !at_least("1.14") {
+        return false;
+    }
+    // A pruned module graph (Go 1.17) makes the go command require every
+    // module that provides a vendored package at its exact go.mod version
+    // ("should be required explicitly"). A requirement must be marked
+    // explicit below, so a packaged header without the marker fails. The go
+    // command still admits one listed after a higher version of its path;
+    // that rare listing stays unvalidated.
+    if at_least("1.17")
+        && vendor
+            .modules
+            .iter()
+            .any(|module| !module.packages.is_empty() && module.explicit.is_none())
     {
         return false;
     }
@@ -869,20 +950,26 @@ fn module_vendor_consistent(
             _ => return false,
         }
     }
-    // Every declared replacement must have its own replacement-only or
-    // versioned vendor header. Otherwise a stale snapshot cannot validate.
+    // Every declared replacement must have a replaced vendor header for the
+    // same module and version: the go command looks up `replace X => Y` under
+    // a version-less `# X => Y` header and `replace X v => Y` under
+    // `# X v => Y`. Otherwise a stale snapshot cannot validate.
     file.document
         .entries
         .iter()
         .filter_map(|entry| match &entry.directive {
-            GoDirective::Replace { module, .. } => Some(module.value.as_str()),
+            GoDirective::Replace {
+                module, version, ..
+            } => Some((module, version)),
             _ => None,
         })
-        .all(|name| {
-            vendor
-                .modules
-                .iter()
-                .any(|module| module.module.value == name && module.replacement.is_some())
+        .all(|(name, version)| {
+            vendor.modules.iter().any(|module| {
+                module.module.value == name.value
+                    && module.version.as_ref().map(|listed| &listed.value)
+                        == version.as_ref().map(|declared| &declared.value)
+                    && module.replacement.is_some()
+            })
         })
 }
 
@@ -940,7 +1027,12 @@ mod tests {
                 oid: git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
             })
             .collect();
-        collect_go_build_evidence(&snapshots, &DependencyFileEvidenceLimits::default(), None)
+        collect_go_build_evidence(
+            &snapshots,
+            Default::default(),
+            &DependencyFileEvidenceLimits::default(),
+            None,
+        )
     }
 
     #[test]
@@ -1063,5 +1155,268 @@ mod tests {
                 .all(|row| row.kind != DependencyEvidenceKind::Locked)
         );
         assert!(!stale.complete());
+    }
+
+    /// Listings `go build -mod=vendor` (go1.26) rejects or ignores never
+    /// publish Locked rows; the listings it builds from still do.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23135: Go vendor listings that go build rejects or ignores (a packaged module without `## explicit` under go 1.17+, a wildcard replace without its version-less header, a go.mod without a go line) published Locked rows"
+    )]
+    fn vendor_listings_the_go_command_rejects_publish_no_locked_rows() {
+        const LIB: &str = "# example.com/lib v1.0.0\n## explicit\nexample.com/lib\n";
+        const OBSOLETE: &str = "# example.com/obsolete v1.0.0\nexample.com/obsolete/pkg\n";
+        let manifest = |go_line: &str, extra: &str| {
+            format!("module example.com/app\n{go_line}require example.com/lib v1.0.0\n{extra}")
+        };
+        let locked = |go_mod: &str, listing: &str| {
+            acquire(&[("go.mod", go_mod), ("vendor/modules.txt", listing)])
+                .rows
+                .iter()
+                .any(|row| row.kind == DependencyEvidenceKind::Locked)
+        };
+        let unrequired = format!("{LIB}{OBSOLETE}");
+        let lower_first = format!("# example.com/lib v0.9.0\nexample.com/lib/old\n{LIB}");
+        let replaced = format!("{LIB}# example.com/foo v1.0.0 => ./foo\nexample.com/foo\n");
+        let bare = format!("{LIB}# example.com/foo v1.0.0\n");
+        let versioned_only = "# example.com/lib v1.0.0 => ./lib\n## explicit\nexample.com/lib\n";
+        let both = format!("{versioned_only}# example.com/lib => ./lib\n");
+        let wildcard = "replace example.com/lib => ./lib\n";
+        for (name, go_mod, listing, expected) in [
+            // Pruned graphs need every packaged module required explicitly.
+            (
+                "1.17 unrequired",
+                manifest("go 1.17\n", ""),
+                &*unrequired,
+                false,
+            ),
+            (
+                "1.25 unrequired",
+                manifest("go 1.25\n", ""),
+                &unrequired,
+                false,
+            ),
+            (
+                "1.21 lower version first",
+                manifest("go 1.21\n", ""),
+                &lower_first,
+                false,
+            ),
+            (
+                "1.21 unrequired replaced",
+                manifest("go 1.21\n", "replace example.com/foo v1.0.0 => ./foo\n"),
+                &replaced,
+                false,
+            ),
+            // Unpruned graphs and prereleases below 1.17 admit them.
+            (
+                "1.16 unrequired",
+                manifest("go 1.16\n", ""),
+                &unrequired,
+                true,
+            ),
+            (
+                "1.17rc1 unrequired",
+                manifest("go 1.17rc1\n", ""),
+                &unrequired,
+                true,
+            ),
+            // A header without packages selects nothing.
+            ("1.21 bare header", manifest("go 1.21\n", ""), &bare, true),
+            // A wildcard replace needs its version-less header.
+            (
+                "wildcard, versioned header",
+                manifest("go 1.21\n", wildcard),
+                versioned_only,
+                false,
+            ),
+            (
+                "wildcard, both headers",
+                manifest("go 1.21\n", wildcard),
+                &both,
+                true,
+            ),
+            // Without a go line the vendor directory is not the default build.
+            ("no go line", manifest("", ""), LIB, false),
+            (
+                "custom prerelease",
+                manifest("go 1.24preview1\n", ""),
+                LIB,
+                true,
+            ),
+            (
+                "before vendoring",
+                manifest("go 1.14preview1\n", ""),
+                LIB,
+                false,
+            ),
+            ("go line", manifest("go 1.21\n", ""), LIB, true),
+        ] {
+            assert_eq!(locked(&go_mod, listing), expected, "{name}");
+        }
+    }
+
+    /// In workspace mode go1.26 reads only `<go.work dir>/vendor` and ignores
+    /// every module's own listing. It takes the first go.work at or above the
+    /// build directory whether or not that file `use`s the module, and fails
+    /// below a malformed one, so only a module no supplied go.work covers or
+    /// uses keeps Locked rows.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23140: a module vendor/modules.txt published Locked rows while a go.work at or above the module (or one that uses it) put the go command in workspace mode, where it ignores module vendor listings"
+    )]
+    fn module_listings_under_or_used_by_a_workspace_publish_no_locked_rows() {
+        const TOOL: &str = "module example.com/tool\ngo 1.22\nrequire example.com/dep v1.0.0\n";
+        const APP: &str = "module example.com/app\ngo 1.22\n";
+        const LISTING: &str = "# example.com/dep v1.0.0\n## explicit\nexample.com/dep\n";
+        let locked = |files: &[(&str, &str)], limits: &DependencyFileEvidenceLimits| {
+            let snapshots: Vec<_> = files
+                .iter()
+                .map(|(path, source)| GoBuildSnapshot {
+                    path: Path::new(path),
+                    source,
+                    oid: git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
+                })
+                .collect();
+            let result = collect_go_build_evidence(&snapshots, Default::default(), limits, None);
+            let listing = result
+                .rows
+                .iter()
+                .filter(|row| row.build_file.ends_with("tool/vendor/modules.txt"))
+                .collect::<Vec<_>>();
+            // The listing is always observed; only its authority changes.
+            assert_eq!(listing.len(), 1, "{files:?}: {result:?}");
+            let row = listing[0];
+            let unvalidated = row.kind == DependencyEvidenceKind::Constraint
+                && !row.complete
+                && row.conditions.iter().any(|condition| {
+                    condition.kind == "go_evidence"
+                        && condition.value == "unvalidated_vendor_snapshot"
+                })
+                && result.gaps.iter().any(|gap| {
+                    gap.build_file == row.build_file
+                        && gap.kind == DependencyEvidenceGapKind::Unresolved
+                });
+            assert!(
+                row.kind == DependencyEvidenceKind::Locked && row.complete || unvalidated,
+                "{files:?}: {result:?}"
+            );
+            row.kind == DependencyEvidenceKind::Locked
+        };
+        let module = |prefix: &str| {
+            [
+                (format!("{prefix}tool/go.mod"), TOOL),
+                (format!("{prefix}tool/vendor/modules.txt"), LISTING),
+            ]
+        };
+        let defaults = DependencyFileEvidenceLimits::default();
+        for (name, prefix, workfiles, expected) in [
+            ("no go.work", "", &[][..], true),
+            (
+                "root go.work uses the module",
+                "",
+                &[("go.work", "go 1.22\nuse (\n\t./app\n\t./tool\n)\n")][..],
+                false,
+            ),
+            (
+                "nearer go.work wins",
+                "sub/",
+                &[
+                    ("go.work", "go 1.22\nuse ./app\n"),
+                    ("sub/go.work", "go 1.22\nuse ./tool\n"),
+                ][..],
+                false,
+            ),
+            // The go command refuses to build a module its go.work omits.
+            (
+                "ancestor go.work omits the module",
+                "",
+                &[("go.work", "go 1.22\nuse ./app\n")][..],
+                false,
+            ),
+            ("empty ancestor go.work", "", &[("go.work", "")][..], false),
+            (
+                "malformed ancestor go.work",
+                "",
+                &[("go.work", "go 1.22\nuse (\n\t./tool\n")][..],
+                false,
+            ),
+            (
+                "go.work in the module",
+                "",
+                &[("tool/go.work", "go 1.22\nuse .\n")][..],
+                false,
+            ),
+            // A build from the other workspace ignores the listing.
+            (
+                "sibling go.work uses the module",
+                "",
+                &[("other/go.work", "go 1.22\nuse ../tool\n")][..],
+                false,
+            ),
+            (
+                "sibling go.work omits the module",
+                "",
+                &[("other/go.work", "go 1.22\nuse ../app\n")][..],
+                true,
+            ),
+            // An absolute `use` may name the module.
+            (
+                "absolute use in a sibling go.work",
+                "",
+                &[("other/go.work", "go 1.22\nuse /checkout/tool\n")][..],
+                false,
+            ),
+            (
+                "backslash use in a sibling go.work",
+                "",
+                &[("other/go.work", "go 1.22\nuse ..\\tool\n")][..],
+                false,
+            ),
+            // On a case-insensitive filesystem `../Tool` may be `tool`.
+            (
+                "differently spelled use in a sibling go.work",
+                "",
+                &[("other/go.work", "go 1.22\nuse ../Tool\n")][..],
+                false,
+            ),
+            // A malformed sibling may hide a `use` of the module.
+            (
+                "malformed sibling go.work",
+                "",
+                &[("other/go.work", "go 1.22\nuse (\n\t../app\n")][..],
+                false,
+            ),
+        ] {
+            let module = module(prefix);
+            let mut files: Vec<(&str, &str)> = module
+                .iter()
+                .map(|(path, source)| (path.as_str(), *source))
+                .collect();
+            files.push(("app/go.mod", APP));
+            files.extend_from_slice(workfiles);
+            assert_eq!(locked(&files, &defaults), expected, "{name}");
+        }
+        // Conflicting go.work snapshots leave its `use` set unknown.
+        let files = [
+            ("tool/go.mod", TOOL),
+            ("tool/vendor/modules.txt", LISTING),
+            ("other/go.work", "go 1.22\nuse ../app\n"),
+            ("other/go.work", "go 1.22\nuse ../tool\n"),
+        ];
+        assert!(!locked(&files, &defaults));
+        // A go.work beyond the acquisition limit is never read, so it cannot
+        // be ruled out.
+        let limited = DependencyFileEvidenceLimits {
+            max_files: 2,
+            ..defaults
+        };
+        let files = [
+            ("tool/go.mod", TOOL),
+            ("tool/vendor/modules.txt", LISTING),
+            ("go.work", "go 1.22\nuse ./tool\n"),
+        ];
+        assert!(!locked(&files, &limited));
+        assert!(locked(&files[..2], &limited));
     }
 }

@@ -66,6 +66,49 @@ pub fn rust_value_macro(name: &str) -> Option<RustValueMacro> {
     }
 }
 
+/// The top-level separators of one invocation's argument token tree, read
+/// from its direct `;` children and the parsed operand fragments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustMacroOperandLayout {
+    pub operands: usize,
+    pub semicolons: usize,
+    /// The only `;` lies between the first two operands and nothing but the
+    /// closing delimiter follows the second.
+    pub repeat: bool,
+}
+
+/// Operand positions where the standard expansion consumes an expression.
+/// The caller must certify the written macro identity before relying on it.
+/// Only `vec![elem; n]` may separate operands with a semicolon; any other
+/// direct `;` or a layout below the macro's minimum operand count is a form
+/// the standard macro cannot expand, so no slot is evaluated.
+pub fn evaluated_macro_operand(member: &str, slot: usize, layout: RustMacroOperandLayout) -> bool {
+    use RustValueMacro::*;
+    let value = rust_value_macro(member);
+    if layout.semicolons > 0
+        && !(value == Some(Vec) && layout.semicolons == 1 && layout.repeat && layout.operands == 2)
+    {
+        return false;
+    }
+    if slot >= layout.operands {
+        return false;
+    }
+    match value {
+        Some(Assert | DebugAssert) => slot == 0,
+        Some(Matches) => slot == 0 && (2..=3).contains(&layout.operands),
+        Some(AssertEq | AssertNe | DebugAssertEq | DebugAssertNe) => {
+            slot < 2 && layout.operands >= 2
+        }
+        Some(Dbg | Vec) => true,
+        Some(Panic | Unreachable | Todo | Unimplemented) => slot > 0,
+        None => rust_formatting_macro(member).is_some_and(|kind| match kind {
+            RustFormattingMacro::Write => slot != 1 && layout.operands >= 2,
+            RustFormattingMacro::Writeln => slot != 1,
+            _ => slot > 0,
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustVecMacroArguments {
     Elements(Vec<RustFormatMacroArgument>),

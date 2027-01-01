@@ -621,7 +621,7 @@ WITH RECURSIVE package_files(mount_ordinal,blob_id) AS (
   CROSS JOIN main.source_go_callables callable ON callable.blob_id=package_file.blob_id
   JOIN selected_type selected ON 1=1
   WHERE callable.name=?6
-    AND (callable.owner_type_id=selected.type_id OR EXISTS (
+    AND ((callable.blob_id=selected.blob_id AND callable.owner_type_id=selected.type_id) OR EXISTS (
       SELECT 1 FROM callable_receiver_types receiver
       JOIN main.source_go_type_names receiver_name
         ON receiver_name.blob_id=receiver.blob_id
@@ -650,6 +650,14 @@ JOIN main.resolution_semantic_sites semantic
 ORDER BY package_file.mount_ordinal,semantic.semantic_key
 "#;
 
+/// Receiver anchors read the caller's package peers by the caller's own role.
+/// An external test package is a different package, and an ignored caller is
+/// compiled with the production package alone, never with unrelated ignored
+/// files (#20492), so neither may anchor on that peer set.
+fn eligible_for_receiver_anchor(source_role: &str) -> bool {
+    !matches!(source_role, "xtest" | "ignored")
+}
+
 impl SelectedResolutionOperation<'_, '_> {
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -660,10 +668,9 @@ impl SelectedResolutionOperation<'_, '_> {
         end_byte: usize,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        self.check_point_read(cancellation)?;
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let mut statement = self
@@ -676,17 +683,30 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::try_from(start_byte).expect("Go source offsets fit SQLite integers"),
             i64::try_from(end_byte).expect("Go source offsets fit SQLite integers")
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let key: i64 = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(SemanticId::local(
             caller.ordinal().get(),
             u32::try_from(key).expect("a Go reference has a nonnegative local identity"),
         )))
+    }
+
+    /// Point and slot reads report a caller or selected-read stop as
+    /// cancellation, never as an absent answer.
+    fn check_point_read(&self, cancellation: &CancellationToken) -> Result<()> {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(StoreError::cancelled("point read cancelled"));
+        }
+        Ok(())
     }
 
     /// Select the callable identity at a call site. Generic Go invocations
@@ -700,10 +720,9 @@ impl SelectedResolutionOperation<'_, '_> {
         end_byte: usize,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        self.check_point_read(cancellation)?;
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let mut statement = self
@@ -716,11 +735,15 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::try_from(start_byte).expect("Go source offsets fit SQLite integers"),
             i64::try_from(end_byte).expect("Go source offsets fit SQLite integers")
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let key: i64 = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(SemanticId::local(
@@ -749,13 +772,12 @@ impl SelectedResolutionOperation<'_, '_> {
         end_byte: usize,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
+        self.check_point_read(cancellation)?;
         let Some(caller) = self
             .mount_table()
             .mount_for_path(storage_language, caller_path)?
         else {
+            self.check_point_read(cancellation)?;
             return Ok(None);
         };
         let mut statement = self
@@ -772,11 +794,15 @@ impl SelectedResolutionOperation<'_, '_> {
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference,
             ),
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let slot: i64 = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(SemanticId::local(
@@ -795,13 +821,12 @@ impl SelectedResolutionOperation<'_, '_> {
         ordinal: u32,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
+        self.check_point_read(cancellation)?;
         let Some(caller) = self
             .mount_table()
             .mount_for_path(storage_language, caller_path)?
         else {
+            self.check_point_read(cancellation)?;
             return Ok(None);
         };
         let mut statement = self
@@ -819,11 +844,17 @@ impl SelectedResolutionOperation<'_, '_> {
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ConventionReference,
             ),
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_post_read_cancel_probe();
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let slot: i64 = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(SemanticId::local(
@@ -859,10 +890,9 @@ impl SelectedResolutionOperation<'_, '_> {
         result_ordinal: u32,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        self.check_point_read(cancellation)?;
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let Some(reference_key) = reference.local_key() else {
@@ -878,11 +908,15 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::from(reference_key),
             i64::from(result_ordinal)
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let slot: Option<i64> = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         let Some(slot) = slot else { return Ok(None) };
@@ -908,7 +942,8 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
@@ -918,7 +953,7 @@ impl SelectedResolutionOperation<'_, '_> {
         )) else {
             return Ok(None);
         };
-        if source_role == "xtest" {
+        if !eligible_for_receiver_anchor(&source_role) {
             return Ok(None);
         }
         let Some(version) = self
@@ -1005,9 +1040,7 @@ impl SelectedResolutionOperation<'_, '_> {
         identity: SemanticId,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
+        self.check_point_read(cancellation)?;
         let (Some(mount), Some(local_key)) = (identity.ordinal(), identity.local_key()) else {
             return Ok(None);
         };
@@ -1017,11 +1050,15 @@ impl SelectedResolutionOperation<'_, '_> {
             .connection()
             .prepare_cached(GO_POINT_TYPE_NAME)?;
         let mut rows = statement.query(rusqlite::params![mount, i64::from(local_key)])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let name: String = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(name))
@@ -1053,10 +1090,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 return Err(StoreError::new("injected Go receiver slot read failure"));
             }
         }
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        self.check_point_read(cancellation)?;
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let mut statement = self
@@ -1070,11 +1106,15 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::try_from(focus_end_byte).expect("Go source offsets fit SQLite integers"),
             context_id
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(None);
         };
         let slot: i64 = row.get(0)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(None);
         }
         Ok(Some(SemanticId::local(
@@ -1104,7 +1144,8 @@ impl SelectedResolutionOperation<'_, '_> {
         if anchor_kind > 1 {
             return Ok(None);
         }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
@@ -1114,7 +1155,7 @@ impl SelectedResolutionOperation<'_, '_> {
         )) else {
             return Ok(None);
         };
-        if source_role == "xtest" {
+        if !eligible_for_receiver_anchor(&source_role) {
             return Ok(None);
         }
         let Some(version) = self
@@ -1377,7 +1418,8 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
@@ -1387,7 +1429,7 @@ impl SelectedResolutionOperation<'_, '_> {
         )) else {
             return Ok(None);
         };
-        if source_role == "xtest" {
+        if !eligible_for_receiver_anchor(&source_role) {
             return Ok(None);
         }
         let Some(version) = self
@@ -1473,7 +1515,8 @@ impl SelectedResolutionOperation<'_, '_> {
         anchor: &GoReceiverTypeAnchor,
         cancellation: &CancellationToken,
     ) -> Result<GoReceiverAnchorMember> {
-        if cancellation.is_cancelled() || source_role == "xtest" {
+        self.check_point_read(cancellation)?;
+        if !eligible_for_receiver_anchor(source_role) {
             return Ok(GoReceiverAnchorMember::Unknown);
         }
         let Some(types) = self.go_receiver_anchor_types(
@@ -1508,12 +1551,16 @@ impl SelectedResolutionOperation<'_, '_> {
             ),
             anchor.member_name
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        self.check_point_read(cancellation)?;
+        let Some(row) = row else {
             return Ok(GoReceiverAnchorMember::Unknown);
         };
         let member_mount = SelectedResolutionMountOrdinal::new(row.get(0)?);
         let member_key: i64 = row.get(1)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        let ambiguous = rows.next()?.is_some();
+        self.check_point_read(cancellation)?;
+        if ambiguous {
             return Ok(GoReceiverAnchorMember::Unknown);
         }
         let member = SemanticId::local(
@@ -1543,13 +1590,15 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         reference_bindings.sort_unstable();
         reference_bindings.dedup();
-        Ok(GoReceiverAnchorMember::Known {
+        let known = GoReceiverAnchorMember::Known {
             receiver_type,
             member,
             member_result_type,
             reference_bindings: reference_bindings.into_boxed_slice(),
             typed_slots: typed_slots.into_boxed_slice(),
-        })
+        };
+        self.check_point_read(cancellation)?;
+        Ok(known)
     }
 
     #[doc(hidden)]
@@ -1561,7 +1610,8 @@ impl SelectedResolutionOperation<'_, '_> {
         anchor: &GoReceiverTypeAnchor,
         cancellation: &CancellationToken,
     ) -> Result<Option<GoReceiverAnchorTypes>> {
-        if cancellation.is_cancelled() || source_role == "xtest" {
+        self.check_point_read(cancellation)?;
+        if !eligible_for_receiver_anchor(source_role) {
             return Ok(None);
         }
         let key = GoReceiverAnchorTypesReadKey {
@@ -1576,8 +1626,14 @@ impl SelectedResolutionOperation<'_, '_> {
             scope: self.ready.inventory.scope_identity(),
             stage_epoch: self.ready.inventory.staged_read_epoch(),
         };
-        if let Some(types) = self.go_receiver_anchor_types_memo.borrow().get(&key) {
-            return Ok(types.clone());
+        let cached = self
+            .go_receiver_anchor_types_memo
+            .borrow()
+            .get(&key)
+            .cloned();
+        if let Some(types) = cached {
+            self.check_point_read(cancellation)?;
+            return Ok(types);
         }
         let types = self.read_go_receiver_anchor_types(
             context_id,
@@ -1586,11 +1642,11 @@ impl SelectedResolutionOperation<'_, '_> {
             anchor,
             cancellation,
         )?;
-        if !cancellation.is_cancelled() {
-            self.go_receiver_anchor_types_memo
-                .borrow_mut()
-                .insert(key, types.clone());
-        }
+        let admitted = types.clone();
+        self.check_point_read(cancellation)?;
+        self.go_receiver_anchor_types_memo
+            .borrow_mut()
+            .insert(key, admitted);
         Ok(types)
     }
 
@@ -1603,7 +1659,8 @@ impl SelectedResolutionOperation<'_, '_> {
         anchor: &GoReceiverTypeAnchor,
         cancellation: &CancellationToken,
     ) -> Result<Option<GoReceiverAnchorTypes>> {
-        if cancellation.is_cancelled() || source_role == "xtest" {
+        self.check_point_read(cancellation)?;
+        if !eligible_for_receiver_anchor(source_role) {
             return Ok(None);
         }
         let anchor_key = anchor
@@ -1627,9 +1684,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut reference_bindings = Vec::new();
         let mut typed_slots = Vec::new();
         while let Some(row) = rows.next()? {
-            if cancellation.is_cancelled() {
-                return Ok(None);
-            }
+            self.check_point_read(cancellation)?;
             let reference_mount = SelectedResolutionMountOrdinal::new(row.get(0)?);
             let reference_key: i64 = row.get(1)?;
             let definition_mount = SelectedResolutionMountOrdinal::new(row.get(2)?);
@@ -1699,6 +1754,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ),
             });
         }
+        self.check_point_read(cancellation)?;
         types.sort_unstable();
         types.dedup();
         let [(type_definition, layers)] = types.as_slice() else {
@@ -1828,5 +1884,186 @@ impl SelectedResolutionOperation<'_, '_> {
         let completion = result.completion.clone();
         let result = self.finish_native(result, &completion, cancellation)?;
         Ok(session.finish(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::go_world::tests::with_go_read_fixture;
+    use super::*;
+
+    fn assert_cancelled<T: std::fmt::Debug>(read: &str, result: Result<T>) {
+        match result {
+            Err(error) if error.is_cancelled() => {}
+            other => panic!("{read} must report cancellation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go point and slot reads returned Ok(None) after cancellation"
+    )]
+    fn go_point_reads_report_cancellation() {
+        with_go_read_fixture(|operation| {
+            let live = CancellationToken::new();
+            let mount = operation
+                .go_mount_for_path("fixture.go", &live)
+                .unwrap()
+                .unwrap()
+                .ordinal()
+                .get();
+            let identity = SemanticId::local(mount, 0);
+            let reads = |token: &CancellationToken| -> Vec<(&'static str, Result<bool>)> {
+                vec![
+                    (
+                        "reference",
+                        operation
+                            .go_point_reference_at("fixture.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "reference mount miss",
+                        operation
+                            .go_point_reference_at("missing.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "call reference",
+                        operation
+                            .go_point_call_reference_at("fixture.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "expression slot",
+                        operation
+                            .go_point_expression_value_slot_at("fixture.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "expression slot mount miss",
+                        operation
+                            .point_expression_value_slot_at("go", "missing.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "argument slot",
+                        operation
+                            .point_call_argument_slot_at("go", "fixture.go", 0, 1, 0, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "callable result slot",
+                        operation
+                            .go_point_callable_result_slot("fixture.go", identity, 0, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "type name",
+                        operation
+                            .go_point_type_name(identity, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "receiver slot",
+                        operation
+                            .go_point_receiver_slot(1, "fixture.go", 0, 1, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "callable result anchor mount miss",
+                        operation
+                            .go_point_callable_result_anchor(1, "missing.go", identity, token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "receiver type anchor mount miss",
+                        operation
+                            .go_point_receiver_type_anchor(1, "missing.go", 0, "T", "f", "m", token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                    (
+                        "binding type anchor mount miss",
+                        operation
+                            .go_point_binding_type_anchor(1, "missing.go", 0, 1, "m", token)
+                            .map(|answer| answer.is_some()),
+                    ),
+                ]
+            };
+            for (read, result) in reads(&live) {
+                assert!(!result.unwrap(), "{read} has no answer in the fixture");
+            }
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            for (read, result) in reads(&stopped) {
+                assert_cancelled(read, result);
+            }
+            operation
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .cancel();
+            for (read, result) in reads(&live) {
+                assert_cancelled(read, result);
+            }
+            assert!(!live.is_cancelled());
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go receiver anchor types returned a memoized answer or Unknown after cancellation"
+    )]
+    fn go_receiver_anchor_types_report_cancellation() {
+        with_go_read_fixture(|operation| {
+            let live = CancellationToken::new();
+            let mount = operation
+                .go_mount_for_path("fixture.go", &live)
+                .unwrap()
+                .unwrap()
+                .ordinal();
+            let anchor = GoReceiverTypeAnchor {
+                mount,
+                definition: SemanticId::local(mount.get(), 0),
+                role: GoReceiverAnchorRole::FieldType,
+                member_name: "m".to_owned(),
+            };
+            assert!(
+                operation
+                    .go_receiver_anchor_types(1, 1, "go", &anchor, &live)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(operation.go_receiver_anchor_types_memo.borrow().len(), 1);
+            assert!(matches!(
+                operation
+                    .resolve_go_receiver_anchor_member(1, 1, "go", &anchor, &live)
+                    .unwrap(),
+                GoReceiverAnchorMember::Unknown
+            ));
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            assert_cancelled(
+                "types",
+                operation.go_receiver_anchor_types(1, 1, "go", &anchor, &stopped),
+            );
+            assert_cancelled(
+                "member",
+                operation.resolve_go_receiver_anchor_member(1, 1, "go", &anchor, &stopped),
+            );
+            operation
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .cancel();
+            assert_cancelled(
+                "memoized types",
+                operation.go_receiver_anchor_types(1, 1, "go", &anchor, &live),
+            );
+            assert_cancelled(
+                "member",
+                operation.resolve_go_receiver_anchor_member(1, 1, "go", &anchor, &live),
+            );
+            assert!(!live.is_cancelled());
+        });
     }
 }

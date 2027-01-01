@@ -17,7 +17,7 @@ exclude = ["tests/**"]
 name = "brokk_bifrost_php"
 
 [dependencies]
-brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.4" }
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.5" }
 mago-allocator = "=1.43.0"
 mago-database = "=1.43.0"
 mago-phpdoc-syntax = "=1.43.0"
@@ -31,6 +31,7 @@ tree-sitter-php = { package = "brokk-tree-sitter-php", version = "=0.24.4" }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.17.5", features = ["test-support"] }
 brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }
 tempfile = "3.23.0"
 

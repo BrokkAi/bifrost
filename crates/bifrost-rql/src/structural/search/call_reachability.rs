@@ -3311,7 +3311,7 @@ func Case(s wrapped) { mark(); s.Close(); helper() }"#,
             project = project.file(format!("{name}/case.go"), source_of(name, declarations));
         }
         let project = project.build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         activate_go_promotion_models(&workspace);
         let cancel = CancellationToken::default();
         let flow = brokk_bifrost_flow::FlowWorkspaceState::default();

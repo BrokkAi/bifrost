@@ -89,18 +89,13 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
         session: &ResolutionSession,
     ) -> Result<Option<Vec<(SemanticId, u32)>>> {
-        use super::super::python_binding_rows::PythonBindingRows;
+        use super::super::python_binding_rows::{
+            PythonBindingRows, module_names_may_rebind, unsupported_route_origin,
+        };
         use super::python_lexical::{self, PythonBindingProfile, PythonBindingProofs};
         use crate::analyzer::resolution::temporal_binding::SessionBudget;
-        use brokk_bifrost_core::analyzer::resolution_facts::{
-            PythonNativeImportForm, ResolutionGapKind,
-        };
+        use brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm;
         let conn = self.ready.inventory.connection();
-        let origin = super::super::resolution_prepare::resolution_rows::gap_origin_code(
-            crate::analyzer::resolution::LoweringGapOrigin::Extracted(
-                ResolutionGapKind::UnsupportedRoute,
-            ),
-        );
         let mut unproven = Vec::new();
         let mut binding_rows = HashMap::default();
         for node in &projection.nodes {
@@ -126,20 +121,29 @@ impl SelectedResolutionOperation<'_, '_> {
                         .inventory
                         .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
                     let blob = mount.blob_id();
-                    let candidate: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM resolution_gaps gap JOIN resolution_gap_reasons reason
-                       ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason
-                       JOIN resolution_node_catalog scope ON scope.blob_id=gap.blob_id AND scope.local_key=gap.subject
-                       WHERE gap.blob_id=?1 AND gap.covers=5 AND gap.lookup=0 AND reason.origin=?2 AND scope.source_scope=0)
-                     OR EXISTS(SELECT 1 FROM resolution_binding_events event JOIN resolution_binding_slots slot
-                       ON slot.blob_id=event.blob_id AND slot.slot=event.slot
-                       WHERE event.blob_id=?1 AND slot.scope=0 AND event.execution_scope<>0)
-                     OR EXISTS(SELECT 1 FROM resolution_identities name
-                       JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id
-                       JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
-                       CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
-                       WHERE writes.blob_id=?1 AND name.spelling='cell_contents')")?.query_row(
-                    rusqlite::params![blob,origin], |row| row.get(0))?;
-                    if !candidate {
+                    // Keep one input per blob even if the shared cache declines admission.
+                    let rows = &*match binding_rows.entry(blob) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            match PythonBindingRows::load(
+                                conn,
+                                &self.ready.store.cache_budget,
+                                blob,
+                                Some(mount.blob_oid()),
+                                cancellation,
+                            )? {
+                                Some(rows) => entry.insert(rows),
+                                // Only a rebindable name needs the rows.
+                                None if !cancellation.is_cancelled()
+                                    && !module_names_may_rebind(conn, blob)? =>
+                                {
+                                    continue;
+                                }
+                                None => return Ok(None),
+                            }
+                        }
+                    };
+                    if !rows.module_names_may_rebind {
                         continue;
                     }
                     let reference: Option<(u32,String)> = conn.prepare_cached("SELECT semantic.source_site,name.spelling FROM resolution_semantic_sites semantic
@@ -150,23 +154,6 @@ impl SelectedResolutionOperation<'_, '_> {
                     rusqlite::params![blob,key], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
                     let Some((reference, name)) = reference else {
                         continue;
-                    };
-                    // Keep one input per blob even if the shared cache declines admission.
-                    let rows = &*match binding_rows.entry(blob) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let Some(rows) = PythonBindingRows::load(
-                                conn,
-                                &self.ready.store.cache_budget,
-                                blob,
-                                Some(mount.blob_oid()),
-                                cancellation,
-                            )?
-                            else {
-                                return Ok(None);
-                            };
-                            entry.insert(rows)
-                        }
                     };
                     // Module reload with old globals is out of scope (#5668).
                     let deferred_mutation_applies = |mutation, read| match (
@@ -229,7 +216,7 @@ impl SelectedResolutionOperation<'_, '_> {
                          ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason
                          JOIN resolution_node_catalog scope ON scope.blob_id=gap.blob_id AND scope.local_key=gap.subject
                          WHERE gap.blob_id=?1 AND gap.covers=5 AND gap.lookup=0 AND reason.origin=?2 AND scope.source_scope=0")?
-                        .query_map(rusqlite::params![blob,origin],|row| row.get::<_,u32>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        .query_map(rusqlite::params![blob,unsupported_route_origin()],|row| row.get::<_,u32>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                         for site in dynamic_sites {
                             if blocked {
                                 break;

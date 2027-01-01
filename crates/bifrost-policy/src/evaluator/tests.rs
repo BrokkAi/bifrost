@@ -2743,11 +2743,11 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
             .collect::<Vec<_>>(),
         ["dispatch outcome=unknown", "dispatch outcome=unproven"]
     );
-    // Unfolded output still depends on the set, while internal occurrence
-    // multiplicity remains available to a later family fold.
+    // Exact repeats of a query diagnostic are one occurrence, so a sliced run
+    // whose units each raise it counts as the whole run does (#21077).
     let reordered = adapt_query_diagnostics(&[later, repeated.clone(), repeated], 2, 64);
-    assert_eq!(reordered.diagnostics[0].family_count(), 2);
-    assert_eq!(adapted.diagnostics[0].family_count(), 3);
+    assert_eq!(reordered.diagnostics[0].family_count(), 1);
+    assert_eq!(adapted.diagnostics[0].family_count(), 1);
     assert_eq!(
         serde_json::to_value(reordered.diagnostics.iter().collect::<Vec<_>>()).unwrap(),
         serde_json::to_value(adapted.diagnostics.iter().collect::<Vec<_>>()).unwrap()
@@ -6765,7 +6765,7 @@ fn aggregated_dispatch_reasons_preserve_refusal_identity_and_sites() {
 
 #[test]
 #[brokk_bifrost_test_macros::hardwon(
-    "#21024: compact dispatch reasons must remain invariant across seed units"
+    "#21024+#21077: dispatch reasons and duplicate diagnostic counts must remain invariant across seed units"
 )]
 fn aggregated_call_binding_diagnostics_match_whole_and_sliced() {
     use brokk_bifrost_rql_api::engine::wrappers::{execute_code_query_unit, merge_unit_rows};
@@ -6885,22 +6885,135 @@ pub fn run() { let mut a = A; Runner::run(&mut a, "x"); let pointer: *const A = 
         refusal_entries(&parts.diagnostics)
     );
     assert!(!refusal_entries(&full.diagnostics).is_empty());
-    // Non-refusal duplicates reached from multiple units count once per unit
-    // at the base, independently of dispatch reason aggregation.
-    let without_counts = |diagnostics: &PolicyDiagnostics| {
+    // A non-refusal diagnostic reached from several units is one diagnostic
+    // of the whole execution: its count must not grow with the slicing
+    // (#21077), whether the list is retained verbatim or folded at the cap.
+    let counted = |diagnostics: &PolicyDiagnostics| {
         diagnostics
             .iter()
-            .map(|diagnostic| {
-                let mut value = serde_json::to_value(diagnostic).unwrap();
-                let object = value.as_object_mut().unwrap();
-                object.remove("family_count");
-                object.remove("rendered_family_count");
-                value
+            .map(|diagnostic| (diagnostic.clone(), diagnostic.family_count()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counted(&full.diagnostics), counted(&parts.diagnostics));
+    assert!(
+        full.diagnostics.iter().any(|d| d
+            .message()
+            .contains("retained an incomplete callee lookup")
+            && d.family_count() == 1),
+        "{:?}",
+        full.diagnostics
+    );
+    // Every mix of fresh and replayed seed units counts as the whole run
+    // does, unfolded and folded (#21077). A replayed unit has lost every
+    // query-local field.
+    let replay = |unit| {
+        crate::units::deserialize_policy_unit_rows(
+            &crate::units::serialize_policy_unit_rows(&unit)
+                .unwrap()
+                .json,
+        )
+        .unwrap()
+    };
+    let fresh_units = || {
+        files
+            .iter()
+            .map(|file| {
+                run(CodeQueryExecutionScope::for_seed_files(
+                    std::slice::from_ref(file),
+                    &files,
+                ))
             })
             .collect::<Vec<_>>()
     };
+    let seeded =
+        |file: &ProjectFile| file.rel_path().ends_with("a.rs") || file.rel_path().ends_with("b.rs");
+    let folded_full = adapt_query_diagnostics(&whole.diagnostics, 1, 100);
+    assert!(folded_full.truncated);
+    for replayed in [[false, false], [true, false], [false, true], [true, true]] {
+        let mut seed = 0;
+        let units = files
+            .iter()
+            .zip(fresh_units())
+            .map(|(file, unit)| {
+                if !seeded(file) {
+                    return unit;
+                }
+                seed += 1;
+                if replayed[seed - 1] {
+                    replay(unit)
+                } else {
+                    unit
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(seed, 2);
+        let merged = merge_unit_rows(&query, units);
+        for (cap, expected) in [(100, &full), (1, &folded_full)] {
+            let adapted = adapt_query_diagnostics(&merged.diagnostics, cap, 100);
+            assert_eq!(adapted.truncated, expected.truncated, "{replayed:?} {cap}");
+            assert_eq!(
+                counted(&expected.diagnostics),
+                counted(&adapted.diagnostics),
+                "{replayed:?} {cap}"
+            );
+        }
+    }
+    // Two units can raise diagnostics that agree in every public field but
+    // name different native files. The merge keeps both carriers; policy
+    // counts the public diagnostic once in every cache state.
+    let twin = |file: &ProjectFile| {
+        let mut diagnostic = serde_json::from_value::<CodeQueryDiagnostic>(serde_json::json!({
+            "code": "call_binding_selector_rejected", "impact": "incomplete",
+            "incompleteness": "content", "language": "rust",
+            "message": "call_bindings selector proof is unavailable"
+        }))
+        .unwrap();
+        let memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        diagnostic.undecided_call_sites =
+            brokk_bifrost_rql_api::structural::results::UndecidedCallSites::freeze(
+                [
+                    brokk_bifrost_rql_api::structural::results::UndecidedCallSite {
+                        file: file.clone(),
+                        source_identity: None,
+                        call_range: (0, 1),
+                        actual_range: None,
+                        actual_id: None,
+                    },
+                ]
+                .into_iter()
+                .collect(),
+                false,
+                memory.try_reserve(1024).unwrap(),
+                memory,
+            );
+        diagnostic
+    };
+    let twins = files
+        .iter()
+        .zip(fresh_units())
+        .filter(|(file, _)| seeded(file))
+        .map(|(file, mut unit)| {
+            unit.diagnostics = vec![twin(file)];
+            unit
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(twins.len(), 2);
+    let merged = merge_unit_rows(&query, twins);
+    let native_files = merged
+        .diagnostics
+        .iter()
+        .map(|d| d.undecided_call_sites.native_file().cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(native_files.len(), 2, "{:?}", merged.diagnostics);
+    assert_ne!(native_files[0], native_files[1]);
+    let adapted = adapt_query_diagnostics(&merged.diagnostics, 100, 100);
     assert_eq!(
-        without_counts(&full.diagnostics),
-        without_counts(&parts.diagnostics)
+        adapted
+            .diagnostics
+            .iter()
+            .map(PolicyDiagnostic::family_count)
+            .collect::<Vec<_>>(),
+        [1]
     );
 }

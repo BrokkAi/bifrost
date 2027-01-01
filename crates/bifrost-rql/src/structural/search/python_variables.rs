@@ -51,6 +51,8 @@ pub(super) struct PythonVariableDefinition {
     pub(super) is_overriding_method: Option<bool>,
     pub(super) is_overridden_method: Option<bool>,
     pub(super) loop_info: Option<PythonVariableLoopInfo>,
+    /// Scope whose execution runs this write; see `ExecutionFrames`.
+    frame: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +78,14 @@ pub(super) struct PythonVariableUse {
     pub(super) nested_scope: bool,
     statement_container: Option<(usize, usize)>,
     statement: Option<(usize, usize)>,
+    /// Scope whose execution runs this access; see `ExecutionFrames`.
+    frame: usize,
+    /// Whether the read is in syntax that may be evaluated after its
+    /// statement runs; see `in_lazy_annotation`.
+    lazy: bool,
+    /// False for a read in a function-body variable annotation, which Python
+    /// never evaluates, so it never observes a definition out of source order.
+    evaluated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +491,89 @@ fn scope_kind(node: Node<'_>) -> Option<LexicalScopeKind> {
     }
 }
 
+/// Which frame executes each piece of code. A frame is the nearest function,
+/// lambda or generator expression, whose body runs when it is called or
+/// iterated rather than where it appears, or the module. Class bodies and list,
+/// set and dictionary comprehensions run inline. A scope's header (decorators,
+/// parameters, defaults, annotations, class bases) and a comprehension's first
+/// iterable run where the scope itself is evaluated, which can be several
+/// scopes out, as in `def f(p=lambda q=x: q)`.
+struct ExecutionFrames {
+    /// The frame that runs each scope's body.
+    body: Vec<usize>,
+    /// The frame that evaluates each scope's own node, header included.
+    placement: Vec<usize>,
+}
+
+impl ExecutionFrames {
+    fn new(scopes: &[LexicalScope<'_>]) -> Self {
+        let mut frames = Self {
+            body: Vec::with_capacity(scopes.len()),
+            placement: Vec::with_capacity(scopes.len()),
+        };
+        for (index, scope) in scopes.iter().enumerate() {
+            // Scopes are collected in preorder, so the scope around this
+            // one's node already has its frames.
+            let placement = scope
+                .parent
+                .map_or(index, |parent| frames.frame_in(scope.node, parent, scopes));
+            let deferred = scope.kind == LexicalScopeKind::Function
+                || scope.node.kind() == "generator_expression";
+            frames.placement.push(placement);
+            frames.body.push(if deferred { index } else { placement });
+        }
+        frames
+    }
+
+    /// The frame that executes `node`.
+    fn of(
+        &self,
+        node: Node<'_>,
+        scopes: &[LexicalScope<'_>],
+        scope_by_node: &HashMap<usize, usize>,
+    ) -> usize {
+        self.frame_in(node, enclosing_scope(node, scope_by_node), scopes)
+    }
+
+    /// The frame that executes `node`, which lies directly in `scope`.
+    fn frame_in(&self, node: Node<'_>, scope: usize, scopes: &[LexicalScope<'_>]) -> usize {
+        if runs_where_scope_is_evaluated(node, &scopes[scope]) {
+            self.placement[scope]
+        } else {
+            self.body[scope]
+        }
+    }
+}
+
+/// Whether `node` is in syntax that Python may evaluate after the statement
+/// that contains it: an annotation that can be evaluated at all (deferred
+/// under `from __future__ import annotations` and by default from Python
+/// 3.14; a function-body variable annotation never is), or a PEP 695 alias
+/// value or type-parameter bound, constraint or default.
+fn in_lazy_annotation(node: Node<'_>) -> bool {
+    if brokk_bifrost_python::syntax::python_node_is_in_evaluated_annotation(node, false) {
+        return true;
+    }
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        let lazy_part = match parent.kind() {
+            "type_alias_statement" => parent
+                .child_by_field_name("right")
+                .filter(|right| contains_node(*right, node))
+                .or_else(|| brokk_bifrost_python::bindings::python_type_parameters(parent)),
+            "class_definition" | "function_definition" => {
+                brokk_bifrost_python::bindings::python_type_parameters(parent)
+            }
+            _ => None,
+        };
+        if lazy_part.is_some_and(|part| contains_node(part, node)) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
 /// Named nodes of `root`'s tree, `root` first, in source-order preorder.
 fn syntax_nodes<'tree>(root: Node<'tree>) -> Vec<Node<'tree>> {
     let mut nodes = Vec::new();
@@ -558,26 +651,32 @@ fn effective_scope<'tree>(
 ) -> usize {
     let scope = enclosing_scope(node, scope_by_node);
     let info = &scopes[scope];
-    if info.kind == LexicalScopeKind::Comprehension {
-        let clauses = named_children(info.node)
-            .into_iter()
-            .filter(|child| child.kind() == "for_in_clause")
-            .collect::<Vec<_>>();
-        if let Some(first) = clauses.first()
-            && first
-                .child_by_field_name("right")
-                .is_some_and(|right| contains_node(right, node))
-        {
-            return info.parent.unwrap_or(0);
-        }
-    }
-    if is_parameter_binder(node) {
-        return scope;
-    }
-    if in_scope_header(node, info) {
+    if runs_where_scope_is_evaluated(node, info) {
         return info.parent.unwrap_or(0);
     }
     scope
+}
+
+/// Whether `node`, inside `scope`, runs where the scope itself is evaluated
+/// rather than in its body: a comprehension's first iterable, or a header
+/// (decorators, defaults, annotations, class bases) other than a parameter
+/// binder.
+fn runs_where_scope_is_evaluated(node: Node<'_>, scope: &LexicalScope<'_>) -> bool {
+    if scope.kind == LexicalScopeKind::Comprehension
+        && comprehension_first_iterable(scope.node).is_some_and(|right| contains_node(right, node))
+    {
+        return true;
+    }
+    !is_parameter_binder(node) && in_scope_header(node, scope)
+}
+
+/// The iterable of a comprehension's first `for` clause, which runs once
+/// before any of the comprehension's loops.
+fn comprehension_first_iterable(comprehension: Node<'_>) -> Option<Node<'_>> {
+    named_children(comprehension)
+        .into_iter()
+        .find(|child| child.kind() == "for_in_clause")
+        .and_then(|first| first.child_by_field_name("right"))
 }
 
 fn definition_scope<'tree>(
@@ -1663,21 +1762,36 @@ fn definition_rhs(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// Whether no read can observe `definition`, the last definition of its
+/// variable. Source order is execution order only for a read run by the same
+/// frame as a definition that the variable's own frame runs. A read in another
+/// frame (a function, lambda or generator body) runs whenever that body is
+/// called, so it can observe the value wherever it appears. A definition
+/// written from a nested frame through `global` or `nonlocal` is observed by
+/// any read, including an earlier read in the same body on its next call. A
+/// comprehension evaluates its element after its `for` clauses bind. A read in
+/// a lazily evaluated annotation can run at any later time. A read in an
+/// annotation Python never evaluates gets only the source-order rules, so a
+/// name used by a function-local annotation stays used as before.
 fn definition_is_unused(
     definition: &PythonVariableDefinition,
     node: Node<'_>,
-    next_definition_start: Option<usize>,
+    variable_frame: usize,
+    comprehension_variable: bool,
+    loop_boundary: Node<'_>,
     uses: &[PythonVariableUse],
 ) -> bool {
     let rhs = definition_rhs(node);
-    let back_edge_regions = loop_back_edge_regions(node);
+    let back_edge_regions = loop_back_edge_regions(node, loop_boundary);
+    let any_read_observes = comprehension_variable || definition.frame != variable_frame;
     !uses.iter().any(|usage| {
         usage.access == "read"
-            && ((usage.start_byte >= definition.end_byte
-                && next_definition_start.is_none_or(|next| usage.start_byte < next)
-                && !rhs.is_some_and(|rhs| {
-                    rhs.start_byte() <= usage.start_byte && usage.end_byte <= rhs.end_byte()
-                }))
+            && ((usage.evaluated
+                && (any_read_observes || usage.lazy || usage.frame != definition.frame))
+                || (usage.start_byte >= definition.end_byte
+                    && !rhs.is_some_and(|rhs| {
+                        rhs.start_byte() <= usage.start_byte && usage.end_byte <= rhs.end_byte()
+                    }))
                 || back_edge_regions
                     .iter()
                     .any(|&(start, end)| start <= usage.start_byte && usage.end_byte <= end))
@@ -1685,17 +1799,34 @@ fn definition_is_unused(
 }
 
 /// Byte ranges that the enclosing loops run again after `node` executes: the
-/// condition and body of each `while` and the body of each `for` whose
-/// per-iteration part contains `node`, up to the boundary of `node`'s own
-/// scope. A read anywhere in such a range can observe the value on the next
-/// pass, including a read earlier in the body or in the definition's own
-/// right-hand side, so the definition is live along the loop's back edge.
-fn loop_back_edge_regions(node: Node<'_>) -> Vec<(usize, usize)> {
+/// condition and body of each `while`, the body of each `for` and each
+/// comprehension except its first iterable, where the loop's repeated part
+/// contains `node`. The walk stops at `boundary`, the scope whose body runs
+/// `node` in the same frame as the variable's own scope: it passes through
+/// inline comprehensions, scope headers and class bodies, but not into a new
+/// call or namespace. A read anywhere in such a range can observe the value on
+/// the next pass, including a read earlier in the body or in the definition's
+/// own right-hand side, so the definition is live along the loop's back edge.
+/// A comprehension's element runs after its clauses, inside the repeated part.
+fn loop_back_edge_regions(node: Node<'_>, boundary: Node<'_>) -> Vec<(usize, usize)> {
     let mut regions = Vec::new();
     let mut current = node;
-    while let Some(parent) = current.parent() {
-        if scope_kind(parent).is_some() {
-            break;
+    while let Some(parent) = current.parent()
+        && parent.id() != boundary.id()
+    {
+        if scope_kind(parent) == Some(LexicalScopeKind::Comprehension) {
+            // Python rejects a walrus in any comprehension iterable, so
+            // `node` is in the repeated part; on a tree that has one anyway,
+            // the repeated part still runs after the first iterable.
+            match comprehension_first_iterable(parent) {
+                Some(first) => {
+                    regions.push((parent.start_byte(), first.start_byte()));
+                    regions.push((first.end_byte(), parent.end_byte()));
+                }
+                None => regions.push((parent.start_byte(), parent.end_byte())),
+            }
+            current = parent;
+            continue;
         }
         let body = parent.child_by_field_name("body");
         let repeated_start = match parent.kind() {
@@ -2132,6 +2263,7 @@ pub(super) fn derive(
         }
     }
 
+    let frames = ExecutionFrames::new(&scopes);
     let mut definitions = raw_definitions(&nodes, source, cancellation)?;
     for (ordinal, definition) in definitions.iter_mut().enumerate() {
         if is_cancelled_at_checkpoint(cancellation, ordinal) {
@@ -2319,6 +2451,7 @@ pub(super) fn derive(
                     )
                 })
                 .flatten(),
+            frame: frames.of(definition.node, &scopes, &scope_by_node),
         });
         group_of_definition_node.insert(definition.node.id(), index);
         definition_nodes.insert(
@@ -2368,6 +2501,12 @@ pub(super) fn derive(
             nested_scope: is_closure_access(raw_scope, scope, &scopes, is_global),
             statement_container: location.map(|(container, _)| container),
             statement: location.map(|(_, statement)| statement),
+            frame: frames.of(node, &scopes, &scope_by_node),
+            lazy: in_lazy_annotation(node),
+            evaluated: !brokk_bifrost_python::syntax::python_node_is_in_annotation(node)
+                || brokk_bifrost_python::syntax::python_node_is_in_evaluated_annotation(
+                    node, false,
+                ),
         });
     }
 
@@ -2387,6 +2526,9 @@ pub(super) fn derive(
             definition.is_global,
         );
         let location = statement_location(definition.node);
+        // The walrus scope rule hoists `source_scope` out of comprehensions;
+        // the write still runs in the comprehension's frame.
+        let frame = frames.of(definition.node, &scopes, &scope_by_node);
         if definition.kind == "augmented" {
             variable.uses.push(PythonVariableUse {
                 start_byte: definition.node.start_byte(),
@@ -2396,6 +2538,9 @@ pub(super) fn derive(
                 nested_scope,
                 statement_container: location.map(|(container, _)| container),
                 statement: location.map(|(_, statement)| statement),
+                frame,
+                lazy: false,
+                evaluated: true,
             });
         }
         variable.uses.push(PythonVariableUse {
@@ -2406,6 +2551,9 @@ pub(super) fn derive(
             nested_scope,
             statement_container: location.map(|(container, _)| container),
             statement: location.map(|(_, statement)| statement),
+            frame,
+            lazy: false,
+            evaluated: true,
         });
     }
 
@@ -2449,7 +2597,14 @@ pub(super) fn derive(
                 && definition_is_unused(
                     &variable.definitions[order],
                     node,
-                    next_definition_start,
+                    frames.body[variable.scope],
+                    scopes[variable.scope].kind == LexicalScopeKind::Comprehension,
+                    // A write from another frame stops at that frame's scope.
+                    if variable.definitions[order].frame == frames.body[variable.scope] {
+                        scopes[variable.scope].node
+                    } else {
+                        scopes[variable.definitions[order].frame].node
+                    },
                     &variable.uses,
                 );
             let definition = &mut variable.definitions[order];

@@ -449,6 +449,37 @@ pub(crate) enum JavaConversionType {
 pub(crate) const JAVA_EXPRESSION_DEPTH_LIMIT: usize = 8;
 const JAVA_ARRAY_RANK_LIMIT: usize = 32;
 
+/// The doubt a Scala or Kotlin type adds to a proof that typed Java names
+/// through `log`: any peer class matching a consulted name means the Java-only
+/// answer may name the wrong type. `analyzer` must be the workspace analyzer so
+/// the peer analyzers are found (`peer_types::decide` resolves them from it).
+fn peer_doubt(
+    analyzer: &dyn IAnalyzer,
+    log: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
+) -> Option<ConversionUnknown> {
+    let lookup = AnalyzerDefinitionLookup::new(analyzer, Language::Java);
+    match crate::analyzer::jvm::peer_types::decide(log, analyzer, &lookup) {
+        Ok(found) if found.is_empty() => None,
+        Ok(_) => Some(ConversionUnknown::AmbiguousBinding),
+        Err(()) => Some(ConversionUnknown::IncompleteHierarchy),
+    }
+}
+
+/// Run one Java-only typing proof under a request log and fail it closed when
+/// a peer type matches a name the proof consulted. A proof that already failed
+/// keeps its own reason.
+fn peer_checked<T>(
+    analyzer: &dyn IAnalyzer,
+    prove: impl FnOnce(
+        &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
+    ) -> Result<T, ConversionUnknown>,
+) -> Result<T, ConversionUnknown> {
+    let log = crate::analyzer::jvm::peer_types::JavaTypeNameLog::default();
+    log.activate(analyzer);
+    let proved = prove(&log)?;
+    peer_doubt(analyzer, &log).map_or(Ok(proved), Err)
+}
+
 /// Prove the conversion for one Java actual/formal pair.
 ///
 /// The caller supplies the exact expression and formal declaration nodes from
@@ -466,6 +497,33 @@ pub(crate) fn prove_argument(
     formal_file: &ProjectFile,
     formal: Node<'_>,
     formal_source: &str,
+) -> Result<ArgumentTypeConversion, ConversionUnknown> {
+    peer_checked(analyzer, |type_names| {
+        prove_argument_typed(
+            sources,
+            analyzer,
+            file,
+            actual,
+            source,
+            formal_file,
+            formal,
+            formal_source,
+            type_names,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // Same inputs as `prove_argument` plus the request's name log.
+fn prove_argument_typed(
+    sources: &brokk_bifrost_analysis::analyzer::usages::call_conversion::CallConversionContext<'_>,
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    actual: Node<'_>,
+    source: &str,
+    formal_file: &ProjectFile,
+    formal: Node<'_>,
+    formal_source: &str,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> Result<ArgumentTypeConversion, ConversionUnknown> {
     if file.language() != Language::Java || formal_file.language() != Language::Java {
         return Err(ConversionUnknown::UnsupportedLanguage);
@@ -493,7 +551,7 @@ pub(crate) fn prove_argument(
             formal_file,
             element,
             formal_source,
-            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+            type_names,
         )
         .map_err(TypeResolutionFailure::target)?;
         array_java_type(element, rank)
@@ -505,7 +563,7 @@ pub(crate) fn prove_argument(
             formal_file,
             formal,
             formal_source,
-            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+            type_names,
         )?
     };
     // Native selection has certified the implicit array formal. Render its
@@ -533,7 +591,7 @@ pub(crate) fn prove_argument(
         actual,
         source,
         JAVA_EXPRESSION_DEPTH_LIMIT,
-        &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+        type_names,
     )?;
 
     classify_java_conversion_with_hierarchy(java, packs.as_deref(), source_type, target)
@@ -1911,16 +1969,8 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
             actual,
             source,
             formal_type,
-            |java, token, packs, file, actual, source| {
-                resolve_actual_type(
-                    java,
-                    token,
-                    packs,
-                    file,
-                    actual,
-                    source,
-                    &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
-                )
+            |java, token, packs, file, actual, source, type_names| {
+                resolve_actual_type(java, token, packs, file, actual, source, type_names)
             },
         ) {
             ModelArgumentApplicability::Applicable(conversion) => Ok(*conversion),
@@ -2071,6 +2121,33 @@ fn java_model_argument_applicability(
     formal_type: &TypeRef,
     actual_type: JavaActualTyping,
 ) -> ModelArgumentApplicability {
+    let type_names = crate::analyzer::jvm::peer_types::JavaTypeNameLog::default();
+    type_names.activate(analyzer);
+    let answer = java_model_argument_applicability_typed(
+        analyzer,
+        file,
+        actual,
+        source,
+        formal_type,
+        actual_type,
+        &type_names,
+    );
+    // Both a proof and a rejection name a Java type; an unknown names none.
+    if matches!(answer, ModelArgumentApplicability::Unknown(_)) {
+        return answer;
+    }
+    peer_doubt(analyzer, &type_names).map_or(answer, ModelArgumentApplicability::Unknown)
+}
+
+fn java_model_argument_applicability_typed(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    actual: Node<'_>,
+    source: &str,
+    formal_type: &TypeRef,
+    actual_type: JavaActualTyping,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
+) -> ModelArgumentApplicability {
     if file.language() != Language::Java {
         return ModelArgumentApplicability::Unknown(ConversionUnknown::UnsupportedLanguage);
     }
@@ -2084,10 +2161,11 @@ fn java_model_argument_applicability(
     let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
     let scope = AnalyzerQueryScope::with_semantic_model_input(java, packs.model_input().clone());
     let token = scope.token();
-    let source_type = match actual_type(java, token, packs.clone(), file, actual, source) {
-        Ok(source_type) => source_type,
-        Err(reason) => return ModelArgumentApplicability::Unknown(reason),
-    };
+    let source_type =
+        match actual_type(java, token, packs.clone(), file, actual, source, type_names) {
+            Ok(source_type) => source_type,
+            Err(reason) => return ModelArgumentApplicability::Unknown(reason),
+        };
     // An array's only supertypes are Object, Cloneable, Serializable and
     // covariant arrays (JLS 4.10.3), none of them parameterized, so an array
     // never converts to a parameterized formal such as Iterable<T>.
@@ -2106,7 +2184,7 @@ fn java_model_argument_applicability(
             .parent()
             .and_then(|arguments| arguments.parent())
             .map(|call| (call, source)),
-        &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
+        type_names,
     ) {
         Ok(target) => target,
         Err(reason) => return ModelArgumentApplicability::Unknown(reason),
@@ -2121,6 +2199,7 @@ type JavaActualTyping = fn(
     &ProjectFile,
     Node<'_>,
     &str,
+    &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> Result<JavaConversionType, ConversionUnknown>;
 
 /// The static type of one actual for overload selection, which needs only
@@ -2137,18 +2216,11 @@ fn resolve_selection_actual_type(
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
+    type_names: &crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 ) -> Result<JavaConversionType, ConversionUnknown> {
     let expression = unwrap_parenthesized_expression(actual);
     if expression.kind() != "cast_expression" || expression.has_error() {
-        return resolve_actual_type(
-            java,
-            token,
-            packs,
-            file,
-            actual,
-            source,
-            &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
-        );
+        return resolve_actual_type(java, token, packs, file, actual, source, type_names);
     }
     let mut cursor = expression.walk();
     let mut types = expression.children_by_field_name("type", &mut cursor);
@@ -2159,16 +2231,8 @@ fn resolve_selection_actual_type(
     if dimensions > JAVA_ARRAY_RANK_LIMIT {
         return Err(ConversionUnknown::BudgetExhausted);
     }
-    let element = resolve_type_node(
-        java,
-        token,
-        packs,
-        file,
-        element,
-        source,
-        &crate::analyzer::jvm::peer_types::JavaTypeNameLog::disabled(),
-    )
-    .map_err(TypeResolutionFailure::source)?;
+    let element = resolve_type_node(java, token, packs, file, element, source, type_names)
+        .map_err(TypeResolutionFailure::source)?;
     Ok(array_java_type(element, dimensions))
 }
 

@@ -6,6 +6,9 @@
 //! additionally reports unsupported inputs and analysis failures explicitly.
 
 use crate::code_quality::ReportLines;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use crate::code_quality::append_ambiguous_path_notes;
 
@@ -108,7 +111,13 @@ pub struct ReportExceptionHandlingSmellsResult {
     pub incomplete_reason: Option<crate::searchtools::summaries::SummaryIncompleteReason>,
 }
 
-crate::code_quality::impl_read_completed_report!(ReportExceptionHandlingSmellsResult);
+crate::code_quality::impl_read_completed_report!(
+    ReportExceptionHandlingSmellsResult,
+    truncated,
+    ambiguous_paths,
+    unsupported_files,
+    failed_files
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExceptionAnalysisNote {
@@ -199,7 +208,11 @@ fn exception_handling_smells_report(
     let mut analyzed_files = 0_usize;
     let mut unsupported_files = Vec::new();
     let mut failed_files = Vec::new();
+    let cancellation = current_query_cancellation();
     for file in &resolved.files {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         match analyzer.find_exception_handling_smells(file, weights) {
             ExceptionHandlingAnalysis::Analyzed(file_findings) => {
                 analyzed_files += 1;

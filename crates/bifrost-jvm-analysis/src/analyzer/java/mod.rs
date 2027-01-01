@@ -975,6 +975,15 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for JavaFileClassIndexE
     }
 }
 
+use brokk_bifrost_core::retention_budget::BudgetedValue;
+use brokk_bifrost_jvm::java::graph_support::JavaLocalClassIndex;
+
+brokk_bifrost_core::domain_memo_set! {
+    struct JavaLocalClassIndexMemo {
+        by_file: brokk_bifrost_core::domain_memo::ReplayingRegion<ProjectFile, JavaLocalClassIndex>,
+    }
+}
+
 impl JavaSource for JavaAnalyzer {
     fn provider_not_prepared(&self) -> bool {
         brokk_bifrost_analysis::analyzer::i_analyzer::provider_stop_recorded()
@@ -1015,6 +1024,47 @@ impl JavaSource for JavaAnalyzer {
     ) -> Option<Arc<brokk_bifrost_jvm::java::source_facts::JavaFileSourceFacts>> {
         self.inner
             .canonical_java_source_facts(file, &self.memo_caches.source_facts)
+    }
+
+    fn java_local_class_index(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<BudgetedValue<JavaLocalClassIndex>> {
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        let ensure_active = || {
+            if cancellation.is_cancelled() {
+                self.inner.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                return None;
+            }
+            Some(())
+        };
+        ensure_active()?;
+        // Preserve the same canonical reads and stops on hits as on misses.
+        let mounted = self.declaration_source_facts(token, file);
+        ensure_active()?;
+        let mounted = mounted?;
+        let build = || JavaLocalClassIndex::build(&mounted);
+        let index = match self
+            .inner
+            .active_query_request_memo::<JavaLocalClassIndexMemo>()
+        {
+            Some(memo) => memo
+                .by_file
+                .get_or_try_build(
+                    file,
+                    &cancellation,
+                    || Ok::<_, std::convert::Infallible>(build()),
+                    |_| {},
+                )
+                .expect("local class projection is infallible"),
+            None => Some(BudgetedValue::request_only(build())),
+        };
+        // A cancelled wait must be recorded before propagating a missing index.
+        ensure_active()?;
+        index
     }
 
     fn all_files(&self) -> Vec<ProjectFile> {
@@ -3916,7 +3966,7 @@ impl LanguageEdgePass for JavaEdgePass {
     fn edge_sites(&self, ctx: &EdgeSiteScanCtx<'_>) -> Option<LanguageEdgeSites> {
         brokk_bifrost_analysis::analyzer::languages::resolved_fqn_edge_sites(
             ctx,
-            build_rooted_java_usage_edges(ctx.analyzer, ctx.fqns, ctx.keep_file),
+            build_rooted_java_usage_edges(ctx.analyzer, ctx.cancellation, ctx.fqns, ctx.keep_file),
         )
     }
 

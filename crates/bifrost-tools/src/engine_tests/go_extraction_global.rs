@@ -2635,7 +2635,7 @@ mod go_extraction_tests_global {
             let conn = operation.ready.inventory.connection();
             assert_eq!(
                 operation
-                    .go_hierarchy_selection_coverage(context, "go")
+                    .go_hierarchy_selection_coverage(context, "go", &cancellation)
                     .unwrap(),
                 GoHierarchySelectionCoverage::Workspace
             );
@@ -2792,7 +2792,7 @@ mod go_extraction_tests_global {
             .unwrap();
             assert_eq!(
                 operation
-                    .go_hierarchy_selection_coverage(context, "go")
+                    .go_hierarchy_selection_coverage(context, "go", &cancellation)
                     .unwrap(),
                 GoHierarchySelectionCoverage::Partial
             );
@@ -3110,6 +3110,95 @@ mod go_extraction_tests_global {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             SemanticId::local(ordinal, key)
+        }
+
+        #[test]
+        #[hardwon(
+            "#22564: a package alias or literal owner masked a function-local alias, so hierarchy for I was complete without D"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test-only context publication"
+        )]
+        fn go_local_alias_opens_hierarchy_even_with_matching_package_alias() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for (declarations, local) in [
+                (
+                    "type B = W; func f() { type A = W; type D struct{ A }; var _ I = D{} }",
+                    true,
+                ),
+                (
+                    "type B = W; func f() { type A = W; type D A; var _ I = D{} }",
+                    true,
+                ),
+                (
+                    "type E struct{ W }; func f(){ type A = struct{ W }; type D A; var _ I = D{} }",
+                    true,
+                ),
+                (
+                    "type J interface{ I }; func f(){ type A = interface{ I }; type D struct{ A }; var _ I = D{} }",
+                    true,
+                ),
+                ("type A = W; type D struct{ A }; var _ I = D{}", false),
+                ("type B = W; type D struct{ B }; var _ I = D{}", false),
+            ] {
+                let source = format!(
+                    "package provider; type I interface{{ Run() }}; type T struct{{}}; func (T) Run() {{}}; type W struct{{ T }}; {declarations}"
+                );
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancel = CancellationToken::new();
+                let operation = fixture.open_ready(&cancel);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancel,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+                assert!(
+                    answer.edges.contains(&wrapper),
+                    "{declarations}: {answer:?}"
+                );
+                if local {
+                    assert!(!answer.is_complete(), "{declarations}: {answer:?}");
+                    assert!(
+                        answer
+                            .open_reasons
+                            .contains(&"local type alias coverage is incomplete"),
+                        "{declarations}: {answer:?}"
+                    );
+                } else {
+                    let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+                    assert!(
+                        answer.is_complete() && answer.edges.contains(&derived),
+                        "{answer:?}"
+                    );
+                }
+            }
         }
 
         #[test]
@@ -9474,9 +9563,14 @@ type aliasPointerMixed struct { *MixedAlias }
         }
 
         #[test]
-        #[hardwon("#19921: analyzed Go alias summary scanned every occurrence arena")]
+        #[hardwon(
+            "#19921+#20433: Go alias summaries scanned unrelated arenas and chose target namespaces by planner order"
+        )]
         #[expect(clippy::disallowed_methods, reason = "#12820: diagnostic planner test")]
         fn go_alias_registered_plans_bound_arena_work() {
+            use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionLookupSemanticRecipe;
+            use brokk_bifrost_core::analyzer::Language;
+            use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
             use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
             use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
             use rusqlite::{StatementStatus, params};
@@ -9689,14 +9783,20 @@ type aliasPointerMixed struct { *MixedAlias }
                     .unwrap()
                     .collect::<rusqlite::Result<_>>()
                     .unwrap();
+                let mut targets = Vec::new();
                 for package in packages {
-                    let read = |sql: &str| {
+                    let mut read = |sql: &str| {
                         let mut statement = conn.prepare(sql).unwrap();
                         let columns = statement.column_count();
                         let mut rows: Vec<String> = statement
                             .query_map(
                                 params![context, package, "go", snapshot.generation.get(), epoch],
                                 |row| {
+                                    if sql == summary
+                                        && let Some(digest) = row.get::<_, Option<[u8; 32]>>(5)?
+                                    {
+                                        targets.push((row.get::<_, String>(2)?, digest));
+                                    }
                                     let values = (0..columns)
                                         .map(|i| row.get::<_, rusqlite::types::Value>(i))
                                         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -9726,6 +9826,26 @@ type aliasPointerMixed struct { *MixedAlias }
                         "{state}: package {package}"
                     );
                 }
+                // The consumer aliases provider.Item and then Alias. The provider
+                // also aliases its own Item. Only type lookup paths may survive.
+                let target = |name| {
+                    ResolutionLookupSemanticRecipe::new(
+                        Language::Go,
+                        ResolutionNamespace::Type,
+                        name,
+                    )
+                    .name_digest()
+                };
+                targets.sort_unstable();
+                assert_eq!(
+                    targets,
+                    [
+                        ("Alias".to_owned(), target("Item")),
+                        ("Alias".to_owned(), target("Item")),
+                        ("Local".to_owned(), target("Alias")),
+                    ],
+                    "{state}"
+                );
                 for blob in [populated, empty] {
                     let mut stmt = conn.prepare(&seed).unwrap();
                     let rows = stmt

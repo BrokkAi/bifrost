@@ -6770,6 +6770,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 if let Some(error) = stop {
                     return Err(error);
                 }
+                let mut completion = entry;
                 for binding in bindings.expect("import binding scan completed") {
                     if self
                         .module_variable_declaration_location(builder, entry, binding.declaration)?
@@ -6782,6 +6783,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             SemanticCapability::StaticMemory,
                             SemanticGapKind::Unsupported,
                             "import binding to a module variable is not lowered",
+                        )?;
+                    } else {
+                        completion = self.establish_declaration_binding(
+                            builder,
+                            completion,
+                            binding.declaration,
                         )?;
                     }
                 }
@@ -6801,7 +6808,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unsupported,
                     "module loading and import failures are not lowered",
                 )?;
-                self.session.add_target_edge(builder, entry, next)
+                self.session.add_target_edge(builder, completion, next)
             }
             "type_alias_statement" => {
                 let mut stop = None;
@@ -6818,6 +6825,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 if let Some(error) = stop {
                     return Err(error);
                 }
+                let mut completion = entry;
                 for binding in bindings.expect("type alias binding scan completed") {
                     if self
                         .module_variable_location(builder, entry, binding.declaration)?
@@ -6831,6 +6839,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             SemanticGapKind::Unsupported,
                             "type alias rebinding of a module variable is not lowered",
                         )?;
+                    } else {
+                        completion = self.establish_declaration_binding(
+                            builder,
+                            completion,
+                            binding.declaration,
+                        )?;
                     }
                 }
                 self.session.record_gap(
@@ -6841,7 +6855,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     SemanticGapKind::Unsupported,
                     "type-alias evaluation and lazy type-parameter behavior are not lowered",
                 )?;
-                self.session.add_target_edge(builder, entry, next)
+                self.session.add_target_edge(builder, completion, next)
             }
             "pass_statement" | "global_statement" | "nonlocal_statement" => {
                 self.session.add_target_edge(builder, entry, next)
@@ -6931,6 +6945,39 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    /// Establish the local binding a `def`, `class`, `import` or `type`
+    /// statement writes, on a binder-mapped point after `previous`. The bound
+    /// object is not modeled, so the binding receives a fresh opaque value.
+    /// Global and nonlocal names are not locals of this procedure, and module
+    /// variables keep their StaticMemory gap at the caller; both leave
+    /// `previous` as the completion.
+    fn establish_declaration_binding(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        previous: ProgramPointId,
+        declaration: Node<'tree>,
+    ) -> Result<ProgramPointId, PythonLoweringError> {
+        // Module and class names fall back to globals and builtins before
+        // their first write, so only fast function slots are established.
+        let name = self.procedure_node_name(declaration);
+        if !is_function_scope(self.callable) || self.redirected_names.contains(name.as_ref()) {
+            return Ok(previous);
+        }
+        let Some((target, kind)) = self.scoped_binding_value(builder, declaration, &name)? else {
+            return Ok(previous);
+        };
+        let point = self
+            .session
+            .add_node_point(builder, declaration, Vec::new())?;
+        self.session
+            .add_target_edge(builder, previous, EdgeTarget::normal(point))?;
+        let value =
+            self.unknown_target_value(builder, declaration, "python.unknown_declaration")?;
+        self.session
+            .append_assignment_value_flow(builder, point, kind, value, target)?;
+        Ok(point)
+    }
+
     fn definition_statement(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -6946,19 +6993,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             Some(node)
         };
+        let mut local_binder = None;
         if let Some(name) = definition.and_then(|definition| definition.child_by_field_name("name"))
-            && self
+        {
+            if self
                 .module_variable_declaration_location(builder, entry, name)?
                 .is_some()
-        {
-            self.session.record_gap(
-                builder,
-                entry,
-                SemanticGapSubject::Point,
-                SemanticCapability::StaticMemory,
-                SemanticGapKind::Unsupported,
-                "definition binding to a module variable is not lowered",
-            )?;
+            {
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::StaticMemory,
+                    SemanticGapKind::Unsupported,
+                    "definition binding to a module variable is not lowered",
+                )?;
+            } else {
+                local_binder = Some(name);
+            }
         }
         if definition_has_runtime_evaluation(node, defines_class) {
             if self.callable.kind() != "module" {
@@ -6998,7 +7050,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "class-body execution, namespace preparation, and metaclass construction are not lowered",
             )?;
         }
-        self.session.add_target_edge(builder, entry, next)
+        let completion = match local_binder {
+            Some(name) => self.establish_declaration_binding(builder, entry, name)?,
+            None => entry,
+        };
+        self.session.add_target_edge(builder, completion, next)
     }
 
     /// Copy only the selected operand after it completes normally. Exceptional
@@ -11752,12 +11808,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // receiver is still evaluated before every actual argument.
             evaluations.push(receiver_node.expect("certified list call has a receiver"));
         } else if function.kind() != "identifier"
-            || (ambiguous_target
-                && self.local_lambda_targets.is_some()
-                && node_text(self.prepared.source(), function).is_some_and(|name| {
-                    self.bindings.name_resolution_at(name, function)
-                        == PythonLexicalNameResolution::Local
-                }))
+            || if is_function_scope(self.callable) {
+                // A bare callee bound in this function is read like any other
+                // occurrence of its binding before the arguments are evaluated.
+                self.scoped_binding_value(builder, function, "")?.is_some()
+            } else {
+                // Module and class lookups fall back to globals and builtins
+                // before the first write, so only a local lambda is read.
+                ambiguous_target
+                    && self.local_lambda_targets.is_some()
+                    && node_text(self.prepared.source(), function).is_some_and(|name| {
+                        self.bindings.name_resolution_at(name, function)
+                            == PythonLexicalNameResolution::Local
+                    })
+            }
         {
             evaluations.push(function);
         }

@@ -19,7 +19,7 @@ use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector
 use brokk_bifrost_core::analyzer::structural::recovered_words::attach_recovered_words;
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
-use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
+use brokk_bifrost_core::analyzer::tree_walk::{OWNER_SCOPE_MARKER, first_named_child_of_kind};
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, TreeWalkAction, WalkControl, walk_named_tree_preorder,
 };
@@ -672,7 +672,7 @@ fn visit_callable<'tree>(
                     .unwrap_or_default(),
             )
             .with_callable_native(modifiers.is_native)
-            .with_declaration_only(modifiers.is_native)
+            .with_declaration_only(node.child_by_field_name("body").is_none())
             .with_callable_override_modifier(override_modifier)
             .with_dispatch_extensibility(java_callable_dispatch_extensibility(
                 node, modifiers, properties,
@@ -1245,10 +1245,29 @@ pub fn java_field_access_is_selector_object(node: Node<'_>) -> bool {
 pub enum JavaScopeDeclaration<'tree> {
     /// A direct child of a method, constructor, or compact-constructor parameter list.
     MethodParameter(Node<'tree>),
-    /// The parameter declared by a catch clause.
+    /// The parameter a catch clause declares, reported for the clause's body
+    /// block.
     CatchParameter(Node<'tree>),
     /// The binding name declared by an enhanced-for statement.
     EnhancedForName(Node<'tree>),
+}
+
+/// The written type of a typed binding declaration: its `type` field, or the
+/// one alternative of a catch parameter's `catch_type`, since the grammar
+/// gives `catch_formal_parameter` no `type` field. A multi-catch name still
+/// shadows outer names, but no one alternative is its type, so it stays
+/// unknown until the union's join is modeled.
+pub fn java_declared_binding_type(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "catch_formal_parameter" {
+        return node.child_by_field_name("type");
+    }
+    let types = first_named_child_of_kind(node, "catch_type")?;
+    let mut cursor = types.walk();
+    let mut alternatives = types
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra());
+    let ty = alternatives.next()?;
+    (alternatives.next().is_none() && !node.has_error()).then_some(ty)
 }
 
 /// The method, catch, or enhanced-for bindings introduced by `node`.
@@ -1264,8 +1283,14 @@ pub fn java_scope_declarations<'tree>(node: Node<'tree>) -> Vec<JavaScopeDeclara
                 .map(JavaScopeDeclaration::MethodParameter)
                 .collect()
         }
-        "catch_clause" => node
-            .child_by_field_name("parameter")
+        // A catch parameter is in scope in the catch body only (JLS 6.3), not
+        // in its own annotations, so the body block declares it.
+        "block" => node
+            .parent()
+            .filter(|clause| {
+                clause.kind() == "catch_clause" && clause.child_by_field_name("body") == Some(node)
+            })
+            .and_then(|clause| first_named_child_of_kind(clause, "catch_formal_parameter"))
             .map(JavaScopeDeclaration::CatchParameter)
             .into_iter()
             .collect(),
@@ -1276,6 +1301,122 @@ pub fn java_scope_declarations<'tree>(node: Node<'tree>) -> Vec<JavaScopeDeclara
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether a node is the body of a Java type declaration, and so the scope its
+/// members are declared in.
+///
+/// tree-sitter-java gives each declaration form its own body node. Treating
+/// only `class_body` as a member scope left an enum's, an interface's and an
+/// annotation's fields declared in whatever scope happened to be open around
+/// them, which is what hid a bare implicit-this read of an enum-body field:
+/// the field's own declaration counted as a shadowing local (#2156).
+pub fn is_java_type_body(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_body" | "enum_body" | "interface_body" | "annotation_type_body"
+    )
+}
+
+/// Whether a node opens a scope for the variable bindings the Java usage-graph
+/// walkers seed: a type body, a callable, a block, or a statement that declares
+/// a name for part of itself.
+///
+/// `switch_block` is listed because a local variable declared in a switch block
+/// statement group is in scope for the rest of the switch block, later groups
+/// included, and not after it (JLS 6.3). A local class is scoped to its group
+/// instead; these walkers seed no local types.
+pub fn is_java_variable_scope_node(kind: &str) -> bool {
+    is_java_type_body(kind)
+        || matches!(
+            kind,
+            "method_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
+                | "block"
+                | "lambda_expression"
+                | "catch_clause"
+                | "enhanced_for_statement"
+                | "for_statement"
+                | "switch_block"
+        )
+}
+
+/// The header `formal_parameter` components of the record whose body `node` is.
+///
+/// A record component is a field of the record and a parameter of its
+/// canonical constructor, so its name is in scope in the record body only
+/// (JLS 8.10.1, 6.3). The header's `formal_parameter` nodes sit outside that
+/// body, which is why walkers seed them here and skip them inline
+/// ([`is_java_record_component`]).
+pub fn java_record_body_parameters<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    if node.kind() != "class_body" {
+        return Vec::new();
+    }
+    let Some(record) = node
+        .parent()
+        .filter(|parent| parent.kind() == "record_declaration")
+    else {
+        return Vec::new();
+    };
+    let Some(parameters) = record.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = parameters.walk();
+    parameters
+        .named_children(&mut cursor)
+        .filter(|parameter| parameter.kind() == "formal_parameter")
+        .collect()
+}
+
+/// Whether a `formal_parameter` is a record header component.
+pub fn is_java_record_component(node: Node<'_>) -> bool {
+    node.kind() == "formal_parameter"
+        && node
+            .parent()
+            .and_then(|parameters| parameters.parent())
+            .is_some_and(|owner| owner.kind() == "record_declaration")
+}
+
+/// The enhanced `for` whose contained statement is `node`.
+///
+/// The loop variable's scope is that statement only (JLS 6.3, 14.14.2), so it
+/// does not cover the iterable expression: in `for (C C : C.values())` the `C`
+/// of `C.values()` still names the type. Walkers declare the variable when
+/// they reach the statement.
+pub fn java_enhanced_for_of_body<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    let statement = node
+        .parent()
+        .filter(|parent| parent.kind() == "enhanced_for_statement")?;
+    (statement.child_by_field_name("body") == Some(node)).then_some(statement)
+}
+
+/// The declared type of an enhanced-for variable, when it is the type of the
+/// variable's value.
+///
+/// `var` names no type, an array variable (`T[] x` or `T x[]`) does not have
+/// `T`'s members, and a type parameter in scope is not the class it may be
+/// spelled like. Each of those leaves the variable an untyped shadow.
+pub fn java_enhanced_for_value_type<'tree>(
+    statement: Node<'tree>,
+    source: &str,
+) -> Option<Node<'tree>> {
+    if statement.child_by_field_name("dimensions").is_some() {
+        return None;
+    }
+    let ty = statement.child_by_field_name("type")?;
+    if ty.kind() == "array_type" {
+        return None;
+    }
+    if ty.kind() == "type_identifier" {
+        let name = ty.utf8_text(source.as_bytes()).ok()?;
+        if name == "var"
+            || crate::java::graph_support::java_type_parameter_in_scope(ty, source, name).is_some()
+        {
+            return None;
+        }
+    }
+    Some(ty)
 }
 
 pub fn is_declaration_parent(kind: &str) -> bool {
@@ -1792,10 +1933,11 @@ fn java_type_constructor_shape(node: Node<'_>) -> Option<JavaTypeConstructorShap
 pub fn spread_parameter_type_node(parameter: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = parameter.walk();
     parameter.named_children(&mut cursor).find(|child| {
-        !matches!(
-            child.kind(),
-            "variable_declarator" | "modifiers" | "annotation" | "marker_annotation"
-        )
+        !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind())
+            && !matches!(
+                child.kind(),
+                "variable_declarator" | "modifiers" | "annotation" | "marker_annotation"
+            )
     })
 }
 

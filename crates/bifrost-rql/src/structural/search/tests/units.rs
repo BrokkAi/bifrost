@@ -2628,7 +2628,7 @@ fn go_warm_supertypes_unit_rejects_an_unread_interface_edit() {
             "package repro\ntype Other interface { Missing() }\n",
         )
         .build();
-    let base = project.workspace_analyzer(AnalyzerConfig::default());
+    let base = project.certified_workspace_analyzer(AnalyzerConfig::default());
     let query = CodeQuery::from_json(&json!({
         "schema_version": 1,
         "match": { "kind": "class", "name": { "regex": "Target$" } },
@@ -2703,7 +2703,7 @@ fn go_warm_supertypes_unit_rejects_an_unread_interface_edit() {
         .file("other.go")
         .write("package repro\ntype Other interface { Ping() }\n")
         .expect("edit unread interface");
-    let head = project.workspace_analyzer(AnalyzerConfig::default());
+    let head = project.certified_workspace_analyzer(AnalyzerConfig::default());
     let changed = ChangedFacts::between(&base, &head);
     assert!(changed.is_complete(), "{:?}", changed.incompleteness());
     assert_eq!(changed.changed_path_count(), 1);

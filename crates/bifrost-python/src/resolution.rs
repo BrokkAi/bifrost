@@ -7,7 +7,7 @@ use crate::bindings::{
 };
 use crate::syntax::{
     python_is_identifier, python_keyword_argument_label, python_node_is_in_annotation,
-    python_parameter_node,
+    python_node_is_in_evaluated_annotation_call, python_parameter_node,
 };
 use brokk_bifrost_core::analyzer::CodeUnit;
 use brokk_bifrost_core::analyzer::model::DeclarationKind;
@@ -824,6 +824,7 @@ pub(super) fn produce<'source, 'unit>(
             directory: brokk_bifrost_core::path_utils::workspace_relative_slash_path(&directory),
         })
         .collect();
+    let future_annotations = future_annotations_enabled(&nodes, source);
     for node in nodes.iter().copied() {
         let scope = node_scopes[&node.id()];
         match node.kind() {
@@ -918,7 +919,13 @@ pub(super) fn produce<'source, 'unit>(
                 }
                 // Typed syntax owns generic arguments and formal bounds. Its
                 // producer emits their references without extra runtime sites.
-                if find_ancestor(node, |ancestor| ancestor.kind() == "type_parameter").is_some() {
+                // A call in an evaluated annotation is an ordinary runtime
+                // expression, including in a generic argument.
+                let runtime_annotation_call =
+                    python_node_is_in_evaluated_annotation_call(node, future_annotations);
+                if !runtime_annotation_call
+                    && find_ancestor(node, |ancestor| ancestor.kind() == "type_parameter").is_some()
+                {
                     continue;
                 }
                 let implicit_class_cell = &source[node.byte_range()] == "__class__"
@@ -934,7 +941,9 @@ pub(super) fn produce<'source, 'unit>(
                     .is_some_and(|id| {
                         p.facts.scopes[id.index()].kind == ResolutionScopeKind::TypeBody
                     });
-                if python_node_is_in_annotation(node) || implicit_class_cell {
+                if (python_node_is_in_annotation(node) && !runtime_annotation_call)
+                    || implicit_class_cell
+                {
                     let site = p.site(node, scope, ResolutionSiteKind::UnsupportedExpression);
                     p.facts
                         .add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
@@ -1025,6 +1034,7 @@ pub(super) fn produce<'source, 'unit>(
     temporal::finish(
         &mut p,
         &scopes,
+        &nodes,
         future_annotations_enabled(&nodes, source),
         &generic_annotation_scopes,
         &generic_runtime_scopes,
@@ -1187,25 +1197,37 @@ fn invalid_walrus(mut expression: Node<'_>, name: &str, source: &str) -> bool {
             "function_definition" | "lambda" | "module" => return false,
             _ => {
                 in_comprehension = true;
-                for clause in
-                    named_children_iter(ancestor).filter(|node| node.kind() == "for_in_clause")
-                {
-                    if let Some(target) = clause.child_by_field_name("left") {
-                        let mut conflict = false;
-                        collect_binding_targets(target, source, &mut || true, |_, token| {
-                            conflict |= python_semantic_name(token, source) == name;
-                        })
-                        .expect("unbounded comprehension target inventory");
-                        if conflict {
-                            return true;
-                        }
-                    }
+                let mut conflict = false;
+                visit_comprehension_iteration_targets(ancestor, source, |target| {
+                    conflict |= target == name;
+                });
+                if conflict {
+                    return true;
                 }
             }
         }
         expression = ancestor;
     }
     false
+}
+
+/// Visit the compiler spelling of every iteration target the `for` clauses
+/// of `comprehension` bind, which PEP 572 forbids a walrus inside it to
+/// rebind.
+pub(crate) fn visit_comprehension_iteration_targets(
+    comprehension: Node<'_>,
+    source: &str,
+    mut visit: impl FnMut(&str),
+) {
+    for target in named_children_iter(comprehension)
+        .filter(|node| node.kind() == "for_in_clause")
+        .filter_map(|clause| clause.child_by_field_name("left"))
+    {
+        collect_binding_targets(target, source, &mut || true, |_, token| {
+            visit(&python_semantic_name(token, source));
+        })
+        .expect("unbounded comprehension target inventory");
+    }
 }
 
 #[cfg(test)]

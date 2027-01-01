@@ -98,6 +98,31 @@ fn native_go_rename(
     if cancellation.is_cancelled() {
         return Err(failure("cancelled", "native Go rename was cancelled"));
     }
+    // Go calls a package-level init, and main in package main, without a call
+    // site. A main in a test file is an ordinary function: the test harness
+    // generates its own main package. An init in a test file still runs.
+    let entry_point_name = match target.identifier() {
+        "init" => true,
+        // Only package main can hold the entry point; the role applies Go's
+        // case-sensitive _test.go rule.
+        "main" => {
+            brokk_bifrost_go::packages::source_inventory_role(target.source(), "main") == "go"
+        }
+        _ => false,
+    };
+    if target.is_function()
+        && !target.owner_is_type_scope()
+        && entry_point_name
+        && crate::analyzer::go::go_implicit_entry_point(go, target) != Some(false)
+    {
+        return Err(failure(
+            "capture_or_rebinding",
+            format!(
+                "Go rename cannot rename the package entry point `{}` because Go calls it without a call site",
+                target.identifier()
+            ),
+        ));
+    }
     let snapshots = go.inner.selected_workspace_snapshots();
     let (Some(snapshot), Some(profile)) = (
         snapshots.get("go"),
@@ -105,6 +130,9 @@ fn native_go_rename(
             target.source(),
         )),
     ) else {
+        if cancellation.is_cancelled() {
+            return Err(failure("cancelled", "native Go rename was cancelled"));
+        }
         return Err(failure(
             "stale_context",
             "selected Go package/import context is unavailable",
@@ -116,6 +144,9 @@ fn native_go_rename(
         .selected_go_context(snapshot, &profile)
         .map_err(|error| failure("incomplete_analysis", error.to_string()))?
         .ok_or_else(|| {
+            if cancellation.is_cancelled() {
+                return failure("cancelled", "native Go rename was cancelled");
+            }
             failure(
                 "stale_context",
                 "selected Go package/import context is unavailable",

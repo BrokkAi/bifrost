@@ -1446,7 +1446,18 @@ reusable-summary contract even when an exceptional exit writes a heap or
 capture location.
 Effects represent allocation, calls to another summary in the same pack,
 escapes, unknown calls, unknown-call boundaries, explicitly ambiguous call
-sets, and sanitizers that remove named taint labels on a declared transfer. Inputs must exist on the target, outputs must reference a location of the
+sets, and sanitizers that remove named taint labels on a declared transfer.
+An `escape` means the input leaves the analyzed program to a terminal
+consumer, such as a file, socket, log or child process. Heap analysis uses it
+to close the call's gap for that value, and taint treats it as inert. A
+`complete` summary must declare a transfer for every route by which the value
+comes back into the program (receiver, another argument or return value), and
+a procedure that runs caller-supplied code with the value must be `partial`.
+Known limitation: the released logging summaries treat handler dispatch as
+terminal rather than invoking caller-supplied callbacks, so an application
+handler that forwards a record to a sink is not modeled here. Following such
+handlers belongs to general callback composition.
+Inputs must exist on the target, outputs must reference a location of the
 right kind, call targets must exist, and all collections have fixed validation
 budgets. Duplicate targets and duplicate IDs are rejected across shards.
 

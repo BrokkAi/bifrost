@@ -43,3 +43,15 @@
 22796-python-implicit-class-receivers
 # #22981: calls through renamed imports of getattr, setattr, delattr and patch add member operations.
 22981-python-aliased-member-ops
+# #23265: in-place and aliased dataclass(...) calls add member operations.
+23265-python-inplace-dataclass-ops
+# #22941: calls inside eagerly evaluated annotations are produced as value expressions.
+22941-python-eager-annotation-calls
+# #23399: reads and assignment expressions in eagerly evaluated annotations follow CPython evaluation order (after the assignment store and def defaults).
+23399-python-eager-annotation-temporal-order
+# #23400: strings in annotation calls are runtime values, and non-call escapes in eagerly evaluated annotations add member operations.
+23400-python-eager-annotation-strings-escapes
+# #22826: dynamic hasattr and walrus reads can expose inherited members.
+22826-python-reflective-walrus-hasattr
+# #18508: deferred Python annotation references exclude value-position strings.
+18508-python-annotation-string-position

@@ -63,7 +63,7 @@ fn report_for_occurrence(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    trace_gaps: super::row_relations::TraceReadReporter<'_>,
 ) -> Option<(Arc<OccurrenceRow>, Arc<OverloadSelectionReport>)> {
     let traced = environment_cache.traced_occurrences_for(analyzer, &row.file, cancellation);
     let Some(traced) = traced else {
@@ -75,8 +75,11 @@ fn report_for_occurrence(
         .iter()
         .find(|other| other.node == row.node && other.role == row.role);
     let occurrence = Arc::new(traced_row.cloned().unwrap_or_else(|| row.clone()));
-    if let Some(trace) = traced_row.and_then(|row| row.candidates.as_ref()) {
-        super::row_relations::report_trace_read_gap(trace, diagnostics);
+    if let Some(trace) = traced_row.and_then(|row| row.candidates.as_ref())
+        && !trace_gaps.record(analyzer, row, trace)
+    {
+        *row_exhausted = true;
+        return None;
     }
     let supported =
         supports_callable_applicability(crate::analyzer::common::language_for_file(&row.file));
@@ -95,7 +98,7 @@ pub(super) fn overload_selection_expansions(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    trace_gaps: super::row_relations::TraceReadReporter<'_>,
 ) -> Vec<PipelineExpansion> {
     let Some((occurrence, report)) = report_for_occurrence(
         analyzer,
@@ -103,7 +106,7 @@ pub(super) fn overload_selection_expansions(
         row,
         cancellation,
         row_exhausted,
-        diagnostics,
+        trace_gaps,
     ) else {
         return Vec::new();
     };
@@ -120,7 +123,7 @@ pub(super) fn callable_applicability_expansions(
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
     producer_unknown: Option<&mut bool>,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    trace_gaps: super::row_relations::TraceReadReporter<'_>,
 ) -> Vec<PipelineExpansion> {
     let Some((occurrence, report)) = report_for_occurrence(
         analyzer,
@@ -128,7 +131,7 @@ pub(super) fn callable_applicability_expansions(
         row,
         cancellation,
         row_exhausted,
-        diagnostics,
+        trace_gaps,
     ) else {
         return Vec::new();
     };

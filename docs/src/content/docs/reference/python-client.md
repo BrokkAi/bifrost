@@ -154,7 +154,7 @@ list per ambiguous edge. Complete answers omit these fields.
 | --- | --- | --- |
 | `scan_usages_by_reference(symbols: list[str], *, include_tests: bool = False, include_same_owner: bool = False, paths: list[str] \| None = None)` | `ScanUsagesResult` | `paths` narrows where usages are searched. `include_same_owner` lists the same-owner sites (`self`/`this` receivers and own-type static calls) that are otherwise only counted in `same_owner_sites`. |
 | `scan_usages_by_location(targets: list[dict[str, Any]], *, include_tests: bool = False, include_same_owner: bool = False, paths: list[str] \| None = None)` | `ScanUsagesResult` | Each target is `{"path": str, "line": int, "column": int (optional), "symbol": str (optional)}`. `include_same_owner` is as for `scan_usages_by_reference`. |
-| `usage_graph(*, include_tests: bool = False, paths: list[str] \| None = None, depth: int = 1)` | `UsageGraphResult` | `depth` below 1 raises `ValueError`. Without `paths`, every declaration is a root. |
+| `usage_graph(*, include_tests: bool = False, paths: list[str] \| None = None, depth: int = 1)` | `UsageGraphResult` | `depth` below 1 raises `ValueError`. Without `paths`, the whole workspace is rooted. Nodes are non-synthetic classes and callables plus Java module descriptors; fields are not graph nodes. |
 | `most_relevant_files(seed_files: list[str], *, limit: int = 20, seed_weights: list[float] \| None = None, recency_half_life: float \| None = <unset>, ranking_mode: MostRelevantFilesRankingMode = MostRelevantFilesRankingMode.CASCADE)` | `MostRelevantFilesResult` | Sends `seed_files` as the tool argument `seed_file_paths`. `recency_half_life` is a Git recency half-life in commits. Omit it for the default of 250 commits. Pass `None` for uniform weighting. |
 
 ### Diff Review
@@ -209,7 +209,7 @@ query_code(
 | --- | --- | --- |
 | `pattern` | `match` | Structural pattern source. |
 | `occurrences`, `scopes`, `bindings`, `generation_sites`, `exports`, `dependency_evidence`, `configuration_facts`, `paths` | same | Root source objects. Each takes the filter fields of its source. The [Code Query reference](/reference/code-query/) lists them. |
-| `correlate`, `require_both` | same | Cross-domain sources. `correlate` pairs code and configuration rows through a registered relation. `require_both` requires both inputs to produce rows, without pairing them. |
+| `correlate`, `require_both` | same | Cross-domain sources. `correlate` pairs code and configuration rows through a registered relation. `require_both` requires a code or dependency-evidence input and a configuration input to both produce rows, without pairing them. |
 | `join` | `join` | Inner or anti join on established CodeUnit identities or typed site values. Its `left` and `right` are complete query plans; see [Keyed Joins](/code-query-json/#keyed-joins). |
 | `union`, `intersect`, `except_` | `union`, `intersect`, `except` | Set sources. Each operand is a complete CodeQuery plan dictionary. |
 | `query_file` | `query_file` | Workspace-relative `.rql` or `.json` file that holds the complete query. It is exclusive: pass no other query argument with it. |

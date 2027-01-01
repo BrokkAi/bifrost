@@ -2097,37 +2097,60 @@ impl RetainedResolutionSelection {
     /// one read snapshot and adopt that snapshot's stamp. The mount fingerprint
     /// does not cover the Rust unit tables staging filled, so the Rust selection
     /// epoch must not have moved either. TEMP DDL, unowned TEMP writes, a
-    /// rollback and a Main schema change still restage.
+    /// rollback and a Main schema change still restage. A cancelled inventory
+    /// read reports cancellation; it is not evidence that the selection moved.
     fn rebaseline_main_drift(
         &mut self,
         conn: &mut Connection,
         snapshots: &WorkspaceSnapshots,
         cancellation: &CancellationToken,
-    ) -> Result<bool> {
+    ) -> Result<MainDriftRebaseline> {
         let current = self.current_stamp(conn)?;
         if current.rolled_back
             || current.main_schema_version != self.stamp.main_schema_version
             || current.temp_schema_version != self.stamp.temp_schema_version
             || current.unowned_changes != self.stamp.unowned_changes
         {
-            return Ok(false);
+            return Ok(MainDriftRebaseline::NotCurrent);
         }
         let tx = conn.transaction()?;
         let rust_epoch = super::rust_selection_epoch(&tx, snapshots)?;
+        #[cfg(test)]
+        BEFORE_MAIN_DRIFT_INVENTORY.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
         let inventory = read_selected_inventory(&tx, cancellation)?;
-        let stamp = self.current_stamp(&tx)?;
-        tx.commit()?;
         match inventory {
             StagedSelection::Ready(inventory)
                 if rust_epoch == self.rust_selection_epoch
                     && inventory.fingerprint == self.ready.fingerprint =>
             {
+                let stamp = self.current_stamp(&tx)?;
+                tx.commit()?;
                 self.stamp = stamp;
-                Ok(true)
+                Ok(MainDriftRebaseline::Rebased)
             }
-            _ => Ok(false),
+            StagedSelection::Cancelled => {
+                tx.commit()?;
+                Ok(MainDriftRebaseline::Cancelled)
+            }
+            StagedSelection::Ready(_)
+            | StagedSelection::Unavailable(_)
+            | StagedSelection::Stale(_) => {
+                tx.commit()?;
+                Ok(MainDriftRebaseline::NotCurrent)
+            }
         }
     }
+}
+
+/// How a retained selection fared against Main-only drift.
+enum MainDriftRebaseline {
+    Rebased,
+    NotCurrent,
+    Cancelled,
 }
 
 /// One full schema-content validation, and the exact read state it was made in.
@@ -6196,8 +6219,11 @@ impl AnalyzerStore {
             RebaselineOk,
             SelectedRowMismatch,
             RebaselineNotCurrent,
+            Cancelled,
         }
         let emit_lookup_reason = |reason: &'static str| {
+            #[cfg(test)]
+            LOOKUP_REASONS.with(|reasons| reasons.borrow_mut().push(reason));
             if crate::profiling::enabled() {
                 crate::profiling::note_with(|| format!("rust_selection.lookup reason={reason}"));
             }
@@ -6216,13 +6242,26 @@ impl AnalyzerStore {
                     if retained.is_current(conn)? {
                         return Ok(RetainedLookupOutcome::Current);
                     }
-                    if retained.rebaseline_main_drift(conn, selected_snapshots, cancellation)? {
-                        Ok(RetainedLookupOutcome::RebaselineOk)
-                    } else {
-                        Ok(RetainedLookupOutcome::RebaselineNotCurrent)
-                    }
+                    Ok(
+                        match retained.rebaseline_main_drift(
+                            conn,
+                            selected_snapshots,
+                            cancellation,
+                        )? {
+                            MainDriftRebaseline::Rebased => RetainedLookupOutcome::RebaselineOk,
+                            MainDriftRebaseline::NotCurrent => {
+                                RetainedLookupOutcome::RebaselineNotCurrent
+                            }
+                            MainDriftRebaseline::Cancelled => RetainedLookupOutcome::Cancelled,
+                        },
+                    )
                 });
                 match outcome {
+                    Ok(RetainedLookupOutcome::Cancelled) => {
+                        schedule_preoperation_selection_cleanup(&mut conn);
+                        emit_lookup_reason("cancelled");
+                        return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+                    }
                     Ok(RetainedLookupOutcome::Current) => Ok((retained, None)),
                     Ok(RetainedLookupOutcome::RebaselineOk) => {
                         Ok((retained, Some("rebaseline_ok")))
@@ -6664,6 +6703,8 @@ const SELECTED_INVENTORY_ACQUISITION_ATTEMPTS: usize = 3;
 #[cfg(test)]
 thread_local! {
     static AFTER_INVENTORY_STAGING: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static BEFORE_MAIN_DRIFT_INVENTORY: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static LOOKUP_REASONS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
 type ValidatedSelectionInput = RetainedResolutionSelectionKey;
@@ -14158,6 +14199,91 @@ pub mod tests {
         let selected = open();
         assert_eq!(take_selection_open_counts_for_test(), (1, 0));
         assert_eq!(selected.pooled_reader_serial(), second_serial);
+    }
+
+    #[test]
+    #[hardwon(
+        "#20972: rebaseline_main_drift turned a cooperatively cancelled inventory read into a restage"
+    )]
+    fn main_drift_rebaseline_keeps_cooperative_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("selected.db");
+        let (mut store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_persistent(&path).unwrap());
+        store.active_readers.capacity = 1;
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let open = |cancellation: &CancellationToken| {
+            store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    cancellation,
+                )
+                .unwrap()
+        };
+        let SelectedResolutionMountInventoryOutcome::Ready(first) = open(&CancellationToken::new())
+        else {
+            panic!("fixture needs selection")
+        };
+        let serial = first.pooled_reader_serial();
+        drop(first);
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE rebaseline_20972_probe(x); INSERT INTO rebaseline_20972_probe VALUES (1);",
+            )
+            .unwrap();
+        // Schema drift restages; this data-only drift must reach the rebaseline.
+        let SelectedResolutionMountInventoryOutcome::Ready(rebased) =
+            open(&CancellationToken::new())
+        else {
+            panic!("fixture needs selection")
+        };
+        drop(rebased);
+        writer
+            .execute_batch("INSERT INTO rebaseline_20972_probe VALUES (2)")
+            .unwrap();
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                BEFORE_MAIN_DRIFT_INVENTORY.with(|hook| *hook.borrow_mut() = None);
+                LOOKUP_REASONS.with(|reasons| reasons.borrow_mut().clear());
+            }
+        }
+        let reset = ResetHook;
+        let cancellation = CancellationToken::new();
+        let hook_cancellation = cancellation.clone();
+        BEFORE_MAIN_DRIFT_INVENTORY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || hook_cancellation.cancel()));
+        });
+        LOOKUP_REASONS.with(|reasons| reasons.borrow_mut().clear());
+        take_selection_read_count_for_test();
+        let outcome = open(&cancellation);
+        assert!(
+            matches!(outcome, SelectedResolutionMountInventoryOutcome::Cancelled),
+            "cancelled rebaseline must report cancellation"
+        );
+        drop(outcome);
+        // The rebaseline read ran, observed cancellation in Rust and did not
+        // fall through to discard and restage.
+        assert_eq!(take_selection_read_count_for_test(), 1);
+        assert_eq!(
+            LOOKUP_REASONS.with(|reasons| reasons.take()),
+            vec!["cancelled"]
+        );
+        assert_eq!(
+            store.idle_resolution_reader_serials_for_test(),
+            vec![serial]
+        );
+        drop(reset);
+        // The scheduled cleanup leaves the pooled reader usable.
+        assert!(matches!(
+            open(&CancellationToken::new()),
+            SelectedResolutionMountInventoryOutcome::Ready(_)
+        ));
     }
 
     #[test]

@@ -497,7 +497,6 @@ impl RelationCoverage {
 
     /// State that this coverage is about one named analysis partition rather
     /// than about the query's own scope.
-    #[cfg(test)]
     pub(crate) fn in_partition(mut self, partition: CoveragePartition) -> Self {
         self.partition = partition;
         self
@@ -738,6 +737,7 @@ pub enum RelationalObligationKind {
     /// itself is not established and neither verdict may be published.
     VerdictRequiresWitnessedRows,
     DeclaredInconclusive,
+    MayProofIncomplete,
 }
 
 impl RelationalObligationKind {
@@ -746,6 +746,28 @@ impl RelationalObligationKind {
             Self::AbsenceRequiresExhaustiveCoverage => "absence-requires-exhaustive-coverage",
             Self::VerdictRequiresWitnessedRows => "verdict-requires-witnessed-rows",
             Self::DeclaredInconclusive => "declared-inconclusive",
+            Self::MayProofIncomplete => "may-proof-incomplete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayObligationCause {
+    UnprovenPass,
+    NoCoherentWitness,
+    ReasonOverflow,
+    UnrepresentableReason,
+}
+
+impl MayObligationCause {
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::UnprovenPass => "the pass depends on optional evidence",
+            Self::NoCoherentWitness => "no coherent violating witness was established",
+            Self::ReasonOverflow => {
+                "the possible verdict has too many distinct reasons to represent"
+            }
+            Self::UnrepresentableReason => "the possible verdict has an unrepresentable reason",
         }
     }
 }
@@ -774,6 +796,7 @@ pub struct RelationalObligation {
     /// only explicit `may` evidence under an `on-unknown` verdict other than
     /// `treat-may-as-finding` (#20974).
     pub withheld_may_evidence: bool,
+    pub(crate) may_cause: Option<MayObligationCause>,
     pub declared_certainty: Option<brokk_bifrost_policy_api::PolicyObligationCertainty>,
 }
 
@@ -795,8 +818,18 @@ impl RelationalObligation {
             partition,
             reasons: canonical_reasons(reasons),
             withheld_may_evidence: false,
+            may_cause: None,
             declared_certainty: None,
         }
+    }
+
+    pub(crate) fn with_may_cause(mut self, cause: MayObligationCause) -> Self {
+        self.may_cause = Some(cause);
+        self
+    }
+
+    pub(crate) fn may_cause_description(&self) -> Option<&'static str> {
+        self.may_cause.map(MayObligationCause::description)
     }
 
     /// Mark that this obligation withheld a verdict backed only by `may`

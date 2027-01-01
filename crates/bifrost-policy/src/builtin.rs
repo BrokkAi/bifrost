@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
 use brokk_bifrost_analysis::analyzer::canonical_hash::is_lower_sha256;
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelProvenance;
-use brokk_bifrost_analysis::workspace_document::{WorkspaceDirectoryEntry, WorkspaceRoot};
+use brokk_bifrost_analysis::workspace_document::WorkspaceRoot;
 use brokk_bifrost_rql_api::structural::identifier_typos::IdentifierTypoTable;
 use serde::{Deserialize, Serialize};
 
@@ -1990,16 +1990,15 @@ fn load_external_policy_pack(
     }
 
     let manifest_path = Path::new(pack_id).join("manifest.json");
-    let manifest_entry = find_external_policy_entry(workspace_root, &manifest_path)
-        .map_err(|error| reject(PolicyPackRejection::InvalidManifest, error.to_string()))?
-        .ok_or_else(|| {
-            reject(
-                PolicyPackRejection::NotAPack,
-                "the directory has no manifest.json, so it declares no policy pack".to_owned(),
-            )
-        })?;
-    let manifest_source = read_external_policy_entry(&manifest_path, manifest_entry, "json")
-        .map_err(|error| reject(PolicyPackRejection::InvalidManifest, error.to_string()))?;
+    let manifest_source =
+        read_optional_external_policy_document(workspace_root, &manifest_path, "json")
+            .map_err(|error| reject(PolicyPackRejection::InvalidManifest, error.to_string()))?
+            .ok_or_else(|| {
+                reject(
+                    PolicyPackRejection::NotAPack,
+                    "the directory has no manifest.json, so it declares no policy pack".to_owned(),
+                )
+            })?;
     let manifest =
         serde_json::from_str::<BuiltInPolicyPackManifest>(&manifest_source).map_err(|error| {
             reject(
@@ -2081,27 +2080,28 @@ fn read_external_policy_document(
     relative_path: &Path,
     extension: &str,
 ) -> Result<String, BuiltInPolicyError> {
-    let entry = find_external_policy_entry(root, relative_path)?.ok_or_else(|| {
+    read_optional_external_policy_document(root, relative_path, extension)?.ok_or_else(|| {
         BuiltInPolicyError::new(format!(
             "configured policy source `{}` does not exist",
             relative_path.display()
         ))
-    })?;
-    read_external_policy_entry(relative_path, entry, extension)
+    })
 }
 
-/// Find the entry named by `relative_path` beneath a configured root without
-/// following symlinks. `None` means its directory has no entry of that name.
-fn find_external_policy_entry(
+/// Only initial absence of the leaf is optional. A failed parent lookup or
+/// a file disappearing between classification and open is a read failure.
+fn read_optional_external_policy_document(
     root: &WorkspaceRoot,
     relative_path: &Path,
-) -> Result<Option<WorkspaceDirectoryEntry>, BuiltInPolicyError> {
+    extension: &str,
+) -> Result<Option<String>, BuiltInPolicyError> {
     let parent = relative_path
         .parent()
         .expect("policy files have a parent directory");
     let filename = relative_path
         .file_name()
-        .expect("policy files have a filename");
+        .and_then(|name| name.to_str())
+        .expect("policy paths are assembled from UTF-8 names");
     let directory = if parent.as_os_str().is_empty() {
         root.root_directory()
     } else {
@@ -2113,39 +2113,15 @@ fn find_external_policy_entry(
             relative_path.display()
         ))
     })?;
-    let entries = directory
-        .entries_up_to(MAX_EXTERNAL_POLICY_DIRECTORY_ENTRIES)
-        .map_err(|error| {
-            BuiltInPolicyError::new(format!(
-                "cannot inspect configured policy directory `{}`: {error}",
-                parent.display()
-            ))
-        })?
-        .ok_or_else(|| {
-            BuiltInPolicyError::new(format!(
-                "configured policy directory `{}` has more than {MAX_EXTERNAL_POLICY_DIRECTORY_ENTRIES} entries",
-                parent.display()
-            ))
-        })?;
-    Ok(entries
-        .into_iter()
-        .find(|entry| entry.relative_path().file_name() == Some(filename)))
-}
-
-fn read_external_policy_entry(
-    relative_path: &Path,
-    entry: WorkspaceDirectoryEntry,
-    extension: &str,
-) -> Result<String, BuiltInPolicyError> {
-    let document = entry
-        .read_document(&[extension], MAX_EXTERNAL_POLICY_SOURCE_BYTES)
+    directory
+        .read_document(filename, &[extension], MAX_EXTERNAL_POLICY_SOURCE_BYTES)
+        .map(|document| document.map(|doc| doc.source().to_owned()))
         .map_err(|error| {
             BuiltInPolicyError::new(format!(
                 "cannot read configured policy source `{}`: {error}",
                 relative_path.display()
             ))
-        })?;
-    Ok(document.source().to_owned())
+        })
 }
 
 /// Analyzer-free identity outcomes for one policy source.
@@ -3784,6 +3760,39 @@ mod external_policy_runtime_tests {
         assert_eq!(catalog.document().packs.len(), 1);
         assert_eq!(catalog.document().packs[0].id, PACK_ID);
         assert_eq!(catalog.document().packs[0].policies.len(), 1);
+    }
+
+    #[test]
+    fn external_manifest_uses_native_name_lookup() {
+        let (root, pack) = external_fixture();
+        let manifest = pack.join("manifest.json");
+        fs::rename(&manifest, pack.join("saved")).unwrap();
+        fs::rename(pack.join("saved"), pack.join("Manifest.json")).unwrap();
+        if manifest.try_exists().unwrap() {
+            let catalog = load_external_policy_catalog(root.path()).unwrap();
+            assert_eq!(catalog.document().packs[0].id, PACK_ID);
+        } else {
+            only_rejection(root.path(), PolicyPackRejection::NotAPack);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_manifest_link_is_invalid_even_if_dangling() {
+        use std::os::unix::fs::symlink;
+
+        let (root, pack) = external_fixture();
+        let manifest = pack.join("manifest.json");
+        fs::rename(&manifest, pack.join("saved.json")).unwrap();
+        for target in ["saved.json", "missing.json"] {
+            symlink(target, &manifest).unwrap();
+            let message = only_rejection(root.path(), PolicyPackRejection::InvalidManifest);
+            assert!(
+                message.contains("symbolic links are not allowed"),
+                "{message}"
+            );
+            fs::remove_file(&manifest).unwrap();
+        }
     }
 
     #[test]

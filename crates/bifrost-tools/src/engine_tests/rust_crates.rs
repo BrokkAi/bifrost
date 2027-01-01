@@ -221,6 +221,251 @@ pub(in crate::engine_tests) mod tests {
         });
     }
 
+    /// The source walk placement index and the published unit summaries are
+    /// two readers of the same module walk: on a reconciled revision they must
+    /// place every Rust file alike.
+    #[test]
+    fn source_walk_placements_agree_with_published_placements() {
+        use brokk_bifrost_store::analyzer::store::rust_crates::declaration_placements::{
+            RustDeclarationPlacement, RustFilePlacementRead,
+        };
+
+        let (_temp, root) = canonical_tempdir();
+        let sources = [
+            (
+                "src/lib.rs",
+                "pub mod a;\n\
+                 #[path = \"mounted/by_path.rs\"]\npub mod by_path;\n\
+                 #[path = \"shared.rs\"]\npub mod first;\n\
+                 #[path = \"shared.rs\"]\npub mod second;\n\
+                 pub mod host {\n    include!(\"included.rs\");\n}\n\
+                 include!(\"root_included.rs\");\n\
+                 #[cfg(test)]\nmod tests;\n\
+                 #[cfg(feature = \"never\")]\nmod off;\n\
+                 mod dup;\n\
+                 #[cfg(custom_flag)]\nmod gated;\n\
+                 macro_rules! testing {\n    ($($item:item)*) => { $(#[cfg(test)] $item)* };\n}\n\
+                 testing! {\n    mod macro_checks;\n}\n\
+                 testing! {\n    mod macro_inline {\n        mod macro_nested;\n    }\n}\n\
+                 pub fn root() {}\n",
+            ),
+            (
+                "src/a.rs",
+                "pub mod b;\n#[cfg(custom_flag)]\npub mod inline_gated {\n    pub fn inner() {}\n}\npub fn a() {}\n",
+            ),
+            ("src/a/b.rs", "pub fn b() {}\n"),
+            ("src/mounted/by_path.rs", "pub fn by_path() {}\n"),
+            ("src/shared.rs", "pub fn shared() {}\n"),
+            ("src/included.rs", "pub fn included() {}\n"),
+            ("src/root_included.rs", "pub fn root_included() {}\n"),
+            ("src/tests.rs", "#[test]\nfn unit() {}\n"),
+            ("src/off.rs", "pub fn off() {}\n"),
+            ("src/dup.rs", "pub fn dup_file() {}\n"),
+            ("src/dup/mod.rs", "pub fn dup_directory() {}\n"),
+            ("src/gated.rs", "pub fn gated() {}\n"),
+            ("src/main.rs", "mod a;\nfn main() {\n    a::a();\n}\n"),
+            (
+                "tests/it.rs",
+                "#[path = \"../src/shared.rs\"]\nmod shared;\n#[test]\nfn it() {\n    shared::shared();\n}\n",
+            ),
+            (
+                "src/orphan.rs",
+                "#[path = \"orphan_child.rs\"]\nmod child;\n\
+                 #[cfg(test)]\nmod orphan_gated;\nmod orphan_plain;\npub fn orphan() {}\n",
+            ),
+            ("src/orphan_child.rs", "pub fn orphan_child() {}\n"),
+            ("src/orphan_gated.rs", "pub fn orphan_gated() {}\n"),
+            ("src/orphan_plain.rs", "pub fn orphan_plain() {}\n"),
+            ("src/macro_checks.rs", "pub fn macro_checks() {}\n"),
+            (
+                "src/macro_inline/macro_nested.rs",
+                "pub fn macro_nested() {}\n",
+            ),
+        ];
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname='placed'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        for (path, body) in sources {
+            write(&root, path, body);
+        }
+        with_certified_rust_routes(&root, |analyzer| {
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                analyzer.analyzer_store().as_ref(),
+            );
+            let snapshots = analyzer.inner.selected_workspace_snapshots();
+            let token = brokk_bifrost_core::CancellationToken::new();
+            let index = store
+                .rust_source_placement_index(&snapshots, &token)
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(
+                    &index,
+                    &store
+                        .rust_source_placement_index(&snapshots, &token)
+                        .unwrap()
+                ),
+                "the second read of one revision must reuse the retained index"
+            );
+            assert!(index.is_complete());
+            // `topology` is the published summary id, which the index lacks.
+            let comparable = |placements: &[RustDeclarationPlacement]| {
+                placements
+                    .iter()
+                    .map(|placement| {
+                        (
+                            placement.crate_key,
+                            placement.container.to_string(),
+                            placement.mount_kind,
+                            placement.module.clone(),
+                            placement.crate_root.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut shapes = Vec::new();
+            for (path, _) in sources {
+                let published = store
+                    .rust_declaration_placements(&snapshots, Path::new(path))
+                    .unwrap()
+                    .expect("the prepared revision is reconciled");
+                let walked = index.placements_for_file(Path::new(path));
+                if path == "src/orphan_child.rs" {
+                    // No Cargo target mounts src/orphan.rs, so reconciliation
+                    // walks it as a detached root and publishes its `#[path]`
+                    // mount. The index selects no detached roots and leaves
+                    // the child's placement open.
+                    let RustFilePlacementRead::Complete(published) = &published else {
+                        panic!("{path}: published gap");
+                    };
+                    assert_eq!(
+                        published
+                            .iter()
+                            .map(|placement| (&*placement.container, placement.mount_kind))
+                            .collect::<Vec<_>>(),
+                        [("crate::child", 2)]
+                    );
+                    assert!(matches!(&walked, RustFilePlacementRead::Gap));
+                    continue;
+                }
+                let shape = match (&published, &walked) {
+                    (RustFilePlacementRead::Gap, RustFilePlacementRead::Gap) => None,
+                    (
+                        RustFilePlacementRead::Complete(published),
+                        RustFilePlacementRead::Complete(walked),
+                    ) => {
+                        assert_eq!(comparable(published), comparable(walked), "{path}");
+                        Some(
+                            walked
+                                .iter()
+                                .map(|placement| {
+                                    (placement.container.to_string(), placement.mount_kind)
+                                })
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => panic!(
+                        "{path}: published gap={}, walked gap={}",
+                        matches!(published, RustFilePlacementRead::Gap),
+                        matches!(walked, RustFilePlacementRead::Gap)
+                    ),
+                };
+                shapes.push((path, shape));
+            }
+            // The agreement above must not be an agreement of empty answers.
+            let module = |container: &str, mount_kind: u8| (container.to_owned(), mount_kind);
+            assert_eq!(
+                shapes,
+                [
+                    ("src/lib.rs", Some(vec![module("crate", 0)])),
+                    ("src/a.rs", Some(vec![module("crate::a", 0)])),
+                    ("src/a/b.rs", Some(vec![module("crate::a::b", 0)])),
+                    (
+                        "src/mounted/by_path.rs",
+                        Some(vec![module("crate::by_path", 2)])
+                    ),
+                    (
+                        "src/shared.rs",
+                        Some(vec![
+                            module("crate::first", 2),
+                            module("crate::second", 2),
+                            module("crate::shared", 2)
+                        ])
+                    ),
+                    ("src/included.rs", Some(vec![module("crate::host", 1)])),
+                    ("src/root_included.rs", Some(vec![module("crate", 1)])),
+                    ("src/tests.rs", Some(vec![module("crate::tests", 0)])),
+                    ("src/off.rs", Some(vec![])),
+                    ("src/dup.rs", None),
+                    ("src/dup/mod.rs", None),
+                    ("src/gated.rs", None),
+                    ("src/main.rs", Some(vec![module("crate", 0)])),
+                    ("tests/it.rs", Some(vec![module("crate", 0)])),
+                    ("src/orphan.rs", Some(vec![])),
+                    ("src/orphan_gated.rs", Some(vec![])),
+                    ("src/orphan_plain.rs", Some(vec![])),
+                    (
+                        "src/macro_checks.rs",
+                        Some(vec![module("crate::macro_checks", 0)])
+                    ),
+                    (
+                        "src/macro_inline/macro_nested.rs",
+                        Some(vec![module("crate::macro_inline::macro_nested", 0)])
+                    ),
+                ]
+            );
+            // A test scope the index decides is the published routes' verdict.
+            use brokk_bifrost_store::analyzer::store::rust_crates::source_placements::RustSourceFileTestScope as Scope;
+            let mut scopes = Vec::new();
+            for (path, _) in sources {
+                let scope = index.file_test_scope(Path::new(path));
+                let file = ProjectFile::new(root.clone(), path);
+                let published = analyzer
+                    .file_routes(&file, None)
+                    .unwrap()
+                    .file_is_test_only(&file);
+                match scope {
+                    Scope::Production | Scope::Unmounted => assert!(!published, "{path}"),
+                    Scope::TestOnly => assert!(published, "{path}"),
+                    Scope::Inactive | Scope::Undecided | Scope::Unknown => {}
+                }
+                scopes.push((path, scope, published));
+            }
+            assert_eq!(
+                scopes,
+                [
+                    ("src/lib.rs", Scope::Production, false),
+                    ("src/a.rs", Scope::Production, false),
+                    ("src/a/b.rs", Scope::Production, false),
+                    ("src/mounted/by_path.rs", Scope::Production, false),
+                    ("src/shared.rs", Scope::Production, false),
+                    ("src/included.rs", Scope::Production, false),
+                    ("src/root_included.rs", Scope::Production, false),
+                    ("src/tests.rs", Scope::TestOnly, true),
+                    ("src/off.rs", Scope::Inactive, false),
+                    ("src/dup.rs", Scope::Undecided, false),
+                    ("src/dup/mod.rs", Scope::Undecided, false),
+                    ("src/gated.rs", Scope::Undecided, false),
+                    ("src/main.rs", Scope::Production, false),
+                    ("tests/it.rs", Scope::TestOnly, true),
+                    ("src/orphan.rs", Scope::Unmounted, false),
+                    // What an unmounted file reaches is left to the detached
+                    // roots the index does not select.
+                    ("src/orphan_child.rs", Scope::Undecided, false),
+                    ("src/orphan_gated.rs", Scope::Undecided, false),
+                    ("src/orphan_plain.rs", Scope::Undecided, false),
+                    // The passthrough macro adds the test gate.
+                    ("src/macro_checks.rs", Scope::TestOnly, true),
+                    // So does a file module of an inline module it wraps.
+                    ("src/macro_inline/macro_nested.rs", Scope::TestOnly, true),
+                ]
+            );
+        });
+    }
+
     fn with_certified_rust_routes(
         root: &std::path::Path,
         check: impl FnOnce(&brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer),
@@ -1786,6 +2031,239 @@ pub(in crate::engine_tests) mod tests {
                 "{answer:#?}"
             );
         });
+    }
+
+    #[test]
+    #[hardwon("#22743: include! inherited the host module directory and certified the wrong owner")]
+    fn included_modules_use_the_included_file_directory() {
+        const DIRECT: &str = r#"include!("inc.rs");"#;
+        const INLINE: &str = r#"mod inline { include!("inc.rs"); }"#;
+        const SUB: &str = r#"include!("sub/inc.rs");"#;
+        for (host, extra, included, body, expected, second) in [
+            (
+                r#"mod a; include!("a.rs");"#,
+                None,
+                "a.rs",
+                "mod m;",
+                "a/m.rs",
+                ("m.rs", true),
+            ),
+            (
+                INLINE,
+                None,
+                "inc.rs",
+                "mod m;",
+                "m.rs",
+                ("inline/m.rs", false),
+            ),
+            (
+                DIRECT,
+                None,
+                "inc.rs",
+                "mod m;",
+                "m.rs",
+                ("inline/m.rs", false),
+            ),
+            (
+                "mod a;",
+                Some(("a.rs", DIRECT)),
+                "inc.rs",
+                "mod m;",
+                "m.rs",
+                ("a/m.rs", false),
+            ),
+            (
+                SUB,
+                None,
+                "sub/inc.rs",
+                "mod m;",
+                "sub/m.rs",
+                ("m.rs", false),
+            ),
+            (
+                r#"#[path = "custom"] mod inline { include!("inc.rs"); }"#,
+                None,
+                "inc.rs",
+                "mod m;",
+                "m.rs",
+                ("custom/m.rs", false),
+            ),
+            (
+                SUB,
+                None,
+                "sub/inc.rs",
+                r#"#[path = "m2.rs"] mod m;"#,
+                "sub/m2.rs",
+                ("m2.rs", false),
+            ),
+            (
+                r#"include!("sub/inc1.rs");"#,
+                Some(("sub/inc1.rs", r#"include!("deeper/inc2.rs");"#)),
+                "sub/deeper/inc2.rs",
+                "mod m;",
+                "sub/deeper/m.rs",
+                ("sub/m.rs", false),
+            ),
+            (
+                SUB,
+                None,
+                "sub/inc.rs",
+                "mod inner { mod m; }",
+                "sub/inner/m.rs",
+                ("inner/m.rs", false),
+            ),
+        ] {
+            let fixture = |lib: &str| {
+                let mut project = InlineTestProject::new()
+                    .file(
+                        "Cargo.toml",
+                        "[package]\nname = \"placement\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                    )
+                    .file("src/lib.rs", lib)
+                    .file(format!("src/{included}"), body)
+                    .file(format!("src/{expected}"), "pub struct Expected;")
+                    .file(format!("src/{}", second.0), "pub struct Second;");
+                if let Some((path, source)) = extra {
+                    project = project.file(format!("src/{path}"), source);
+                }
+                project.build()
+            };
+            let check = |project: &BuiltInlineTestProject| {
+                let mut targets = Vec::new();
+                with_certified_rust_routes(project.root(), |rust| {
+                    for (path, owned) in [(expected, true), second] {
+                        let file = project.file(format!("src/{path}"));
+                        let route = rust.file_routes(&file, None).unwrap();
+                        let owners = if owned {
+                            vec![project.file("src/lib.rs")]
+                        } else {
+                            vec![]
+                        };
+                        assert_eq!(
+                            route.owner_roots(&file),
+                            (owners, true),
+                            "{host} -> {included}: {body}, {path}"
+                        );
+                        assert!(
+                            route.detached_owners().0.is_empty() && route.is_complete(),
+                            "{host} {path}"
+                        );
+                        targets.push(
+                            route
+                                .target_roots(&file)
+                                .into_iter()
+                                .map(|root| root.rel_path().to_path_buf())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                });
+                targets
+            };
+            let fresh = check(&fixture(host));
+            let warm = fixture("");
+            with_certified_rust_routes(warm.root(), |_| {});
+            write(warm.root(), "src/lib.rs", host);
+            assert_eq!(check(&warm), fresh, "{host} {included} {body}");
+            if host == INLINE {
+                write(warm.root(), "src/inc.rs", "");
+                with_certified_rust_routes(warm.root(), |_| {});
+                write(warm.root(), "src/inc.rs", body);
+                assert_eq!(check(&warm), fresh, "{host} {included} {body}");
+                std::fs::remove_file(warm.root().join("src/m.rs")).unwrap();
+                with_certified_rust_routes(warm.root(), |_| {});
+                write(warm.root(), "src/m.rs", "pub struct Expected;");
+                assert_eq!(check(&warm), fresh, "{host} {included} {body}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#22743: a selected edit added a module edge in the include host directory")]
+    fn included_modules_selected_edit() {
+        use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::RustRootResolutionOperationFixture;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::parsed_operation_source_state;
+        use brokk_bifrost_core::CancellationToken;
+        use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+
+        const INCLUDED: &str = "app/src/sub/inc.rs";
+        const EDIT: &str = "mod m;";
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        fixture.replace_persisted_consumer_and_sources(
+            r#"include!("sub/inc.rs");"#,
+            &[
+                (INCLUDED, "pub struct Original;"),
+                ("app/src/sub/m.rs", "pub struct Expected;"),
+                ("app/src/m.rs", "pub struct Decoy;"),
+            ],
+        );
+        let (state, _) = parsed_operation_source_state(
+            fixture._project_root.path(),
+            INCLUDED,
+            EDIT,
+            &RustAdapter::for_tests(),
+        );
+        let token = CancellationToken::new();
+        let content = fixture.publish_counterfactual_content(INCLUDED, EDIT, &state, &token);
+        let masks = [SelectedResolutionOverlayMask::replacement("rust", INCLUDED)];
+        let operation = fixture.open_content_selected(&masks, vec![content], &token);
+        let added = ["app/src/sub/m.rs", "app/src/m.rs"].map(|path| {
+            operation
+                .ready
+                .inventory
+                .rust_added_edge_targets_path(path)
+                .unwrap()
+        });
+        assert_eq!(added, [true, false]);
+    }
+
+    #[test]
+    #[hardwon("#22743: overlay additions tracked children in the include host directory")]
+    fn included_modules_overlay_additions() {
+        use brokk_bifrost_analysis::analyzer::store::DeclarationPlacementOverlay;
+        const HOST: &str = r#"include!("sub/inc.rs");"#;
+        for (lib, inc, changed, edit) in [
+            (HOST, "", "src/sub/inc.rs", "mod m;"),
+            ("", "mod m;", "src/lib.rs", HOST),
+            ("", r#"include!("other.rs");"#, "src/lib.rs", HOST),
+        ] {
+            let project = InlineTestProject::new()
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file("src/lib.rs", lib)
+                .file("src/sub/inc.rs", inc)
+                .file("src/sub/other.rs", "mod m;")
+                .file("src/sub/m.rs", "pub struct Expected;")
+                .file("src/m.rs", "pub struct Decoy;")
+                // Make the replacement blob available to the overlay reader by OID.
+                .file("src/replacement.rs", edit)
+                .build();
+            with_certified_rust_routes(project.root(), |rust| {
+                use brokk_bifrost_store::analyzer::store::declaration_placements::OverlayPlacementSource;
+                let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    rust.analyzer_store().as_ref(),
+                );
+                let snapshots = rust.inner.selected_workspace_snapshots();
+                let delta = store
+                    .rust_declaration_placement_overlay(
+                        &snapshots,
+                        &[OverlayPlacementSource {
+                            rel_path: changed.into(),
+                            live_oid: Some(
+                                Oid::hash_object(git2::ObjectType::Blob, edit.as_bytes()).unwrap(),
+                            ),
+                            file_state: None,
+                        }],
+                    )
+                    .unwrap()
+                    .unwrap();
+                let paths = ["src/sub/m.rs", "src/m.rs"];
+                let invalid = paths.map(|path| delta.invalidates_file(Path::new(path)));
+                assert_eq!(invalid, [true, false], "{changed} {inc}");
+            });
+        }
     }
 
     #[test]

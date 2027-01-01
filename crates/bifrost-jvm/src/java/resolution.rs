@@ -5890,6 +5890,10 @@ impl<'source> JavaResolutionBuilder<'source> {
     // The selected resolver must evaluate the lexical prefix before admitting
     // a package route: a source type with that name shadows the package.
     fn record_qualified_type_root(&mut self, node: Node<'_>, reference: ResolutionSiteId) {
+        // Recovery may leave two intact names around an ERROR (e.g. var..Foo).
+        if node.kind() == "scoped_type_identifier" && node.has_error() {
+            return;
+        }
         let mut current = node;
         let mut segments = Vec::new();
         while matches!(current.kind(), "scoped_type_identifier" | "field_access") {
@@ -5931,14 +5935,16 @@ impl<'source> JavaResolutionBuilder<'source> {
             return;
         };
         let prefix = self.slot(prefix_slot).site;
-        debug_assert_eq!(
-            self.site(prefix).kind,
-            if current.kind() == "type_identifier" {
-                ResolutionSiteKind::TypeReference
-            } else {
-                ResolutionSiteKind::ValueReference
-            }
-        );
+        // A recovered qualifier can have a gap slot even when the leaf
+        // itself is intact. It cannot guard a lexical package route.
+        let expected = if current.kind() == "type_identifier" {
+            ResolutionSiteKind::TypeReference
+        } else {
+            ResolutionSiteKind::ValueReference
+        };
+        if self.site(prefix).kind != expected {
+            return;
+        }
         let Some(terminal) = self.intern_name(node_text(current, self.source)) else {
             self.add_gap(reference, ResolutionGapKind::MalformedSyntax);
             return;
@@ -8085,6 +8091,69 @@ mod tests {
         let facts = parse_once(source);
         assert_eq!(facts, parse_once(source), "fact rows must be deterministic");
         facts
+    }
+
+    #[test]
+    #[hardwon("#23784: inferred var in a package prefix panicked or lost the rooted type route")]
+    fn var_package_prefix_preserves_rooted_type_routes() {
+        let source = "class C<T> {
+            var.FooB field;
+            var.FooB m(var.FooB p) { var local = p; return local; }
+            Box<var.FooB> box;
+            var.a.FooB nested;
+            var.Outer<T>.Inner inner;
+            @Anno var.Before before;
+            var.@Anno After after;
+        }";
+        let facts = parse(source);
+        let mut routes = Vec::new();
+        for route in &facts.root_references {
+            let Some(prefix) = route.prefix_reference else {
+                continue;
+            };
+            let prefix = site(&facts, prefix);
+            assert_eq!(prefix.kind, ResolutionSiteKind::TypeReference);
+            assert_eq!(&source[prefix.start_byte..prefix.end_byte], "var");
+            let target = site(&facts, route.reference);
+            routes.push(&source[target.start_byte..target.end_byte]);
+        }
+        assert_eq!(
+            routes,
+            [
+                "FooB", "FooB", "FooB", "FooB", "a", "FooB", "Outer", "Before", "After"
+            ]
+        );
+        assert!(facts.type_transfers.iter().any(|transfer| {
+            transfer.kind == ResolutionTypeTransferKind::Initialization
+                && site(&facts, slot(&facts, transfer.output).site).start_byte
+                    == source.find("local =").unwrap()
+        }));
+    }
+
+    #[test]
+    #[hardwon("#23784: a recovered var..Foo qualifier could panic during route publication")]
+    fn var_package_prefix_recovery_keeps_gaps() {
+        let source = "class C { var..Foo x; var.Foo<>.Inner y; void m() { var pending; } }";
+        let facts = parse(source);
+        for kind in [
+            ResolutionGapKind::MalformedSyntax,
+            ResolutionGapKind::UnsupportedTypeSyntax,
+        ] {
+            assert!(facts.gaps.iter().any(|gap| gap.kind == kind), "{kind:?}");
+        }
+        assert!(
+            facts
+                .root_references
+                .iter()
+                .all(|route| route.prefix_reference.is_none())
+        );
+        let inferred = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == ResolutionGapKind::InferredType)
+            .map(|gap| site(&facts, gap.site).start_byte)
+            .collect::<Vec<_>>();
+        assert_eq!(inferred, [source.find("var pending").unwrap()]);
     }
 
     #[test]

@@ -1368,7 +1368,7 @@ fn is_go_workspace_input(rel_path: &Path) -> bool {
 }
 
 // Match omissions against each inventory's file and directory predicates.
-fn go_listing_omissions<'a>(
+pub(super) fn go_listing_omissions<'a>(
     project: &dyn Project,
     listing: &'a SharedWorkspaceFileListing,
     dir_may_contain: impl Fn(&Path) -> bool,
@@ -1652,7 +1652,7 @@ fn rewrite_go_work_paths(
             } => (atom, true),
             _ => continue,
         };
-        if Path::new(&atom.value).is_absolute() {
+        if brokk_bifrost_go::package_discovery::go_path_is_absolute(&atom.value) {
             continue;
         }
         debug_assert!(copied <= atom.range.start, "directives are in source order");
@@ -1896,14 +1896,17 @@ pub(super) fn is_staged_go_workspace_input(rel: &Path) -> bool {
 
 /// The normalized `//go:embed` patterns of one Go source file.
 ///
-/// Parsed from actual Go `comment` syntax nodes via `tree-sitter-go` so
+/// Only a file that imports `embed` has patterns, as in `go/build`. They are
+/// parsed from actual Go `comment` syntax nodes via `tree-sitter-go` so
 /// `//go:embed` text inside raw string literals or multiline block comments is
-/// never mistaken for an active directive. Each directive must be a line
-/// comment with `//go:embed` followed by a space or
-/// tab. Its arguments are Go string literals or unquoted tokens; a malformed or
-/// unterminated literal ends the directive's arguments. Patterns that would
-/// leave the package directory (an absolute path or a `..` segment) are dropped
-/// rather than matched.
+/// never mistaken for an active directive. Each directive is a line comment
+/// with `//go:embed` followed by whitespace; `go/build` scans every comment
+/// token, so code before it on the same line does not matter. As in `go/build`,
+/// carriage returns are dropped from the comment first and whitespace is any
+/// Unicode white space. Its arguments are Go string literals or unquoted
+/// tokens; a malformed or unterminated literal drops the whole directive.
+/// Patterns that would leave the package directory (an absolute path or a
+/// `..` segment) are dropped rather than matched.
 fn parse_go_embed_directives(source: &str) -> Vec<String> {
     if !source.contains("//go:embed") {
         return Vec::new();
@@ -1918,29 +1921,39 @@ fn parse_go_embed_directives(source: &str) -> Vec<String> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
+    // go/build reads embeds only from a file that imports "embed". A tree
+    // with syntax errors is scanned anyway: staging an extra file is safe,
+    // missing an embedded one is not.
+    let root = tree.root_node();
+    if !root.has_error()
+        && !brokk_bifrost_go::declarations::collect_go_import_infos(root, source)
+            .iter()
+            .any(|import| {
+                brokk_bifrost_go::imports::go_import_path(import).as_deref() == Some("embed")
+            })
+    {
+        return Vec::new();
+    }
     let mut patterns = Vec::new();
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "comment" {
             let Some(text) = source.get(node.byte_range()) else {
                 continue;
             };
-            let text = text.trim_end_matches(['\r', '\n']);
+            // go/scanner removes every carriage return from a line comment.
+            let without_cr;
+            let text = if text.contains('\r') {
+                without_cr = text.replace('\r', "");
+                without_cr.as_str()
+            } else {
+                text
+            };
+            let text = text.trim_end_matches('\n');
             let Some(arguments) = text.strip_prefix("//go:embed") else {
                 continue;
             };
-            if !matches!(arguments.chars().next(), Some(' ' | '\t')) {
-                continue;
-            }
-            let Some(line_prefix_start) =
-                node.start_byte().checked_sub(node.start_position().column)
-            else {
-                continue;
-            };
-            if !source[line_prefix_start..node.start_byte()]
-                .bytes()
-                .all(|byte| matches!(byte, b' ' | b'\t'))
-            {
+            if !arguments.chars().next().is_some_and(char::is_whitespace) {
                 continue;
             }
             parse_go_embed_directive_arguments(arguments, &mut patterns);
@@ -1955,125 +1968,46 @@ fn parse_go_embed_directives(source: &str) -> Vec<String> {
     patterns
 }
 
-fn parse_go_embed_directive_arguments(arguments: &str, patterns: &mut Vec<String>) {
-    let characters: Vec<char> = arguments.chars().collect();
-    let mut index = 0;
-    while index < characters.len() {
-        if matches!(characters[index], ' ' | '\t') {
-            index += 1;
-            continue;
+/// Like `ast.Directive.ParseArgs`, a malformed literal or a literal followed
+/// by anything but white space drops the whole directive.
+fn parse_go_embed_directive_arguments(mut arguments: &str, patterns: &mut Vec<String>) {
+    let mut directive_patterns = Vec::new();
+    loop {
+        arguments = arguments.trim_start();
+        if arguments.is_empty() {
+            patterns.append(&mut directive_patterns);
+            return;
         }
-        let (token, next) = match characters[index] {
-            '"' => match parse_go_embed_quoted(&characters, index) {
-                Some(parsed) => parsed,
-                None => break,
-            },
-            '`' => match parse_go_embed_raw(&characters, index) {
-                Some(parsed) => parsed,
-                None => break,
-            },
-            _ => {
-                let start = index;
-                while index < characters.len() && !matches!(characters[index], ' ' | '\t') {
-                    index += 1;
-                }
-                (characters[start..index].iter().collect(), index)
+        let bytes;
+        let token = if arguments.starts_with(['"', '`']) {
+            let Some((value, rest)) =
+                brokk_bifrost_go::build_files::go_string_literal_prefix(arguments)
+            else {
+                return;
+            };
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                return;
             }
+            arguments = rest;
+            bytes = value;
+            // Go accepts arbitrary bytes, but fs.ValidPath rejects non-UTF-8
+            // patterns. Keep the other arguments and still check their syntax.
+            let Ok(token) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            token
+        } else {
+            let end = arguments
+                .find(char::is_whitespace)
+                .unwrap_or(arguments.len());
+            let (token, rest) = arguments.split_at(end);
+            arguments = rest;
+            token
         };
-        index = next;
-        if let Some(pattern) = normalize_go_embed_pattern(&token) {
-            patterns.push(pattern);
+        if let Some(pattern) = normalize_go_embed_pattern(token) {
+            directive_patterns.push(pattern);
         }
     }
-}
-
-/// Decode the double-quoted Go string at `characters[start]`, returning its
-/// value and the index just past the closing quote. `None` means the literal
-/// is unterminated or holds an invalid escape.
-fn parse_go_embed_quoted(characters: &[char], start: usize) -> Option<(String, usize)> {
-    let mut decoded = Vec::new();
-    let mut index = start + 1;
-    while index < characters.len() {
-        match characters[index] {
-            '"' => return Some((String::from_utf8(decoded).ok()?, index + 1)),
-            '\\' => {
-                let (bytes, next) = parse_go_embed_escape(characters, index + 1)?;
-                decoded.extend(bytes);
-                index = next;
-            }
-            character => {
-                let mut bytes = [0; 4];
-                decoded.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
-                index += 1;
-            }
-        }
-    }
-    None
-}
-
-/// Decode one escape sequence of a Go string literal beginning at `start`.
-fn parse_go_embed_escape(characters: &[char], start: usize) -> Option<(Vec<u8>, usize)> {
-    let escaped = *characters.get(start)?;
-    let simple = match escaped {
-        'a' => Some('\u{7}'),
-        'b' => Some('\u{8}'),
-        'f' => Some('\u{c}'),
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        'v' => Some('\u{b}'),
-        '\\' => Some('\\'),
-        '"' => Some('"'),
-        '\'' => Some('\''),
-        _ => None,
-    };
-    if let Some(character) = simple {
-        let mut bytes = [0; 4];
-        return Some((
-            character.encode_utf8(&mut bytes).as_bytes().to_vec(),
-            start + 1,
-        ));
-    }
-    let hex = |digits: usize| -> Option<(u32, usize)> {
-        let mut value = 0;
-        for offset in 0..digits {
-            value = value * 16 + characters.get(start + 1 + offset)?.to_digit(16)?;
-        }
-        Some((value, start + 1 + digits))
-    };
-    match escaped {
-        'x' => {
-            let (value, next) = hex(2)?;
-            Some((vec![u8::try_from(value).ok()?], next))
-        }
-        'u' | 'U' => {
-            let (value, next) = hex(if escaped == 'u' { 4 } else { 8 })?;
-            let value = char::from_u32(value)?;
-            let mut bytes = [0; 4];
-            Some((value.encode_utf8(&mut bytes).as_bytes().to_vec(), next))
-        }
-        '0'..='7' => {
-            let mut value = 0;
-            for offset in 0..3 {
-                value = value * 8 + characters.get(start + offset)?.to_digit(8)?;
-            }
-            Some((vec![u8::try_from(value).ok()?], start + 3))
-        }
-        _ => None,
-    }
-}
-
-/// Decode the backtick raw string at `characters[start]`. `None` means the
-/// literal is unterminated.
-fn parse_go_embed_raw(characters: &[char], start: usize) -> Option<(String, usize)> {
-    let mut index = start + 1;
-    while index < characters.len() {
-        if characters[index] == '`' {
-            return Some((characters[start + 1..index].iter().collect(), index + 1));
-        }
-        index += 1;
-    }
-    None
 }
 
 /// Strip `all:`, `./` and a trailing `/` from one `//go:embed` pattern, and
@@ -2895,9 +2829,12 @@ fn synthetic_testmain(package: &GoPackage, tested: &BTreeSet<String>, cache: &Pa
         || !package.test_go_files.is_empty()
         || !package.x_test_go_files.is_empty()
         || !package.ignored_go_files.is_empty()
-        || package.incomplete
+        // Errors inherited from dependencies also sit on the tested package
+        // and its test variants, and do not change what the tool generated.
+        // Only an own error, or an incomplete result no dependency explains,
+        // keeps the package.
+        || (package.incomplete && package.deps_errors.is_empty())
         || package.error.is_some()
-        || !package.deps_errors.is_empty()
         || package.has_other_sources()
     {
         return false;
@@ -3858,9 +3795,7 @@ pub(crate) fn append_vendor_activation_rows(
     }
     let files = listing.files();
     let mut snapshots = Vec::new();
-    // A build file that was not read leaves no row and no gap, so it must
-    // also withhold the toolchain floor: it could declare a lower `go` line.
-    let mut unread_build_file = !omissions.is_empty();
+    let mut unread = Vec::new();
     for file in files.iter().filter(|file| {
         brokk_bifrost_go::packages::go_vendor_root(file.rel_path()).is_some()
             || file
@@ -3871,7 +3806,10 @@ pub(crate) fn append_vendor_activation_rows(
         match project.read_source_snapshot_limited(file, evidence_limits.max_file_bytes) {
             Ok(Some(snapshot)) => snapshots.push((file.rel_path().to_path_buf(), snapshot)),
             Ok(None) => {
-                unread_build_file = true;
+                unread.push((
+                    file.rel_path().to_path_buf(),
+                    DependencyEvidenceGapKind::Limit,
+                ));
                 outcome.complete = false;
                 push_bounded_diagnostic(
                     outcome,
@@ -3889,7 +3827,10 @@ pub(crate) fn append_vendor_activation_rows(
                 );
             }
             Err(error) => {
-                unread_build_file = true;
+                unread.push((
+                    file.rel_path().to_path_buf(),
+                    DependencyEvidenceGapKind::Unresolved,
+                ));
                 outcome.complete = false;
                 push_bounded_diagnostic(
                     outcome,
@@ -3912,8 +3853,23 @@ pub(crate) fn append_vendor_activation_rows(
             oid: snapshot.oid(),
         })
         .collect::<Vec<_>>();
+    // A build file that was not read leaves no row and no gap, so it must
+    // also withhold the toolchain floor: it could declare a lower `go` line.
+    let unread_build_file = !omissions.is_empty() || !unread.is_empty();
+    // An omission that may hide a go.work unvalidates every module listing.
+    let workfile_omitted = !go_listing_omissions(
+        project,
+        &listing,
+        |_| true,
+        |path| path.file_name().is_some_and(|name| name == "go.work"),
+    )
+    .is_empty();
     let evidence = super::build_evidence::collect_go_build_evidence(
         &snapshots,
+        brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs {
+            paths: &unread,
+            truncated: workfile_omitted,
+        },
         &evidence_limits,
         cancellation,
     );
@@ -5467,6 +5423,27 @@ fn record_missing_vendor_package_receipts(
     true
 }
 
+/// Whether the go command reads a local replacement written in a build file
+/// in `directory` from inside the project. Go cleans a relative path before
+/// the filesystem follows any link in it. It looks for an absolute directory
+/// as written but opens its go.mod at the cleaned path, so both must resolve
+/// inside.
+fn local_replacement_in_project(
+    directory: &Path,
+    written: &str,
+    canonical_project_root: &Path,
+) -> bool {
+    use brokk_bifrost_go::package_discovery::{go_manifest_target, go_path_is_absolute};
+    let Some(target) = go_manifest_target(directory, written) else {
+        return false;
+    };
+    let as_written = go_path_is_absolute(written).then(|| PathBuf::from(written));
+    std::iter::once(target).chain(as_written).all(|path| {
+        path.canonicalize()
+            .is_ok_and(|canonical| canonical.starts_with(canonical_project_root))
+    })
+}
+
 fn record_failed_or_incomplete_list_receipts(
     project: &dyn Project,
     domain: &brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
@@ -5549,13 +5526,11 @@ fn record_failed_or_incomplete_list_receipts(
             } = &entry.directive
             {
                 if *local {
-                    let target = gowork_abs
-                        .parent()
-                        .unwrap_or(project.root())
-                        .join(&source.value);
-                    let in_project = target
-                        .canonicalize()
-                        .is_ok_and(|c| c.starts_with(&canonical_project_root));
+                    let in_project = local_replacement_in_project(
+                        gowork_abs.parent().unwrap_or(project.root()),
+                        &source.value,
+                        &canonical_project_root,
+                    );
                     if !in_project {
                         local_replaces_ok = false;
                     }
@@ -5641,13 +5616,11 @@ fn record_failed_or_incomplete_list_receipts(
                     local,
                 } => {
                     if *local {
-                        let target = mod_path
-                            .parent()
-                            .unwrap_or(project.root())
-                            .join(&source.value);
-                        let in_project = target
-                            .canonicalize()
-                            .is_ok_and(|c| c.starts_with(&canonical_project_root));
+                        let in_project = local_replacement_in_project(
+                            mod_path.parent().unwrap_or(project.root()),
+                            &source.value,
+                            &canonical_project_root,
+                        );
                         if !in_project {
                             refuse_with(UnverifiableDiscoveryRead::ExternalCacheWalk);
                             return false;
@@ -6102,7 +6075,125 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#19356: synthetic go list testmain under GOCACHE marked Go package context incomplete"
+        "#23185: a recorded source selection dropped its NotSelected row, so a go.work outside the selection left store module vendor evidence Locked"
+    )]
+    fn recorded_source_selection_may_hide_a_go_work() {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let select = super::super::GoSupport
+            .configuration_listing_selector()
+            .unwrap();
+        let not_selected = || WorkspaceFileOmission {
+            path: std::path::PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::NotSelected,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let rows = |omissions, full: bool| {
+            let mut project = FileSetProject::from_listing(
+                &root,
+                [std::path::PathBuf::from("a/go.mod")],
+                omissions,
+            );
+            if full {
+                project = project.with_project_build(std::sync::Arc::new(
+                    brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap(),
+                ));
+            }
+            let listing = project.all_files_with_omissions().unwrap();
+            select(&project, &listing)
+        };
+        assert_eq!(rows(Vec::new(), false), Vec::<(String, String)>::new());
+        // Without a full build authority, any unselected path may hide one.
+        assert_eq!(
+            rows(vec![not_selected()], false),
+            vec![(String::new(), "not_selected".to_owned())]
+        );
+        // A full build authority captures the go.work files it lists.
+        assert_eq!(
+            rows(vec![not_selected()], true),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23169: a go.work the activation could not read, or a listing omission that may hide one, still let a module vendor listing activate its exact versions"
+    )]
+    fn unread_or_omitted_go_work_withholds_module_vendor_activation() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use std::{path::PathBuf, sync::Arc};
+        let activates = |work: Option<&[u8]>, omitted: Option<&str>| {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            std::fs::create_dir_all(dir.join("a/vendor")).unwrap();
+            std::fs::write(
+                dir.join("a/go.mod"),
+                "module example.com/a\ngo 1.22\nrequire example.com/dep v1.0.0\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("a/vendor/modules.txt"),
+                "# example.com/dep v1.0.0\n## explicit\nexample.com/dep\n",
+            )
+            .unwrap();
+            let mut files = vec![
+                PathBuf::from("a/go.mod"),
+                PathBuf::from("a/vendor/modules.txt"),
+            ];
+            if let Some(work) = work {
+                std::fs::write(dir.join("go.work"), work).unwrap();
+                files.push("go.work".into());
+            }
+            let omissions = omitted
+                .map(|entry| WorkspaceFileOmission {
+                    path: "link".into(),
+                    reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+                    link_target: Some("target".into()),
+                    bounded: None,
+                    directory_entries: Some(Arc::from([PathBuf::from(entry)])),
+                })
+                .into_iter()
+                .collect();
+            let project = FileSetProject::from_listing(dir, files, omissions);
+            let mut outcome = super::DependencyDiscoveryOutcome::complete(Vec::new());
+            super::append_vendor_activation_rows(
+                &mut outcome,
+                &super::GoAnalyzerConfig::default(),
+                &project,
+                &Default::default(),
+                None,
+            );
+            outcome
+                .dependencies
+                .iter()
+                .any(|d| d.id == "go:vendored:a/vendor/modules.txt:example.com/dep@v1.0.0")
+        };
+        let mut oversized = b"go 1.22\nuse ./a\n// ".to_vec();
+        oversized.resize(4 * 1024 * 1024 + 1, b'x');
+        assert!(activates(None, None));
+        assert!(!activates(Some(b"go 1.22\nuse ./a\n"), None));
+        assert!(!activates(Some(&oversized), None), "oversized go.work");
+        assert!(
+            !activates(Some(b"go 1.22\nuse ./a\n\0\xff"), None),
+            "unreadable go.work"
+        );
+        assert!(!activates(None, Some("go.work")), "omitted go.work");
+        // An omission that cannot hide a go.work leaves the listing.
+        assert!(activates(None, Some("go.mod")));
+        assert!(activates(None, Some("README.md")));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#19356: synthetic go list testmain under GOCACHE marked Go package context incomplete; 83a7e5300318: a testmain kept for inherited dependency errors left exported Go functions without a complete reverse answer"
     )]
     fn testmain_requires_content_addressed_cache_and_tested_package() {
         let temp = tempfile::tempdir().unwrap();
@@ -6142,6 +6233,28 @@ mod tests {
         package.s_files.push("user.s".into());
         assert!(!synthetic_testmain(&package, &tested, &cache));
         package.s_files.clear();
+        // A cold module cache gives every test main the tested packages'
+        // dependency errors (83a7e530031 made the retained main hide
+        // exported functions from reverse search). An own error, or an
+        // incomplete result with no dependency error, still keeps it.
+        let error = || GoPackageError {
+            err: "dependency failure".into(),
+            import_stack: Vec::new(),
+            pos: String::new(),
+        };
+        package.deps_errors.push(error());
+        assert!(synthetic_testmain(&package, &tested, &cache));
+        package.incomplete = true;
+        assert!(synthetic_testmain(&package, &tested, &cache));
+        package.error = Some(error());
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.error = None;
+        package.deps_errors.clear();
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.incomplete = false;
+        package.error = Some(error());
+        assert!(!synthetic_testmain(&package, &tested, &cache));
+        package.error = None;
         std::fs::write(&file, b"wrong contents").unwrap();
         assert!(!synthetic_testmain(&package, &tested, &cache));
         std::fs::remove_file(&file).unwrap();
@@ -6419,12 +6532,16 @@ mod tests {
             REPLACED,
         );
 
-        // Go admits a prerelease `go` line and reads an omitted one as 1.16.
-        for go_line in ["go 1.26rc1\n", "go 1.26beta1\n", ""] {
+        // Go admits a prerelease `go` line. Without one it does not build from
+        // the vendor directory by default, so the listing is unvalidated.
+        for go_line in ["go 1.26rc1\n", "go 1.26beta1\n"] {
             let go_mod = REQUIRE.replace("go 1.22\n", go_line);
             let files = [("go.mod", &*go_mod), ("vendor/modules.txt", LISTING)];
             check(go_line, &files, None, &["example.com/jwt@1.1.0"], &[]);
         }
+        let go_mod = REQUIRE.replace("go 1.22\n", "");
+        let files = [("go.mod", &*go_mod), ("vendor/modules.txt", LISTING)];
+        check("no go line", &files, None, &[], &["go.vendor_unvalidated"]);
 
         // A replacement for another version of the module was not applied.
         let unapplied = require("replace example.com/jwt v1.0.0 => example.com/fork v1.0.0");
@@ -10362,6 +10479,7 @@ mod tests {
                 &cancellation,
                 GoReconciliationTrigger::DependencyActivation,
             )
+            .expect("Go reconciliation store access")
             .unwrap()
         });
         assert!(
@@ -10393,6 +10511,7 @@ mod tests {
                 &cancellation,
                 GoReconciliationTrigger::DependencyActivation,
             )
+            .expect("Go reconciliation store access")
             .unwrap()
         });
         assert!(
@@ -11177,6 +11296,8 @@ mod tests {
         let source = concat!(
             "package pkg\n",
             "\n",
+            "import _ \"embed\"\n",
+            "\n",
             "//go:embed assets/index.html templates/*.html\n",
             "//go:embed all:static\n",
             "//go:embed \"my assets/a.txt\" `raw/file.txt`\n",
@@ -11214,6 +11335,97 @@ mod tests {
                 "crlf.txt",
                 "indented.txt",
                 "tab-indented.txt",
+                // go/build scans every comment token, so `go list` (Go
+                // 1.26.11) reports a directive after code on its line.
+                "trailing-code.txt",
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon("#23604: staging accepted an escaped apostrophe and rejected non-UTF-8 byte escapes")]
+    fn go_embed_distinguishes_malformed_literals_from_non_utf8_patterns() {
+        let source = r#"package p
+import _ "embed"
+//go:embed * "\'" tail
+//go:embed before "\xff" "\377" after
+//go:embed bad "\xff" "\400"
+//go:embed "it's" `raw\'` "\u00e9" "\U0001F600"
+var files string
+"#;
+        assert_eq!(
+            parse_go_embed_directives(source),
+            ["before", "after", "it's", r"raw\'", "\u{e9}", "\u{1f600}"]
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#23547: //go:embed after code on its line was not staged, only a file importing embed has patterns, and a malformed literal drops the whole directive"
+    )]
+    fn go_embed_directives_follow_go_list_placement_and_import_rules() {
+        // Expected patterns are what `go list` (Go 1.26.11) reports as
+        // EmbedPatterns for each file.
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "package p\n\nimport (\n\t_ \"\\x65mbed\"\n)\n\nvar x = 1 //go:embed a.txt\n/* c */ //go:embed b.txt\nfunc f() { _ = 1 //go:embed c.txt\n}\n",
+                &["a.txt", "b.txt", "c.txt"],
+            ),
+            (
+                "package p\n\nimport _ \"embed\"\n\nvar x = 1 //go:embed * \"unterminated\n//go:embed \"a\"b c.txt\n//go:embed `raw`x\n//go:embed d.txt\nvar y string\n",
+                &["d.txt"],
+            ),
+            ("package p\n\nvar x int //go:embed *\n", &[]),
+            ("package p\n\n//go:embed *\nvar x int\n", &[]),
+            (
+                "package p\n\nimport embed \"example.com/embed\"\n\n//go:embed *\nvar x embed.T\n",
+                &[],
+            ),
+            (
+                "package p\n\nimport \"embed\"\n\n//go:embed a.txt\nvar x embed.FS\nfunc f( {\n",
+                &["a.txt"],
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(parse_go_embed_directives(source), *expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#22757: //go:embed split unquoted patterns only on ASCII space and tab")]
+    fn go_embed_directives_split_on_unicode_white_space_like_go_list() {
+        // Expected patterns are what `go list` (Go 1.26.11) reports as
+        // EmbedPatterns for each line.
+        let source = concat!(
+            "package pkg\n",
+            "\n",
+            "import \"embed\"\n",
+            "\n",
+            "//go:embed nbsp-a.txt\u{a0}nbsp-b.txt\n",
+            "//go:embed\u{a0}after-keyword.txt\n",
+            "//go:embed\u{b}after-vt.txt\n",
+            "//go:embed nel-a.txt\u{85}ideographic-b.txt\u{3000}ls-c.txt\u{2028}ff-d.txt\u{c}\n",
+            "//go:embed zwsp-a.txt\u{200b}zwsp-b.txt\n",
+            "//go:embed \"quoted\u{a0}name.txt\"\u{a0}`raw\u{a0}name.txt`\n",
+            "//go:embed mid\rcr.txt\n",
+            "//go:embedx\u{a0}not-a-directive.txt\n",
+            "var files embed.FS\n",
+        );
+        assert_eq!(
+            parse_go_embed_directives(source),
+            vec![
+                "nbsp-a.txt",
+                "nbsp-b.txt",
+                "after-keyword.txt",
+                "after-vt.txt",
+                "nel-a.txt",
+                "ideographic-b.txt",
+                "ls-c.txt",
+                "ff-d.txt",
+                "zwsp-a.txt\u{200b}zwsp-b.txt",
+                "quoted\u{a0}name.txt",
+                "raw\u{a0}name.txt",
+                "midcr.txt",
             ]
         );
     }
@@ -13214,6 +13426,7 @@ fi
                     &cancellation,
                     GoReconciliationTrigger::ExplicitRefresh,
                 )
+                .expect("Go reconciliation store access")
                 .unwrap()
             })
         };
@@ -13268,7 +13481,7 @@ mod go_work_overlay_tests {
             "toolchain go1.23.1-custom // Go accepts this suffix\n",
             "godebug default=go1.21\n",
             "use . // root\n",
-            "use (\n\t./sub\n\t\"./with space\" // \"quoted\"\n\t../out\\\"side\n\t/already/absolute\n)\n",
+            "use (\n\t./sub\n\t\"./with space\" // \"quoted\"\n\t\"../out\\\"side\"\n\t/already/absolute\n)\n",
             "replace example.test/a => ./local/../local\n",
             "replace example.test/b => example.test/fork v1.2.3\n",
             "replace example.test/c => /elsewhere/c\n",
@@ -13281,18 +13494,61 @@ mod go_work_overlay_tests {
                 "toolchain go1.23.1-custom // Go accepts this suffix\n",
                 "godebug default=go1.21\n",
                 "use \"/ws/te\\\"am\" // root\n",
-                "use (\n\t\"/ws/te\\\"am/sub\"\n\t\"/ws/te\\\"am/with space\" // \"quoted\"\n\t\"/ws/out\\\\\\\"side\"\n\t/already/absolute\n)\n",
+                "use (\n\t\"/ws/te\\\"am/sub\"\n\t\"/ws/te\\\"am/with space\" // \"quoted\"\n\t\"/ws/out\\\"side\"\n\t/already/absolute\n)\n",
                 "replace example.test/a => \"/ws/te\\\"am/./local/../local\"\n",
                 "replace example.test/b => example.test/fork v1.2.3\n",
                 "replace example.test/c => /elsewhere/c\n",
                 "unknown ./directive",
             )
         );
+        // Go refuses a bare quote in an operand, and a rune its lexer rejects
+        // anywhere in the file; this parser leaves such a line, or file, as
+        // written for Go to judge.
+        assert_eq!(
+            rewrite_go_work_paths("use ./a\nuse ../out\\\"side\n", Path::new("/ws"), None).unwrap(),
+            "use \"/ws/a\"\nuse ../out\\\"side\n"
+        );
+        let unlexable = "use ./a\nuse ./b/*\n";
+        assert_eq!(
+            rewrite_go_work_paths(unlexable, Path::new("/ws"), None).unwrap(),
+            unlexable
+        );
         let oversized = "use ./a\n".repeat(BuildFileLimits::default().max_entries + 1);
         assert!(
             rewrite_go_work_paths(&oversized, Path::new("/ws"), None).is_err(),
             "a partly rewritten workfile must not be used"
         );
+    }
+
+    /// Go cleans a relative replacement before the filesystem follows a link
+    /// in it, so `..` after a link leaves the link's lexical parent.
+    #[cfg(unix)]
+    #[test]
+    fn local_replacements_are_cleaned_before_links_resolve() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let project = base.join("project");
+        let module = project.join("mod");
+        std::fs::create_dir_all(module.join("inside")).unwrap();
+        std::fs::create_dir_all(base.join("outside/deep")).unwrap();
+        std::fs::create_dir_all(project.join("a/b/c")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside/deep"), module.join("out")).unwrap();
+        std::os::unix::fs::symlink(project.join("a/b/c"), module.join("in")).unwrap();
+        // Go reads project/mod/inside; the link target's parent is outside.
+        assert!(local_replacement_in_project(
+            &module,
+            "./out/../inside",
+            &project
+        ));
+        // Go reads beside the project; the link target's ancestor holds an
+        // `x` inside it.
+        std::fs::create_dir_all(base.join("x")).unwrap();
+        std::fs::create_dir_all(project.join("x")).unwrap();
+        assert!(!local_replacement_in_project(
+            &module,
+            "./in/../../../x",
+            &project
+        ));
     }
 
     #[cfg(unix)]
@@ -13764,6 +14020,7 @@ mod go_work_overlay_tests {
             &CancellationToken::new(),
             GoReconciliationTrigger::ExplicitRefresh,
         )
+        .expect("Go reconciliation store access")
         .unwrap();
         assert!(!root.join("go.work.sum").exists());
         assert!(

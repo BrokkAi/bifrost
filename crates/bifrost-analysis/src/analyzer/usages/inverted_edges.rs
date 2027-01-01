@@ -33,8 +33,10 @@ pub(crate) use brokk_bifrost_core::analyzer::usages::inverted_edges::{
     UsageReferenceCounts,
 };
 
+use brokk_bifrost_core::analyzer::capabilities::Cancelled;
 use brokk_bifrost_core::analyzer::model::CodeUnitType;
 use brokk_bifrost_core::analyzer::usages::inverted_edges::{TerminalCatalog, terminal_index};
+use brokk_bifrost_core::cancellation::{CancellationToken, optional_is_cancelled};
 
 use crate::analyzer::common::declaration_language_for_file;
 use crate::analyzer::tree_sitter_analyzer::{FileState, enclosing_code_unit_order};
@@ -80,7 +82,9 @@ pub const MAX_CALLSITES: usize = crate::analyzer::usages::DEFAULT_MAX_USAGES;
 
 /// The endpoint-admission contract for one inverted edge build.
 ///
-/// Weight consumers retain a closed graph domain. The public rooted graph uses
+/// Graph and GraphWithCatalog use the same closed endpoints as Closed and
+/// ClosedWithCatalog, but assign sites to enclosing graph declarations.
+/// Bulk dead-code scans keep all enclosers. The public rooted graph uses
 /// an open callee domain so it can start with only its caller frontier and
 /// validate exact resolved targets after the scan. Inbound consumers invert
 /// that shape: every indexed enclosing declaration may be a caller, while the
@@ -89,6 +93,8 @@ pub const MAX_CALLSITES: usize = crate::analyzer::usages::DEFAULT_MAX_USAGES;
 pub enum EdgeNodeDomain<'a, K = String> {
     Closed(&'a HashSet<K>),
     ClosedWithCatalog(&'a HashSet<K>, &'a TerminalCatalog<'a, K>),
+    Graph(&'a HashSet<K>),
+    GraphWithCatalog(&'a HashSet<K>, &'a TerminalCatalog<'a, K>),
     Rooted(&'a HashSet<K>),
     Inbound(&'a HashSet<K>),
 }
@@ -105,7 +111,11 @@ impl<'a, K> EdgeNodeDomain<'a, K> {
     #[doc(hidden)]
     pub fn callers(self) -> &'a HashSet<K> {
         match self {
-            Self::Closed(nodes) | Self::ClosedWithCatalog(nodes, _) | Self::Rooted(nodes) => nodes,
+            Self::Graph(nodes)
+            | Self::GraphWithCatalog(nodes, _)
+            | Self::Closed(nodes)
+            | Self::ClosedWithCatalog(nodes, _)
+            | Self::Rooted(nodes) => nodes,
             Self::Inbound(_) => unreachable!("inbound domains do not enumerate callers"),
         }
     }
@@ -609,47 +619,53 @@ fn build_file_declarations_from_declaration_ranges_with_filter<K: NodeKey>(
 #[doc(hidden)]
 pub fn build_edge_weights<K, KeepFn, ScanFn>(
     files: &[ProjectFile],
+    cancellation: Option<&CancellationToken>,
     keep_file: KeepFn,
     scan: ScanFn,
-) -> UsageEdgeWeights<K>
+) -> Result<UsageEdgeWeights<K>, Cancelled>
 where
     K: NodeKey + Send,
     KeepFn: Fn(&ProjectFile) -> bool + Sync,
     ScanFn: Fn(&ProjectFile) -> Option<PerFileEdges<K>> + Sync,
 {
-    build_edge_output(files, keep_file, scan)
+    build_edge_output(files, cancellation, keep_file, scan)
 }
 
 #[allow(clippy::redundant_closure)] // the closure borrows `scan`; see the note above
 #[doc(hidden)]
 pub fn build_edge_output<K, Output, KeepFn, ScanFn>(
     files: &[ProjectFile],
+    cancellation: Option<&CancellationToken>,
     keep_file: KeepFn,
     scan: ScanFn,
-) -> Output
+) -> Result<Output, Cancelled>
 where
     K: NodeKey + Send,
     Output: UsageEdgeBuildOutput<K>,
     KeepFn: Fn(&ProjectFile) -> bool + Sync,
     ScanFn: Fn(&ProjectFile) -> Option<PerFileEdges<K>> + Sync,
 {
-    // Stream: fold each file into a per-worker partial and drop it, rather than
-    // collecting every file's edges and merging at the end. Peak memory then
-    // tracks the merged result plus one partial per rayon worker, instead of the
-    // whole workspace at once.
-    let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-    let partial = files
-        .par_iter()
-        .filter(|file| context.run(|| keep_file(file)))
-        // Borrow `scan` rather than move it: it's `Sync` but not necessarily `Send`,
-        // and rayon shares one mapper across worker threads.
-        .filter_map(|file| context.run(|| scan(file)))
-        .fold(Output::Partial::default, |mut partial, per_file| {
-            Output::absorb(&mut partial, per_file);
-            partial
-        })
-        .reduce(Output::Partial::default, Output::combine);
-    Output::finish(partial)
+    try_build_edge_output(files, cancellation, keep_file, |file| Ok(scan(file)))
+}
+
+/// Like build_edge_output, but a language walk can stop inside one file.
+/// A stopped walk is never a parse omission or a partial output.
+#[doc(hidden)]
+pub fn try_build_edge_output<K, Output, KeepFn, ScanFn>(
+    files: &[ProjectFile],
+    cancellation: Option<&CancellationToken>,
+    keep_file: KeepFn,
+    scan: ScanFn,
+) -> Result<Output, Cancelled>
+where
+    K: NodeKey + Send,
+    Output: UsageEdgeBuildOutput<K>,
+    KeepFn: Fn(&ProjectFile) -> bool + Sync,
+    ScanFn: Fn(&ProjectFile) -> Result<Option<PerFileEdges<K>>, Cancelled> + Sync,
+{
+    let (output, _) =
+        scan_files::<K, Output, _, _>(files, cancellation, keep_file, scan, |_, _| {})?;
+    Ok(output)
 }
 
 /// Drive a whole-workspace edge build while retaining the identities of files
@@ -661,51 +677,85 @@ where
 #[doc(hidden)]
 pub fn build_edge_output_with_completeness<K, Output, KeepFn, ScanFn>(
     files: &[ProjectFile],
+    cancellation: Option<&CancellationToken>,
     keep_file: KeepFn,
     scan: ScanFn,
-) -> UsageEdgeBuildResult<Output>
+) -> Result<UsageEdgeBuildResult<Output>, Cancelled>
 where
     K: NodeKey + Send,
     Output: UsageEdgeBuildOutput<K>,
     KeepFn: Fn(&ProjectFile) -> bool + Sync,
     ScanFn: Fn(&ProjectFile) -> Option<PerFileEdges<K>> + Sync,
 {
-    // Streamed for the same reason as `build_edge_output`: the omitted-file
-    // identities are small and must be kept, but the per-file edge maps are not
-    // and must not accumulate.
-    let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-    let (partial, mut omitted_files) = files
-        .par_iter()
-        .filter(|file| context.run(|| keep_file(file)))
-        .map(|file| context.run(|| scan(file).map_or_else(|| Err(file.clone()), Ok)))
-        .fold(
-            || (Output::Partial::default(), Vec::new()),
-            |(mut partial, mut omitted), result| {
-                match result {
-                    Ok(per_file) => Output::absorb(&mut partial, per_file),
-                    Err(file) => omitted.push(file),
-                }
-                (partial, omitted)
-            },
-        )
-        .reduce(
-            || (Output::Partial::default(), Vec::new()),
-            |(left_partial, mut left_omitted), (right_partial, right_omitted)| {
-                left_omitted.extend(right_omitted);
-                (Output::combine(left_partial, right_partial), left_omitted)
-            },
-        );
+    let (output, mut omitted_files) = scan_files::<K, Output, _, _>(
+        files,
+        cancellation,
+        keep_file,
+        |file| Ok(scan(file)),
+        |missing, file| missing.push(file.clone()),
+    )?;
     omitted_files.sort_unstable();
     omitted_files.dedup();
-    let output = Output::finish(partial);
-    if omitted_files.is_empty() {
+    Ok(if omitted_files.is_empty() {
         UsageEdgeBuildResult::Complete(output)
     } else {
         UsageEdgeBuildResult::Uncacheable {
             output,
             omitted_files,
         }
-    }
+    })
+}
+
+// Ordinary scans do not retain omitted files. The completeness path needs
+// their identities, but both stream edges into a single partial per worker.
+fn scan_files<K, Output, KeepFn, ScanFn>(
+    files: &[ProjectFile],
+    cancellation: Option<&CancellationToken>,
+    keep_file: KeepFn,
+    scan: ScanFn,
+    on_missing: impl Fn(&mut Vec<ProjectFile>, &ProjectFile) + Sync,
+) -> Result<(Output, Vec<ProjectFile>), Cancelled>
+where
+    K: NodeKey + Send,
+    Output: UsageEdgeBuildOutput<K>,
+    KeepFn: Fn(&ProjectFile) -> bool + Sync,
+    ScanFn: Fn(&ProjectFile) -> Result<Option<PerFileEdges<K>>, Cancelled> + Sync,
+{
+    let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+    let check = || {
+        if optional_is_cancelled(cancellation) {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let empty = || (Output::Partial::default(), Vec::new());
+    let (partial, omitted) = files
+        .par_iter()
+        .try_fold(empty, |(mut partial, mut omitted), file| {
+            context.run(|| {
+                check()?;
+                if keep_file(file) {
+                    check()?;
+                    let edges = scan(file)?;
+                    check()?;
+                    match edges {
+                        Some(edges) => Output::absorb(&mut partial, edges),
+                        None => on_missing(&mut omitted, file),
+                    }
+                }
+                Ok((partial, omitted))
+            })
+        })
+        .try_reduce(empty, |(left, mut omitted), (right, more)| {
+            context.run(check)?;
+            omitted.extend(more);
+            Ok((Output::combine(left, right), omitted))
+        })?;
+    check()?;
+    let output = Output::finish(partial);
+    check()?;
+    Ok((output, omitted))
 }
 
 #[allow(clippy::redundant_closure)] // the closure borrows `scan`; see the note below
@@ -762,6 +812,43 @@ where
     K: NodeKey,
     S: FnOnce(&FileEdgeScanInput<'_, K>) -> PerFileEdges<K>,
 {
+    try_collect_file_edges_with_domain(file, domain, parsed, declarations, |input| {
+        Ok::<_, std::convert::Infallible>(scan(input))
+    })
+    .unwrap()
+}
+
+#[doc(hidden)]
+pub fn try_collect_file_edges_with_domain<K, S, E>(
+    file: &ProjectFile,
+    domain: EdgeNodeDomain<'_, K>,
+    parsed: &dyn ParsedTreeHandle,
+    mut declarations: FileDeclarations<K>,
+    scan: S,
+) -> Result<PerFileEdges<K>, E>
+where
+    K: NodeKey,
+    S: FnOnce(&FileEdgeScanInput<'_, K>) -> Result<PerFileEdges<K>, E>,
+{
+    // Rooted and relevance graphs share caller ownership. Only a graph declaration
+    // becomes a node. A site inside a field, property or other non-node
+    // declaration -- a Java field initializer, an enum constant's arguments --
+    // therefore belongs to the innermost enclosing graph declaration, the
+    // rule the native graph applies to its own enclosers. Without this the
+    // site names a caller that can never be in the graph and is dropped
+    // while the graph still reports complete (#22199, #23425). Definitions are kept:
+    // they still exclude a reference inside a callee's own declaration.
+    if matches!(
+        domain,
+        EdgeNodeDomain::Rooted(_) | EdgeNodeDomain::Graph(_) | EdgeNodeDomain::GraphWithCatalog(..)
+    ) {
+        let enclosing_units = &declarations.enclosing_units;
+        declarations.enclosers.retain(|entry| {
+            enclosing_units
+                .get(entry)
+                .is_none_or(crate::analyzer::usages::workspace_graph::is_graph_declaration)
+        });
+    }
     // A closed or inbound domain groups its callees by terminal name, and where
     // a rendered qualified name's terminal segment starts is decided by the
     // spelling rules of the language that named the declaration -- the same
@@ -772,13 +859,14 @@ where
         .expect("edge scans require registered language knowledge");
     let default_catalog;
     let (callers, callees, catalog) = match domain {
-        EdgeNodeDomain::Closed(nodes) => {
+        EdgeNodeDomain::Graph(nodes) | EdgeNodeDomain::Closed(nodes) => {
             default_catalog = terminal_index(knowledge, nodes, |_| {
                 knowledge.terminal_catalog_kinds(&[CodeUnitType::Function])
             });
             (Some(nodes), Some(nodes), &default_catalog)
         }
-        EdgeNodeDomain::ClosedWithCatalog(nodes, catalog) => (Some(nodes), Some(nodes), catalog),
+        EdgeNodeDomain::GraphWithCatalog(nodes, catalog)
+        | EdgeNodeDomain::ClosedWithCatalog(nodes, catalog) => (Some(nodes), Some(nodes), catalog),
         EdgeNodeDomain::Rooted(callers) => {
             default_catalog = HashMap::default();
             (Some(callers), None, &default_catalog)
@@ -802,12 +890,12 @@ where
         &declarations,
         catalog,
     );
-    let mut out = scan(&input);
+    let mut out = scan(&input)?;
     // The same-name memo indexes `declarations`, which dies here; dropping it
     // keeps it from outliving its input in the merged per-file results.
     out.same_name_definitions = Default::default();
     out.path = crate::path_utils::rel_path_string(file);
-    out
+    Ok(out)
 }
 
 /// Parse `file` on demand, build its edges via [`collect_file_edges`], and drop the
@@ -2050,6 +2138,38 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#22368: cancellation during the last file must reject even a successful scan")]
+    fn cancelled_last_file_cannot_publish_a_graph() {
+        let cache = usage_edges_cache();
+        let targets = HashSet::from_iter(["target".to_string()]);
+        let files = [ProjectFile::new(std::env::temp_dir(), "last.rs")];
+        let cancellation = CancellationToken::new();
+        let answer = cache_complete_usage_edges(&cache, &targets, || {
+            let result = build_edge_output_with_completeness(
+                &files,
+                Some(&cancellation),
+                |_| true,
+                |_| {
+                    cancellation.cancel();
+                    Some(per_file_with_edge("last.rs", "caller", "target", 3))
+                },
+            );
+            assert!(matches!(result, Err(Cancelled)));
+            result.ok()
+        });
+        assert!(cancellation.cancellation_observed());
+        assert!(answer.is_none());
+        assert_eq!(cache.entry_count(), 0);
+        let rebuilt = cache_complete_usage_edges(&cache, &targets, || {
+            Some(UsageEdgeBuildResult::Complete(cached_edges_fixture()))
+        })
+        .unwrap();
+        let warm =
+            cache_complete_usage_edges(&cache, &targets, || panic!("expected warm hit")).unwrap();
+        assert!(Arc::ptr_eq(&rebuilt, &warm));
+    }
+
+    #[test]
     fn incomplete_file_results_are_observable_and_never_published() {
         let root = std::env::temp_dir();
         let missing = ProjectFile::new(root.clone(), "missing.rs");
@@ -2057,11 +2177,13 @@ mod tests {
         let files = vec![missing.clone(), present.clone(), missing.clone()];
         let result = build_edge_output_with_completeness::<String, UsageEdges, _, _>(
             &files,
+            None,
             |_| true,
             |file| {
                 (file == &present).then(|| per_file_with_edge("present.rs", "caller", "target", 3))
             },
-        );
+        )
+        .unwrap();
 
         let UsageEdgeBuildResult::Uncacheable {
             output,
@@ -2121,6 +2243,7 @@ mod tests {
         ];
         let ordinary: UsageEdges = build_edge_output(
             &files,
+            None,
             |_| true,
             |file| {
                 Some(per_file_with_edge(
@@ -2130,9 +2253,11 @@ mod tests {
                     3,
                 ))
             },
-        );
+        )
+        .unwrap();
         let checked: UsageEdgeBuildResult<UsageEdges> = build_edge_output_with_completeness(
             &files,
+            None,
             |_| true,
             |file| {
                 Some(per_file_with_edge(
@@ -2142,7 +2267,8 @@ mod tests {
                     3,
                 ))
             },
-        );
+        )
+        .unwrap();
         let UsageEdgeBuildResult::Complete(checked) = checked else {
             panic!("all successful files should be complete");
         };

@@ -2196,7 +2196,7 @@ mod tests {
     #[test]
     fn workspace_authorities_repeat_the_same_snapshot_answers() {
         let project = fixture("package repro\ntype Other interface { Missing() }\n");
-        let go = GoAnalyzer::new(project.project_dyn());
+        let go = GoAnalyzer::new(project.certified_project_dyn());
         go.set_selection_error(String::new());
         for (family, subject) in questions() {
             let first = answer(&go, family, Language::Go, &subject).expect("Go fact answer");
@@ -2217,14 +2217,14 @@ mod tests {
     #[test]
     fn a_comment_above_declarations_preserves_workspace_authority_answers() {
         let project = fixture("package repro\ntype Other interface { Missing() }\n");
-        let base = GoAnalyzer::new(project.project_dyn());
+        let base = GoAnalyzer::new(project.certified_project_dyn());
         base.set_selection_error(String::new());
         let before = questions()
             .into_iter()
             .map(|(family, subject)| answer(&base, family, Language::Go, &subject))
             .collect::<Vec<_>>();
         project.file("other.go").write("// comment before the first declaration\npackage repro\ntype Other interface { Missing() }\n").unwrap();
-        let head = GoAnalyzer::new(project.project_dyn());
+        let head = GoAnalyzer::new(project.certified_project_dyn());
         head.set_selection_error(String::new());
         let after = questions()
             .into_iter()
@@ -2237,7 +2237,7 @@ mod tests {
     #[hardwon("#7496: a warm hierarchy answer ignored an unimported interface edit")]
     fn an_unimported_interface_edit_changes_the_hierarchy_certificate() {
         let project = fixture("package repro\ntype Other interface { Missing() }\n");
-        let base = GoAnalyzer::new(project.project_dyn());
+        let base = GoAnalyzer::new(project.certified_project_dyn());
         let subject = FactSubject::Named {
             name: "example.com/repro.Target".into(),
         };
@@ -2248,7 +2248,7 @@ mod tests {
             &subject,
         )
         .unwrap();
-        let base_workspace = project.workspace_analyzer(Default::default());
+        let base_workspace = project.certified_workspace_analyzer(Default::default());
         assert_eq!(
             verify_fact(
                 &base_workspace,
@@ -2263,7 +2263,7 @@ mod tests {
             .file("other.go")
             .write("package repro\ntype Other interface { Ping() }\n")
             .unwrap();
-        let head_workspace = project.workspace_analyzer(Default::default());
+        let head_workspace = project.certified_workspace_analyzer(Default::default());
         assert_ne!(
             verify_fact(
                 &head_workspace,
@@ -2274,7 +2274,7 @@ mod tests {
             ),
             brokk_bifrost_analysis::analyzer::ReadVerdict::Unchanged
         );
-        let head = GoAnalyzer::new(project.project_dyn());
+        let head = GoAnalyzer::new(project.certified_project_dyn());
         assert_ne!(
             Some(before),
             answer(
@@ -2297,7 +2297,7 @@ mod tests {
                 "package extra\ntype Other struct {}\n",
             )
             .build();
-        let base = GoAnalyzer::new(project.project_dyn());
+        let base = GoAnalyzer::new(project.certified_project_dyn());
         let subjects = [
             (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Whole),
             (WorkspaceFactFamily::GoImportFacts, FactSubject::Whole),
@@ -2307,13 +2307,13 @@ mod tests {
             .iter()
             .map(|(family, subject)| answer(&base, *family, Language::Go, subject).unwrap())
             .collect::<Vec<_>>();
-        let base_workspace = project.workspace_analyzer(Default::default());
+        let base_workspace = project.certified_workspace_analyzer(Default::default());
         project
             .file("extra/other_test.go")
             .write("package extra_test\ntype Other struct {}\n")
             .unwrap();
-        let head_workspace = project.workspace_analyzer(Default::default());
-        let head = GoAnalyzer::new(project.project_dyn());
+        let head_workspace = project.certified_workspace_analyzer(Default::default());
+        let head = GoAnalyzer::new(project.certified_project_dyn());
         for ((family, subject), before) in subjects.iter().zip(before) {
             assert_ne!(
                 verify_fact(
@@ -2342,7 +2342,7 @@ mod tests {
             .file("target.go", "package repro\ntype Target struct {}\n")
             .file("other/other.go", "package other\n")
             .build();
-        let base = project.workspace_analyzer(Default::default());
+        let base = project.certified_workspace_analyzer(Default::default());
         let family = WorkspaceFactFamily::GoReverseImports;
         let subject = FactSubject::Whole;
         let before = answer(base.analyzer(), family, Language::Go, &subject).unwrap();
@@ -2354,7 +2354,7 @@ mod tests {
             .file("other/other.go")
             .write("package other\nimport \"example.com/repro\"\nvar value repro.Target\n")
             .unwrap();
-        let head = project.workspace_analyzer(Default::default());
+        let head = project.certified_workspace_analyzer(Default::default());
         let after = answer(head.analyzer(), family, Language::Go, &subject)
             .expect("the changed head has a complete reverse-import answer");
         assert_ne!(before, after);
@@ -2625,7 +2625,7 @@ mod tests {
                 "package main\nimport \"example.com/repro/pkg\"\nvar value pkg.Target\n",
             )
             .build();
-        let go = GoAnalyzer::new(project.project_dyn());
+        let go = GoAnalyzer::new(project.certified_project_dyn());
         let main = project.file("main.go");
         let target = project.file("pkg/target.go");
         let metadata_answers = |reads: &brokk_bifrost_analysis::analyzer::ReadLedger| {

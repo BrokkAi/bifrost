@@ -45,7 +45,9 @@ use brokk_bifrost_cpp::graph::resolver::{
     cpp_member_call_callee, is_recovered_declaration_scope_container,
 };
 use brokk_bifrost_cpp::raii::CppTemporaryFreeCallIndex;
-use brokk_bifrost_cpp::structural::{constructor_scope_matches_name, declarator_name_node};
+use brokk_bifrost_cpp::structural::{
+    constructor_scope_matches_name, declarator_binds_reference, declarator_name_node,
+};
 use tree_sitter::Node;
 
 use crate::analyzer::cpp::expression_branch_facts::has_atomic_qualifier;
@@ -778,6 +780,11 @@ struct MemberDeclaration {
     /// A `static` data member is one class-wide slot addressed by nothing, so
     /// it is a [`MemoryLocationKind::Static`] rather than a field of a base.
     is_static: bool,
+    /// Whether a `static` member sits inside a template declaration: a class
+    /// template, a partial or explicit specialization, or a class nested in
+    /// one. Such a member has one slot per specialization, and the
+    /// declaration anchor names all of them at once.
+    in_template: bool,
     /// Whether writing the member is the very object the written expression
     /// denotes: a pointer or reference member, or a member of fundamental
     /// type. Combined with `is_c_source` at the use site, this is the member's
@@ -1063,7 +1070,7 @@ impl CppScalarTypeIndex {
             }
             if node.kind() == "declaration" {
                 for declarator in cpp_local_declarators(node) {
-                    if cpp_declarator_contains_kind(declarator, "reference_declarator")
+                    if declarator_binds_reference(declarator)
                         && let Some(initializer) = cpp_declarator_initializer(node, declarator)
                     {
                         reference_binding_operands
@@ -1724,6 +1731,10 @@ struct CppFileNames {
     names: HashMap<Box<str>, Vec<CppFileName>>,
 }
 
+fn cpp_scoped_enum(node: Node<'_>) -> bool {
+    has_direct_token(node, "class") || has_direct_token(node, "struct")
+}
+
 impl CppFileNames {
     fn build(source: &str, root: Node<'_>) -> Self {
         let mut result = Self::default();
@@ -1736,7 +1747,7 @@ impl CppFileNames {
                 pending.extend(named_children(node));
             }
             let (kind, names) = if node.kind() == "enum_specifier" {
-                if has_direct_token(node, "class") || has_direct_token(node, "struct") {
+                if cpp_scoped_enum(node) {
                     continue;
                 }
                 let Some(body) = node.child_by_field_name("body") else {
@@ -2191,6 +2202,8 @@ fn record_member_declarations(
         return;
     };
     let is_static = has_storage_class(source, node, "static");
+    let in_template = is_static
+        && brokk_bifrost_core::analyzer::tree_walk::has_ancestor_kind(node, "template_declaration");
     let namespace = enclosing_namespace_path(source, node);
     for declarator in cpp_local_declarators(node) {
         let Some(name_node) = declarator_name_node(declarator) else {
@@ -2211,6 +2224,7 @@ fn record_member_declarations(
             anchor,
             type_name: declared_type_name(source, node),
             is_static,
+            in_template,
             identity_preserved: is_c_source
                 || cpp_declarator_preserves_identity(declarator)
                 || (!cpp_declarator_contains_kind(declarator, "array_declarator")
@@ -3536,12 +3550,55 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     | "class_specifier"
                     | "struct_specifier"
                     | "union_specifier"
-                    | "enum_specifier"
                     | "structured_binding_declarator"
-                    | "enumerator"
                     | "ERROR"
-            ) {
+            ) || (node.kind() == "enum_specifier" && node.child_by_field_name("name").is_some())
+            {
                 self.record_skipped_proof_declaration(node, body);
+            }
+            if matches!(node.kind(), "declaration" | "type_definition")
+                && let Some((scope_start, scope_end)) = cpp_local_scope(node, body)
+            {
+                self.record_macro_declarator_shadows(node, scope_start, scope_end);
+            }
+            // A C++ class owns its enumerators. A C struct does not introduce
+            // a scope for them. Neither prototypes nor scoped enums inject names.
+            if (!self.is_c_source
+                && matches!(
+                    node.kind(),
+                    "class_specifier" | "struct_specifier" | "union_specifier"
+                ))
+                || node.kind() == "parameter_list"
+                || (node.kind() == "enum_specifier" && cpp_scoped_enum(node))
+            {
+                return Ok(WalkControl::SkipChildren);
+            }
+            if node.kind() == "enumerator" {
+                if let Some(name_node) = node.child_by_field_name("name")
+                    && let Some(name) = nonempty_node_text(self.source, name_node)
+                    && let Some((scope_start, scope_end)) = cpp_local_scope(node, body)
+                {
+                    let metadata = self.session.add_value_mapping(builder, name_node)?;
+                    let value = self.session.add_value_with_metadata(
+                        builder,
+                        metadata,
+                        SemanticValueKind::Constant,
+                    )?;
+                    self.locals
+                        .entry(name.into())
+                        .or_default()
+                        .push(LocalBinding {
+                            declaration_start: name_node.start_byte(),
+                            // The initializer can still refer to an outer namesake.
+                            visible_from: node.end_byte(),
+                            scope_start,
+                            scope_end,
+                            value,
+                        });
+                } else {
+                    self.record_skipped_proof_declaration(node, body);
+                }
+                return Ok(WalkControl::Continue);
             }
             // A catch clause's parameter binds the in-flight exception object.
             // It is deliberately bound without an allocation and without any
@@ -3945,6 +4002,38 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     scope_start,
                     scope_end,
                 });
+        }
+    }
+
+    /// Macros can rename a declaration's local to a different identifier than
+    /// the syntax tree records. Record an unknown proof shadow at the raw
+    /// declarator name for object-like macros and invoked function-like macros.
+    /// A bare function-like macro name is still an ordinary declarator.
+    fn record_macro_declarator_shadows(
+        &mut self,
+        declaration: Node<'tree>,
+        scope_start: usize,
+        scope_end: usize,
+    ) {
+        for name in cpp_local_declarators(declaration)
+            .into_iter()
+            .filter_map(declarator_name_node)
+        {
+            let Some(text) = nonempty_node_text(self.source, name) else {
+                continue;
+            };
+            if self.object_like_macros.contains(text)
+                || (self.function_like_macros.contains(text)
+                    && std::iter::successors(name.next_sibling(), |n| n.next_sibling())
+                        .find(|n| n.kind() != "comment")
+                        .is_some_and(|n| matches!(n.kind(), "parameter_list" | "argument_list")))
+            {
+                self.proof_unknown_shadows.push(ProofShadow {
+                    visible_from: name.end_byte(),
+                    scope_start,
+                    scope_end,
+                });
+            }
         }
     }
 
@@ -5847,12 +5936,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // The declaration anchor keeps one identity for every access in
             // this procedure; only identity across procedures is unmodeled,
             // and the location records its own gap for that (#22699).
-            let location = self.session.add_unmodeled_static_memory_location(
-                builder,
-                point,
-                declaration.anchor,
-                "C++ static member identity across procedures is not modeled",
-            )?;
+            //
+            // A template's static member is one slot per specialization, but
+            // the owner type here is the template's name without arguments,
+            // and arguments spelled differently can still name one type. So
+            // each access gets its own location, and that location's gap
+            // reports the specialization identity as unmodeled too (#22700).
+            let (anchor, detail) = if declaration.in_template {
+                (
+                    source_anchor(name_node, 0).map_err(CppLoweringError::Invalid)?,
+                    "C++ static member identity is not modeled across procedures or across specializations of a template",
+                )
+            } else {
+                (
+                    declaration.anchor,
+                    "C++ static member identity across procedures is not modeled",
+                )
+            };
+            let location = self
+                .session
+                .add_unmodeled_static_memory_location(builder, point, anchor, detail)?;
             return Ok(Some(MemoryTarget {
                 location,
                 kind: MemoryAccessKind::Static,
@@ -6358,7 +6461,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         },
                     )?;
                 }
-                if cpp_declarator_contains_kind(declarator, "reference_declarator")
+                if declarator_binds_reference(declarator)
                     && !initializer.is_some_and(cpp_initializer_is_prvalue)
                 {
                     self.add_gap(
@@ -12032,7 +12135,30 @@ int enum_shadow(void) { enum { F = 3 }; return F; }
                 _ => "F",
             };
             assert!(p.values.iter().any(|v| text(v.id) == identifier));
-            assert!(!effects(p).iter().any(|effect| matches!(effect, SemanticEffect::ValueFlow { source, target, .. } if text(*target) == identifier && matches!(p.values[source.index()].kind, SemanticValueKind::Constant))), "{name}");
+            let constant_origins = effects(p)
+                .iter()
+                .filter_map(|effect| {
+                    let SemanticEffect::ValueFlow { source, target, .. } = effect else {
+                        return None;
+                    };
+                    let value = &p.values[source.index()];
+                    (text(*target) == identifier
+                        && matches!(value.kind, SemanticValueKind::Constant))
+                    .then(|| {
+                        p.source_mappings[value.source.index()]
+                            .locator
+                            .anchor()
+                            .span()
+                            .start_byte() as usize
+                    })
+                })
+                .collect::<Vec<_>>();
+            let expected = match name {
+                "loop_shadow" => vec![C.find("n = 2").unwrap()],
+                "enum_shadow" => vec![C.find("F = 3").unwrap()],
+                _ => vec![],
+            };
+            assert_eq!(constant_origins, expected, "{name}");
         }
     }
 

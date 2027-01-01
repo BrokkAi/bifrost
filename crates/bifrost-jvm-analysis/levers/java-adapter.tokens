@@ -46,3 +46,6 @@
 20613-java-record-header-member-inventory
 21601-jvm-native-declaration-only
 21770-java-recovered-scope-visibility
+21603-jvm-bodiless-declaration-only
+# #23582: the Java lowerer resolves a name in a switch arm to a guard instanceof binding proven when true, changing value semantics for unchanged source.
+23582-java-guard-pattern-scope

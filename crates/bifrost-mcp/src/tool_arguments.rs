@@ -43,6 +43,8 @@ pub struct GitHistoryOverlay {
 
 #[derive(Clone, Copy)]
 enum ToolPathArgument {
+    /// Exact indexed workspace keys. Relative paths are literal, including rev:path.
+    IndexedPathArray(&'static str),
     StringArray(&'static str),
     /// Complexity selectors accept directories, including the workspace root.
     ComplexityArray(&'static str),
@@ -82,6 +84,7 @@ fn tool_path_arguments(tool_name: &str) -> &'static [ToolPathArgument] {
         "list_symbols" => LIST_SYMBOLS,
         "scan_usages_by_reference" => SCAN_USAGES_BY_REFERENCE,
         "scan_usages_by_location" => SCAN_USAGES_BY_LOCATION,
+        "file_graph" => &[ToolPathArgument::IndexedPathArray("paths")],
         // `usage_graph` takes the same `paths` selector as the scan tools, so
         // it accepts the same absolute spellings inside the workspace (#3092).
         "usage_graph" => USAGE_GRAPH,
@@ -110,6 +113,9 @@ pub fn normalize_tool_arguments(
 ) -> Result<Value, String> {
     for path_argument in tool_path_arguments(tool_name) {
         match *path_argument {
+            ToolPathArgument::IndexedPathArray(field) => {
+                normalize_string_array_field_with(&mut arguments, field, normalize_indexed_path)?
+            }
             ToolPathArgument::StringArray(field) => {
                 normalize_string_array_field(&mut arguments, field, workspace_root)?
             }
@@ -241,7 +247,8 @@ pub fn normalize_tool_arguments_for_cli(
             )?,
             // `lsp` has no revision paths or overlays; the shared pass below
             // validates the request and normalizes `filePath` as the MCP path does.
-            ToolPathArgument::GetFileContents
+            ToolPathArgument::IndexedPathArray(_)
+            | ToolPathArgument::GetFileContents
             | ToolPathArgument::WorkspaceFile(_)
             | ToolPathArgument::LspRequest => {}
         }
@@ -925,6 +932,23 @@ fn normalize_mcp_path_argument(raw: &str, workspace_root: &Path) -> Result<Optio
     normalize_absolute_literal_path(trimmed, workspace_root).map(Some)
 }
 
+fn normalize_indexed_path(raw: &str) -> Result<Option<String>, String> {
+    // Host path syntax decides: on Unix `C:main.py` and `\x.py` are file names
+    // that file_graph can emit, while on Windows any root or prefix (`/x`,
+    // `\x`, `C:x`, `C:\x`, UNC, verbatim) is not a workspace-relative key.
+    if matches!(
+        Path::new(raw).components().next(),
+        Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+    ) {
+        return Err("file_graph paths must be workspace-relative keys from `files`".to_owned());
+    }
+    #[cfg(windows)]
+    if raw.contains('\\') {
+        return Ok(Some(raw.replace('\\', "/")));
+    }
+    Ok(None)
+}
+
 fn normalize_absolute_literal_path(raw: &str, workspace_root: &Path) -> Result<String, String> {
     let path = Path::new(raw);
     crate::mcp_common::before_path_probe();
@@ -1028,6 +1052,100 @@ fn slash_separators(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn file_graph_literal_keys_survive_cli_and_repeated_normalization() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let literals = [
+            "C:main.py",
+            "HEAD:x.py",
+            r"a\b.py",
+            "src/draft[1].py",
+            " x ",
+        ];
+        let expected = json!({"paths":literals});
+        let (cli, overlays) =
+            super::normalize_tool_arguments_for_cli("file_graph", expected.clone(), &root).unwrap();
+        assert!(overlays.is_empty());
+        assert_eq!(cli, expected);
+        let normalized = super::normalize_tool_arguments("file_graph", cli, &root).unwrap();
+        assert_eq!(normalized, expected);
+        assert_eq!(
+            super::normalize_tool_arguments("file_graph", normalized, &root).unwrap(),
+            expected
+        );
+
+        std::fs::write(root.join("main.py"), "").unwrap();
+        std::os::unix::fs::symlink("main.py", root.join("alias.py")).unwrap();
+        for path in [
+            root.join("main.py"),
+            temp.path().to_owned(),
+            root.join("alias.py"),
+            root.join(r"a\b.py"),
+            root.clone(),
+            root.join("src/"),
+        ] {
+            let args = json!({"paths":[path]});
+            let error = "file_graph paths must be workspace-relative keys from `files`";
+            assert_eq!(
+                super::normalize_tool_arguments("file_graph", args.clone(), &root).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                super::normalize_tool_arguments_for_cli("file_graph", args, &root).unwrap_err(),
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn file_graph_rooted_keys_are_refused_on_every_host() {
+        let root = std::env::temp_dir();
+        let error = "file_graph paths must be workspace-relative keys from `files`";
+        let refused: &[&str] = if cfg!(windows) {
+            &[
+                "/src/lib.rs",
+                r"\src\lib.rs",
+                "C:main.py",
+                r"C:\src\lib.rs",
+                r"\\server\share\lib.rs",
+                r"\\?\C:\src\lib.rs",
+            ]
+        } else {
+            &["/src/lib.rs"]
+        };
+        for raw in refused {
+            let args = json!({"paths":[raw]});
+            assert_eq!(
+                super::normalize_tool_arguments("file_graph", args.clone(), &root).unwrap_err(),
+                error,
+                "{raw}"
+            );
+            assert_eq!(
+                super::normalize_tool_arguments_for_cli("file_graph", args, &root).unwrap_err(),
+                error,
+                "{raw}"
+            );
+        }
+        let (relative, expected) = if cfg!(windows) {
+            (
+                json!({"paths":[r"src\lib.rs", r"src\"]}),
+                json!({"paths":["src/lib.rs", "src/"]}),
+            )
+        } else {
+            let keys = json!({"paths":[r"\x.py", r"C:\x.py", "C:main.py"]});
+            (keys.clone(), keys)
+        };
+        let normalized = super::normalize_tool_arguments("file_graph", relative, &root).unwrap();
+        assert_eq!(normalized, expected);
+        assert_eq!(
+            super::normalize_tool_arguments("file_graph", normalized, &root).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn synthetic_tree_normalizes_host_absolute_query_path() {
         use brokk_bifrost_analysis::revision_input::image::{

@@ -605,7 +605,9 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
 
     /// Opens every write whose receiver name was bound to a class that has a
     /// decorator not proven to keep it. The decorators run before the name is
-    /// bound, so such a write may reach any object (#22787).
+    /// bound, so such a write may reach any object (#22787). A class statement
+    /// with a creation input, such as a metaclass or a base that may carry one,
+    /// can bind the name to another object as well (#22986).
     ///
     /// A decorator proof holds only while no write replaces the decorator's
     /// import, so opening one write can defeat another class's proof. The writes
@@ -646,15 +648,21 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         })
     }
 
-    /// The written classes that have decorators. `None` when `step` refused or a
-    /// proof stopped.
+    /// The written classes that have decorators or creation inputs. A class
+    /// with creation inputs has no proof. `None` when `step` refused or a proof
+    /// stopped. Its reads belong to the scan, which the whole Python scope
+    /// certifies.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: selected mutation inventory"
+    )]
     fn decorated_classes<'a>(
         &self,
         class_writes: &'a ClassWrites,
         step: &mut impl FnMut() -> bool,
     ) -> Result<Option<Vec<DecoratedClass<'a>>>> {
         use crate::analyzer::store::python_member_rows::{
-            class_decorator_expressions, class_decorator_proofs,
+            PLAIN_CLASS_CREATION_SQL, class_decorator_expressions, class_decorator_proofs,
         };
         let mut classes = Vec::new();
         for (&(ordinal, class_site), writes) in class_writes {
@@ -664,6 +672,22 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
             let mount = self
                 .selection
                 .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+            // A metaclass, including one inherited through any base, can
+            // return another object from `__new__`; no metaclass is admitted.
+            let plain = self
+                .selection
+                .connection()
+                .prepare_cached(PLAIN_CLASS_CREATION_SQL)?
+                .query_row(rusqlite::params![mount.blob_id(), class_site], |row| {
+                    row.get::<_, bool>(0)
+                })?;
+            if !plain {
+                classes.push(DecoratedClass {
+                    kept_by: None,
+                    writes,
+                });
+                continue;
+            }
             let decorators =
                 class_decorator_expressions(self.selection, mount.blob_id(), class_site)?;
             if decorators.is_empty() {
@@ -2535,9 +2559,7 @@ mod tests {
             let blob: i64 = connection
                 .query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0))
                 .unwrap();
-            for site in [102, 103] {
-                connection.execute("INSERT INTO python_member_sites(blob_id,site,scope,start_byte,end_byte) VALUES(?1,?2,100,0,1)", rusqlite::params![blob,site]).unwrap();
-            }
+            connection.execute("INSERT INTO python_member_sites(blob_id,site,scope,start_byte,end_byte) VALUES(?1,102,100,0,1)", [blob]).unwrap();
             connection.execute("INSERT INTO python_member_type_slots(blob_id,slot,site) VALUES(?1,105,102)", [blob]).unwrap();
             connection.execute("INSERT INTO python_member_decorators(blob_id,declaration,ordinal,expression_site,value_slot,role) VALUES(?1,103,0,102,105,0)", [blob]).unwrap();
             connection.execute("INSERT INTO python_unit_summary_roots(summary_id,root_slot,root_path,authority,ordered,observation,target_digest) VALUES(9575,0,'','workspace',1,'runtime',?1)", [[0_u8;32].as_slice()]).unwrap();
@@ -2993,9 +3015,11 @@ mod tests {
                 rusqlite::params![blob, crate::analyzer::store::python_binding_rows::NATIVE_SOURCE_FORMAT],
             ).unwrap();
             tx.execute("INSERT INTO resolution_binding_scopes(blob_id,scope,parent_scope) VALUES(?1,100,NULL)", [blob]).unwrap();
-            for site in [100, 101] {
+            for site in [100, 101, 103] {
                 tx.execute("INSERT INTO python_member_sites(blob_id,site,scope,start_byte,end_byte) VALUES(?1,?2,100,0,1)", rusqlite::params![blob,site]).unwrap();
             }
+            // The receiver names a plain class: no metaclass, keyword or base.
+            tx.execute("INSERT INTO python_member_classes(blob_id,class,metaclass,bases_complete) VALUES(?1,103,NULL,1)", [blob]).unwrap();
             for (site, role) in [(102, 0), (103, 1), (104, 1)] {
                 tx.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,?2,?3,0)", rusqlite::params![blob,site,role]).unwrap();
             }

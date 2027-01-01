@@ -248,7 +248,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = CppEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, nodes, keep_file))
+    resolver.build_edges(analyzer, nodes, keep_file)
 }
 
 pub(crate) fn build_rooted_cpp_usage_edges<F>(
@@ -262,7 +262,7 @@ where
 {
     let _scope = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
     let resolver = CppEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(
+    resolver.build_rooted_edges(
         analyzer,
         callers,
         keep_file,
@@ -276,7 +276,7 @@ where
                 )
             })
         },
-    ))
+    )
 }
 
 pub(crate) fn build_cpp_usage_edge_weights<F>(
@@ -288,7 +288,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = CppEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edge_weights(analyzer, nodes, keep_file))
+    resolver.build_edge_weights(analyzer, nodes, keep_file)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,7 +443,8 @@ mod bare_implicit_this_inverted_edge_tests {
             &visibility,
             EdgeNodeDomain::Rooted(&callers),
             |_| true,
-        );
+        )
+        .expect("uncancelled scan");
         cpp.reset_macro_composed_fields_build_count_for_test();
         let pending: RootedUsageEdges = shared::build_cpp_edges(
             analyzer,
@@ -452,7 +453,8 @@ mod bare_implicit_this_inverted_edge_tests {
             &visibility,
             EdgeNodeDomain::Rooted(&callers),
             |_| true,
-        );
+        )
+        .expect("uncancelled scan");
         let builds = cpp.macro_composed_fields_build_count_for_test();
         let edges = pending.resolve(analyzer, &brokk_bifrost_core::CancellationToken::default());
         assert!(
@@ -490,12 +492,9 @@ mod bare_implicit_this_inverted_edge_tests {
         let cancelled = brokk_bifrost_core::CancellationToken::default();
         cancelled.cancel();
         let stopped =
-            build_rooted_cpp_usage_edges(workspace.analyzer(), &callers, &cancelled, |_| true)
-                .expect("C++ graph");
-        assert!(
-            !stopped.unproven_sites_complete,
-            "cancelled rooted graph cannot be complete"
-        );
+            build_rooted_cpp_usage_edges(workspace.analyzer(), &callers, &cancelled, |_| true);
+        assert!(cancelled.cancellation_observed());
+        assert!(stopped.is_none(), "cancelled scan must discard its graph");
         let before = scan(&workspace);
         assert!(!before.unproven_inbound.contains_key("remote.target"));
         let added = ProjectFile::new(root, "other.cpp");
@@ -553,14 +552,16 @@ template<class... A> void recursive(A... args) { recursive(args...); }
             .collect::<HashSet<_>>();
         let closed = build_cpp_usage_edges(analyzer, &nodes, |_| true).unwrap();
         let resolver = CppEdgeResolver::try_new(analyzer).unwrap();
-        let plain = resolver.build_rooted_edges(
-            analyzer,
-            &nodes,
-            |_| true,
-            |pending, _, _| {
-                pending.resolve(analyzer, &brokk_bifrost_core::CancellationToken::default())
-            },
-        );
+        let plain = resolver
+            .build_rooted_edges(
+                analyzer,
+                &nodes,
+                |_| true,
+                |pending, _, _| {
+                    pending.resolve(analyzer, &brokk_bifrost_core::CancellationToken::default())
+                },
+            )
+            .expect("uncancelled scan");
         assert!(!plain.unproven_sites_complete);
         assert!(!plain.unproven_sites.keys().any(|(_, name)| name == "kept"));
         let rooted = build_rooted_cpp_usage_edges(

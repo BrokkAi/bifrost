@@ -227,6 +227,7 @@ pub trait AnalyzerStoreRustGoApi: Send + Sync {
         anchors: &[WorkspaceAnchorRow],
         configuration: &[&dyn WorkspaceConfigurationInputView],
         unavailable: &[crate::workspace_inputs::UnavailableConfigurationInput],
+        listing_omissions: Option<&[(String, String)]>,
         foreign_source_paths: &[String],
         refusals: &[WorkspaceSourceRefusalRow],
         inventories: &[WorkspaceFileDefinitionInventory],

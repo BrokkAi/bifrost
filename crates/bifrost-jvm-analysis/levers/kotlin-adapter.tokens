@@ -31,3 +31,9 @@
 22029-kotlin-anonymous-object-initializer-gap
 22165-kotlin-captured-parenthesized-update-gap
 22136-kotlin-unified-assignment-targets
+22165-kotlin-written-scalar-in-file-shadow-veto
+21603-jvm-bodiless-declaration-only
+# #23545: comments no longer hide wrapped or generic written Kotlin types.
+23545-kotlin-comment-extras
+# 23464: `!x` and non-literal `+x` without a proven kotlin.Boolean operand now report a Calls gap.
+23464-kotlin-unary-operator-calls-gap

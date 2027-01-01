@@ -51,8 +51,9 @@ fn rust_placement_unready_detail(
             total,
         })) => format!("resolution is still being prepared ({completed}/{total})"),
         RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause,
             missing_count,
-        })) => format!("resolution is not prepared for {missing_count} file(s)"),
+        })) => cause.files_message(missing_count),
         RustPlacementRetryUnready::Ensure(Ok(ResolutionEnsureOutcome::Cancelled)) => {
             "resolution preparation was cancelled".to_owned()
         }
@@ -123,11 +124,12 @@ pub(crate) fn ensure_resolution_outcome(
                 "resolution is still being prepared ({completed}/{total})"
             )))
         }
-        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => {
-            Err(ResolutionPrepStop::Unavailable(format!(
-                "resolution is not prepared for {missing_count} file(s)"
-            )))
-        }
+        Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause,
+            missing_count,
+        }) => Err(ResolutionPrepStop::Unavailable(
+            cause.files_message(missing_count),
+        )),
         Err(error) => Err(ResolutionPrepStop::Unavailable(format!(
             "resolution preparation failed: {error}"
         ))),

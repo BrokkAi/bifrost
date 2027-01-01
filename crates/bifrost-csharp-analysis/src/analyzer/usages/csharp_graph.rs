@@ -235,16 +235,20 @@ fn build_csharp_edges<Output, F>(
     files: &[ProjectFile],
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> Output
+) -> Option<Output>
 where
     Output: UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let language = tree_sitter_c_sharp::LANGUAGE.into();
     let graph = csharp_graph_source(analyzer);
-    build_edge_output(files, keep_file, |file| {
-        scan_csharp_file(analyzer, &graph, csharp, token, file, domain, &language)
-    })
+    build_edge_output(
+        files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| scan_csharp_file(analyzer, &graph, csharp, token, file, domain, &language),
+    )
+    .ok()
 }
 
 fn scan_csharp_file(
@@ -281,16 +285,20 @@ fn build_csharp_edges_with_completeness<Output, F>(
     files: &[ProjectFile],
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> UsageEdgeBuildResult<Output>
+) -> Option<UsageEdgeBuildResult<Output>>
 where
     Output: UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let language = tree_sitter_c_sharp::LANGUAGE.into();
     let graph = csharp_graph_source(analyzer);
-    build_edge_output_with_completeness(files, keep_file, |file| {
-        scan_csharp_file(analyzer, &graph, csharp, token, file, domain, &language)
-    })
+    build_edge_output_with_completeness(
+        files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| scan_csharp_file(analyzer, &graph, csharp, token, file, domain, &language),
+    )
+    .ok()
 }
 
 pub(crate) fn build_rooted_csharp_usage_edges<F>(
@@ -303,7 +311,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = CSharpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(analyzer, token, callers, keep_file))
+    resolver.build_rooted_edges(analyzer, token, callers, keep_file)
 }
 
 pub(crate) fn build_inbound_csharp_usage_edges_with_completeness(
@@ -312,7 +320,7 @@ pub(crate) fn build_inbound_csharp_usage_edges_with_completeness(
     callees: &HashSet<String>,
 ) -> Option<UsageEdgeBuildResult<UsageEdges>> {
     let resolver = CSharpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_inbound_edges_with_completeness(analyzer, token, callees, |_| true))
+    resolver.build_inbound_edges_with_completeness(analyzer, token, callees, |_| true)
 }
 
 pub(crate) fn build_csharp_usage_edge_weights<F>(
@@ -325,7 +333,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = CSharpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edge_weights(analyzer, token, nodes, keep_file))
+    resolver.build_edge_weights(analyzer, token, nodes, keep_file)
 }
 
 #[derive(Default)]

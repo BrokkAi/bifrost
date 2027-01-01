@@ -166,7 +166,11 @@ pub(crate) fn append_ambiguous_path_notes(
 /// collapses a refused read into an empty answer, and only the scope sees it
 /// (#12929). The one entry every public report function goes through, so the
 /// service and library callers report completion alike.
-pub(crate) fn with_read_completion<R: crate::searchtools::summaries::ReadCompleted>(
+///
+/// A live request keeps partial rows even on local budget exhaustion or a refused read.
+/// A stopped request discards all analysis output because interrupted loops may
+/// have left counters or absence claims based on only a prefix of the input.
+pub(crate) fn with_read_completion<R: StopDiscardableReport>(
     analyzer: &dyn IAnalyzer,
     run: impl FnOnce() -> R,
 ) -> R {
@@ -178,14 +182,64 @@ pub(crate) fn with_read_completion<R: crate::searchtools::summaries::ReadComplet
     {
         result.mark_read_incomplete(reason);
     }
+    let token = analyzer
+        .active_query_cancellation()
+        .or_else(brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation);
+    if let Some(stop) = stop_reason(token.as_ref()) {
+        result.discard_for_stop(if reason == Some(SummaryIncompleteReason::TimeBudget) {
+            SummaryIncompleteReason::TimeBudget
+        } else {
+            stop
+        });
+    }
     result
+}
+
+use crate::searchtools::summaries::SummaryIncompleteReason;
+use brokk_bifrost_core::cancellation::CancellationToken;
+
+pub(crate) trait StopDiscardableReport:
+    crate::searchtools::summaries::ReadCompleted
+{
+    fn discard_for_stop(&mut self, reason: SummaryIncompleteReason);
+}
+
+pub(crate) fn stop_reason(
+    cancellation: Option<&CancellationToken>,
+) -> Option<SummaryIncompleteReason> {
+    let token = cancellation?;
+    if !token.is_cancelled() {
+        return None;
+    }
+    Some(if token.is_timed_out() {
+        SummaryIncompleteReason::TimeBudget
+    } else {
+        SummaryIncompleteReason::Cancelled
+    })
 }
 
 /// `ReadCompleted` for a report result with `report`, `complete` and
 /// `incomplete_reason` fields. Marking it incomplete also says so in the text,
 /// so a reader of `report` alone never takes a refused read for a clean one.
 macro_rules! impl_read_completed_report {
-    ($result:ty) => {
+    ($result:ty $(, $cap:ident $(, $list:ident)*)?) => {
+        impl crate::code_quality::StopDiscardableReport for $result {
+            fn discard_for_stop(
+                &mut self,
+                reason: crate::searchtools::summaries::SummaryIncompleteReason,
+            ) {
+                self.report = crate::searchtools::summaries::read_incomplete_notice(Some(reason));
+                self.complete = false;
+                self.incomplete_reason = Some(reason);
+                $(
+                    self.$cap = false;
+                    $(self.$list.clear();)*
+                )?
+            }
+        }
+        crate::code_quality::impl_read_completed_report!(@read $result);
+    };
+    (@read $result:ty) => {
         impl crate::searchtools::summaries::ReadCompleted for $result {
             fn reports_complete(&self) -> bool {
                 self.complete
@@ -216,6 +270,28 @@ pub(crate) use impl_read_completed_report;
 /// reason there, and says so in the report text (#12929).
 macro_rules! impl_read_completed_quality_report {
     ($result:ty) => {
+        impl crate::code_quality::StopDiscardableReport for $result {
+            fn discard_for_stop(
+                &mut self,
+                reason: crate::searchtools::summaries::SummaryIncompleteReason,
+            ) {
+                self.report = crate::searchtools::summaries::read_incomplete_notice(Some(reason));
+                let structured = &mut self.structured;
+                structured.findings.clear();
+                structured.completion =
+                    crate::code_quality::structured_quality::QualityCompletion {
+                        input_complete: false,
+                        analysis_complete: false,
+                        retention_complete: true,
+                        incomplete_reason: Some(reason),
+                    };
+                structured.truncation.retained_findings = 0;
+                structured.truncation.omitted_findings = 0;
+                self.ambiguous_paths.clear();
+                self.truncated = true;
+            }
+        }
+
         impl crate::searchtools::summaries::ReadCompleted for $result {
             fn reports_complete(&self) -> bool {
                 self.structured.completion.analysis_complete
@@ -767,3 +843,327 @@ pub use crate::code_quality::unused_imports::UnusedImportsIncompleteReason;
 pub use crate::code_quality::unused_imports::unused_import_support;
 
 pub use crate::code_quality::unused_imports::unused_imports_for_file;
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use crate::searchtools::summaries::SummaryIncompleteReason;
+    use brokk_bifrost_analysis::{
+        MultiAnalyzer,
+        analyzer::{AnalyzerQueryScope, Language, workspace::WorkspaceAnalyzer},
+        test_support::AnalyzerFixture,
+    };
+    use brokk_bifrost_core::{analyzer::project::Project, cancellation::CancellationToken};
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone)]
+    struct StopOnRead {
+        inner: MultiAnalyzer,
+        token: CancellationToken,
+        reads: Arc<Mutex<Vec<ProjectFile>>>,
+        timeout: bool,
+    }
+    impl StopOnRead {
+        fn read(&self, file: &ProjectFile) {
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(file.clone());
+            if reads.len() == 2 {
+                if self.timeout {
+                    assert!(
+                        self.token
+                            .clone()
+                            .with_timeout(std::time::Duration::ZERO)
+                            .is_cancelled()
+                    );
+                } else {
+                    self.token.cancel();
+                }
+            }
+        }
+    }
+    impl brokk_bifrost_analysis::analyzer::CodeUnitIndex for StopOnRead {
+        fn project(&self) -> &dyn Project {
+            self.inner.project()
+        }
+        fn languages(&self) -> BTreeSet<Language> {
+            self.inner.languages()
+        }
+        fn get_analyzed_files(&self) -> BTreeSet<ProjectFile> {
+            self.inner.get_analyzed_files()
+        }
+        fn retain_analyzed(&self, candidates: &[ProjectFile]) -> Vec<ProjectFile> {
+            self.inner.retain_analyzed(candidates)
+        }
+        fn declarations(&self, file: &ProjectFile) -> BTreeSet<CodeUnit> {
+            self.read(file);
+            self.inner.declarations(file)
+        }
+        fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+            self.inner.all_declarations()
+        }
+        fn known_refused_sources(
+            &self,
+        ) -> Vec<(
+            Language,
+            brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile,
+        )> {
+            self.inner.known_refused_sources()
+        }
+        fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+            self.inner.definitions(fq_name)
+        }
+        fn search_definitions(&self, pattern: &str, case_sensitive: bool) -> BTreeSet<CodeUnit> {
+            self.inner.search_definitions(pattern, case_sensitive)
+        }
+        fn enclosing_code_unit(
+            &self,
+            file: &ProjectFile,
+            range: &brokk_bifrost_core::analyzer::model::Range,
+        ) -> Option<CodeUnit> {
+            self.inner.enclosing_code_unit(file, range)
+        }
+        fn enclosing_code_unit_for_lines(
+            &self,
+            file: &ProjectFile,
+            start_line: usize,
+            end_line: usize,
+        ) -> Option<CodeUnit> {
+            self.inner
+                .enclosing_code_unit_for_lines(file, start_line, end_line)
+        }
+        fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
+            self.inner.get_skeleton(code_unit)
+        }
+        fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String> {
+            self.inner.get_skeleton_header(code_unit)
+        }
+        fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String> {
+            self.inner.get_sources(code_unit, include_comments)
+        }
+        fn top_level_declarations(&self, file: &ProjectFile) -> Vec<CodeUnit> {
+            self.read(file);
+            self.inner.top_level_declarations(file)
+        }
+        fn direct_children(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+            self.inner.direct_children(code_unit)
+        }
+        fn ranges(&self, code_unit: &CodeUnit) -> Vec<brokk_bifrost_core::analyzer::model::Range> {
+            self.inner.ranges(code_unit)
+        }
+        fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
+            self.inner.indexed_source(file)
+        }
+        // `summary_file_projection` keeps its default: `None`.
+    }
+
+    impl IAnalyzer for StopOnRead {
+        brokk_bifrost_analysis::forward_query_read_ledger!();
+        // The trait defaults for these hooks are silent no-ops (#20817).
+        brokk_bifrost_analysis::forward_tree_sitter_wrapper!(IAnalyzer {
+            begin_query,
+            end_query,
+            active_query_cancellation,
+        });
+
+        fn ensure_resolution_for_tool(
+            &self,
+            build: &CancellationToken,
+            wait: &CancellationToken,
+        ) -> Result<
+            brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+            brokk_bifrost_analysis::analyzer::store::StoreError,
+        > {
+            self.inner.ensure_resolution_for_tool(build, wait)
+        }
+        fn contains_tests(&self, file: &ProjectFile) -> bool {
+            self.read(file);
+            self.inner.contains_tests(file)
+        }
+        fn comment_density_by_top_level(
+            &self,
+            file: &ProjectFile,
+        ) -> Vec<brokk_bifrost_analysis::analyzer::CommentDensityStats> {
+            self.read(file);
+            self.inner.comment_density_by_top_level(file)
+        }
+        fn update_with_listing(
+            &self,
+            changed_files: &BTreeSet<ProjectFile>,
+            listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Self {
+            Self {
+                inner: self.inner.update_with_listing(changed_files, listing),
+                ..self.clone()
+            }
+        }
+        fn update_all(&self) -> Self {
+            Self {
+                inner: self.inner.update_all(),
+                ..self.clone()
+            }
+        }
+        fn is_access_expression(&self, file: &ProjectFile, start: usize, end: usize) -> bool {
+            self.inner.is_access_expression(file, start, end)
+        }
+        fn find_nearest_declaration(
+            &self,
+            file: &ProjectFile,
+            start: usize,
+            end: usize,
+            ident: &str,
+        ) -> Option<brokk_bifrost_analysis::analyzer::DeclarationInfo> {
+            self.inner.find_nearest_declaration(file, start, end, ident)
+        }
+        fn in_test_region(
+            &self,
+            code_unit: &CodeUnit,
+        ) -> Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete> {
+            self.inner.in_test_region(code_unit)
+        }
+        fn file_is_test_only(
+            &self,
+            file: &ProjectFile,
+        ) -> Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete> {
+            self.inner.file_is_test_only(file)
+        }
+    }
+
+    fn run(timeout: bool, report: impl FnOnce(&StopOnRead)) {
+        let fixture = AnalyzerFixture::new(&[
+            ("a.java", "class alpha { private void unused() {} }\n"),
+            ("b.java", "class beta { private void unused() {} }\n"),
+            ("c.java", "class gamma { private void unused() {} }\n"),
+        ]);
+        let WorkspaceAnalyzer::Multi(multi) = &fixture.analyzer else {
+            panic!("expected multi analyzer")
+        };
+        let wrapped = StopOnRead {
+            inner: (**multi).clone(),
+            token: CancellationToken::new(),
+            reads: Arc::default(),
+            timeout,
+        };
+        let _scope = AnalyzerQueryScope::with_cancellation(&wrapped, &wrapped.token);
+        report(&wrapped);
+        let reads = wrapped.reads.lock().unwrap();
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        assert_ne!(reads[0], reads[1]);
+    }
+    #[test]
+    fn ambient_stop_density() {
+        for timeout in [false, true] {
+            run(timeout, |a| {
+                let result = report_comment_density_for_files(
+                    a,
+                    ReportCommentDensityForFilesParams {
+                        file_paths: ["a.java", "b.java", "c.java"].map(String::from).into(),
+                        max_top_level_rows: 0,
+                        max_files: 0,
+                    },
+                );
+                assert_eq!(result.report, notice(result.incomplete_reason.unwrap()));
+                assert!(!result.truncated && result.ambiguous_paths.is_empty());
+                assert!(!result.complete, "{result:?}");
+                assert_eq!(
+                    result.incomplete_reason,
+                    Some(if timeout {
+                        SummaryIncompleteReason::TimeBudget
+                    } else {
+                        SummaryIncompleteReason::Cancelled
+                    })
+                );
+            });
+        }
+    }
+    #[test]
+    fn ambient_stop_dead_code() {
+        run(false, |a| {
+            let result = report_dead_code_and_unused_abstraction_smells(a, Default::default());
+            assert!(!result.complete, "{result:?}");
+
+            assert_eq!(result.report, notice(SummaryIncompleteReason::Cancelled));
+            assert_eq!(
+                result.incomplete_reason,
+                Some(SummaryIncompleteReason::Cancelled)
+            );
+            assert!(result.truncated && result.ambiguous_paths.is_empty());
+            assert!(!result.completion.is_complete());
+        });
+    }
+
+    fn notice(reason: SummaryIncompleteReason) -> String {
+        crate::searchtools::summaries::read_incomplete_notice(Some(reason))
+    }
+
+    #[test]
+    fn ambient_stop_size() {
+        run(false, |a| {
+            let r = report_long_method_and_god_object_smells(
+                a,
+                ReportLongMethodAndGodObjectSmellsParams {
+                    file_paths: ["a.java", "b.java", "c.java"].map(String::from).into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(r.report, notice(SummaryIncompleteReason::Cancelled));
+            assert_eq!(
+                r.incomplete_reason,
+                Some(SummaryIncompleteReason::Cancelled)
+            );
+            assert!(!r.complete && !r.truncated && r.ambiguous_paths.is_empty());
+        });
+    }
+
+    #[test]
+    fn ambient_stop_assertions() {
+        run(true, |a| {
+            let r = report_test_assertion_smells(
+                a,
+                ReportTestAssertionSmellsParams {
+                    file_paths: ["a.java", "b.java", "c.java"].map(String::from).into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(r.report, notice(SummaryIncompleteReason::TimeBudget));
+            assert!(
+                r.truncated && r.ambiguous_paths.is_empty() && r.structured.findings.is_empty()
+            );
+            let c = r.structured.completion;
+            assert!(!c.input_complete && !c.analysis_complete && c.retention_complete);
+            assert_eq!(
+                c.incomplete_reason,
+                Some(SummaryIncompleteReason::TimeBudget)
+            );
+            assert_eq!(r.structured.truncation.retained_findings, 0);
+            assert_eq!(r.structured.truncation.omitted_findings, 0);
+        });
+    }
+
+    #[test]
+    fn local_stop_preserves_density_rows() {
+        let fixture = AnalyzerFixture::new(&[("a.java", "class alpha {}\n")]);
+        let a = fixture.analyzer.analyzer();
+        let token = CancellationToken::new();
+        let _scope = AnalyzerQueryScope::with_cancellation(a, &token);
+        let result = with_read_completion(a, || {
+            let result = report_comment_density_for_files(
+                a,
+                ReportCommentDensityForFilesParams {
+                    file_paths: vec!["a.java".into()],
+                    max_top_level_rows: 0,
+                    max_files: 0,
+                },
+            );
+            assert!(result.complete);
+            a.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+            );
+            result
+        });
+        assert!(!token.is_cancelled() && !result.complete);
+        assert_eq!(
+            result.incomplete_reason,
+            Some(SummaryIncompleteReason::Cancelled)
+        );
+        assert!(result.report.contains("alpha"), "{result:?}");
+    }
+}

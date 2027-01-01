@@ -769,6 +769,10 @@ pub struct ScalaQueryHitSink<'a> {
     /// type here instead of dropping them; Scala-target scans leave this
     /// `None` and keep dropping unproven names.
     pub unproven_hits: Option<&'a mut BTreeSet<UsageHit>>,
+    /// Per-target references whose written name is ambiguous between several
+    /// declarations, one of which is the target (#22063): evidence the target
+    /// may be used, never a proven hit.
+    pub unproven_by_target: &'a mut [BTreeSet<UsageHit>],
     pub enclosing_cache: HashMap<(usize, usize), Option<CodeUnit>>,
     pub relevant_names: HashSet<String>,
     pub allow_all_names: bool,
@@ -952,16 +956,9 @@ impl ScalaQueryHitSink<'_> {
             .collect()
     }
 
-    fn record_target_ids(
-        &mut self,
-        target_ids: &[usize],
-        hit_kind: UsageHitKind,
-        start: usize,
-        end: usize,
-    ) {
-        if target_ids.is_empty() {
-            return;
-        }
+    /// The declaration enclosing a site, with the foreign-catalog convention
+    /// for sites that have none.
+    fn enclosing_at(&mut self, start: usize, end: usize) -> Option<CodeUnit> {
         let enclosing = self
             .enclosing_cache
             .entry((start, end))
@@ -981,12 +978,50 @@ impl ScalaQueryHitSink<'_> {
         // import line has no enclosing unit) to the file's first declaration;
         // keep that convention for foreign catalogs only, so the Scala query
         // contract is untouched (#1859).
-        let enclosing = enclosing.or_else(|| {
+        enclosing.or_else(|| {
             self.catalog
                 .is_foreign()
                 .then(|| self.scala.declarations(self.file).into_iter().next())
                 .flatten()
-        });
+        })
+    }
+
+    fn record_unproven_targets(&mut self, mut target_ids: Vec<usize>, start: usize, end: usize) {
+        target_ids.retain(|target_id| self.eligibility.allows(*target_id));
+        if target_ids.is_empty() {
+            return;
+        }
+        let Some(enclosing) = self.enclosing_at(start, end) else {
+            return;
+        };
+        let line = find_line_index_for_offset(&self.line_starts, start);
+        let hit = usage_hit(
+            self.file,
+            line,
+            start,
+            end,
+            enclosing.clone(),
+            self.hit_snippet(line),
+        )
+        .into_unproven();
+        for target_id in target_ids {
+            if enclosing != self.catalog.targets[target_id] {
+                self.unproven_by_target[target_id].insert(hit.clone());
+            }
+        }
+    }
+
+    fn record_target_ids(
+        &mut self,
+        target_ids: &[usize],
+        hit_kind: UsageHitKind,
+        start: usize,
+        end: usize,
+    ) {
+        if target_ids.is_empty() {
+            return;
+        }
+        let enclosing = self.enclosing_at(start, end);
         let Some(enclosing) = enclosing else {
             return;
         };
@@ -1188,6 +1223,21 @@ impl ScalaReferenceSink for ScalaQueryHitSink<'_> {
     }
 
     fn record_unproven_name(&mut self, name: &str, start: usize, end: usize) {
+        if !self.catalog.is_foreign() {
+            // Match the inverted graph's function-only name fallback. A
+            // missing receiver cannot establish a method or extension call.
+            let target_ids = self
+                .catalog
+                .specs
+                .iter()
+                .enumerate()
+                .filter_map(|(id, spec)| {
+                    (spec.kind == TargetKind::Method && spec.member_name == name).then_some(id)
+                })
+                .collect();
+            self.record_unproven_targets(target_ids, start, end);
+            return;
+        }
         if !self
             .catalog
             .foreign_specs
@@ -1196,27 +1246,7 @@ impl ScalaReferenceSink for ScalaQueryHitSink<'_> {
         {
             return;
         }
-        let enclosing = self
-            .enclosing_cache
-            .entry((start, end))
-            .or_insert_with(|| {
-                self.analyzer.enclosing_code_unit(
-                    self.file,
-                    &Range {
-                        start_byte: start,
-                        end_byte: end,
-                        start_line: 0,
-                        end_line: 0,
-                    },
-                )
-            })
-            .clone();
-        let enclosing = enclosing.or_else(|| {
-            self.catalog
-                .is_foreign()
-                .then(|| self.scala.declarations(self.file).into_iter().next())
-                .flatten()
-        });
+        let enclosing = self.enclosing_at(start, end);
         let Some(enclosing) = enclosing else {
             return;
         };
@@ -1227,6 +1257,25 @@ impl ScalaReferenceSink for ScalaQueryHitSink<'_> {
             return;
         };
         unproven_hits.insert(hit);
+    }
+
+    fn record_ambiguous(
+        &mut self,
+        candidates: &[CodeUnit],
+        role: ScalaReferenceRole,
+        start: usize,
+        end: usize,
+    ) {
+        let mut target_ids = Vec::new();
+        for candidate in candidates {
+            target_ids.extend_from_slice(
+                self.catalog
+                    .target_ids(&ScalaResolvedReference::Exact(candidate.clone()), role),
+            );
+        }
+        target_ids.sort_unstable();
+        target_ids.dedup();
+        self.record_unproven_targets(target_ids, start, end);
     }
 
     fn should_stop(&self) -> bool {

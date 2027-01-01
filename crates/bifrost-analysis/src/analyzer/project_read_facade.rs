@@ -2144,6 +2144,23 @@ impl PinnedSourceView {
         self.live_unindexed_project(file)?.source_len(file)
     }
 
+    /// A directory from which repository discovery finds the repository
+    /// that supplies `file`'s generation blob `oid`: the working directory of
+    /// the live project's choice, or the view root when no live disk project
+    /// stands behind the view. This only runs after the pinned resolver
+    /// missed, so the second discovery it costs stays off the common path.
+    fn repository_root(&self, file: &ProjectFile, oid: Oid) -> PathBuf {
+        self.live_project
+            .as_deref()
+            .and_then(|project| {
+                crate::analyzer::tree_sitter_analyzer::discover_generation_odb_for_file(
+                    project, file, oid,
+                )
+            })
+            .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.root.clone())
+    }
+
     /// The pinned source or the first observed non-indexed live file.
     fn snapshot(&self, file: &ProjectFile) -> io::Result<ProjectSourceSnapshot> {
         let Some(oid) = self.oid_for(file) else {
@@ -2166,7 +2183,7 @@ impl PinnedSourceView {
             PinnedResolve::Unavailable => {}
             PinnedResolve::Exceeded => unreachable!("unbounded read cannot exceed a limit"),
         }
-        let bytes = read_pinned_blob(&self.root, file, oid)?;
+        let bytes = read_pinned_blob(&self.repository_root(file, oid), file, oid)?;
         ProjectSourceSnapshot::disk_bytes(bytes)
     }
 
@@ -2200,7 +2217,9 @@ impl PinnedSourceView {
             PinnedResolve::Exceeded => return Ok(None),
             PinnedResolve::Unavailable => {}
         }
-        let Some(bytes) = read_pinned_blob_limited(&self.root, file, oid, max_bytes)? else {
+        let Some(bytes) =
+            read_pinned_blob_limited(&self.repository_root(file, oid), file, oid, max_bytes)?
+        else {
             return Ok(None);
         };
         ProjectSourceSnapshot::disk_bytes_limited(bytes, max_bytes)
@@ -2221,7 +2240,9 @@ impl PinnedSourceView {
         match self.resolved(file, oid, None)? {
             PinnedResolve::Loaded(record) => Ok(record.bytes().to_vec()),
             PinnedResolve::Binary(raw) => Ok(raw.into_bytes()),
-            PinnedResolve::Unavailable => read_pinned_blob(&self.root, file, oid),
+            PinnedResolve::Unavailable => {
+                read_pinned_blob(&self.repository_root(file, oid), file, oid)
+            }
             PinnedResolve::Exceeded => unreachable!("unbounded read cannot exceed a limit"),
         }
     }
@@ -2249,10 +2270,17 @@ impl PinnedSourceView {
             }
             PinnedResolve::Exceeded => Ok(None),
             PinnedResolve::Unavailable => match limit {
-                Some(limit) => Ok(read_pinned_blob_limited(&self.root, file, oid, limit)?
-                    .map(ProjectFileSnapshot::disk)),
+                Some(limit) => Ok(read_pinned_blob_limited(
+                    &self.repository_root(file, oid),
+                    file,
+                    oid,
+                    limit,
+                )?
+                .map(ProjectFileSnapshot::disk)),
                 None => Ok(Some(ProjectFileSnapshot::disk(read_pinned_blob(
-                    &self.root, file, oid,
+                    &self.repository_root(file, oid),
+                    file,
+                    oid,
                 )?))),
             },
         }
@@ -2755,14 +2783,7 @@ impl Project for ProjectReadFacade<'_> {
                 !paths.files_by_rel.contains_key(relative)
                     && !paths.directories.contains(relative)
                     && paths.omissions.iter().any(|(path, reason)| {
-                        relative.starts_with(path)
-                            && matches!(
-                                reason,
-                                WorkspaceFileOmissionReason::Symlink
-                                    | WorkspaceFileOmissionReason::SymlinkToDirectory
-                                    | WorkspaceFileOmissionReason::DanglingSymlink
-                                    | WorkspaceFileOmissionReason::UnreadableSymlink
-                            )
+                        relative.starts_with(path) && reason.is_symlink_entry()
                     })
             }) {
                 return Some(SourcePathRefusal::Unresolvable);
@@ -2799,16 +2820,10 @@ impl Project for ProjectReadFacade<'_> {
                 .paths
                 .as_ref()
                 .ok_or_else(|| io::Error::other(GenerationListingUnavailable))?;
-            return Ok(paths.omissions.iter().any(|(path, reason)| {
-                path == rel_path
-                    && matches!(
-                        reason,
-                        WorkspaceFileOmissionReason::Symlink
-                            | WorkspaceFileOmissionReason::SymlinkToDirectory
-                            | WorkspaceFileOmissionReason::DanglingSymlink
-                            | WorkspaceFileOmissionReason::UnreadableSymlink
-                    )
-            }));
+            return Ok(paths
+                .omissions
+                .iter()
+                .any(|(path, reason)| path == rel_path && reason.is_symlink_entry()));
         }
         self.delegate.entry_is_symlink(rel_path)
     }
@@ -2876,6 +2891,12 @@ impl Project for ProjectReadFacade<'_> {
             return pinned.directory_entries(parent);
         }
         self.delegate.directory_entries(parent)
+    }
+
+    fn proves_opaque_gitlink(&self, rel_path: &Path) -> bool {
+        // A pinned generation view answers from its own index, which holds no
+        // revision tree entries.
+        self.pinned.is_none() && self.delegate.proves_opaque_gitlink(rel_path)
     }
 
     fn ignore_rules_digest(&self) -> std::io::Result<[u8; 32]> {

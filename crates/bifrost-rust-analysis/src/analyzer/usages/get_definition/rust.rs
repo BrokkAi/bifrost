@@ -1,3 +1,4 @@
+use crate::analyzer::rust::external_calls::{MethodSite, method_site};
 use brokk_bifrost_analysis::analyzer::QueryScope;
 use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::derivation_host::read_frame::OperationReadFrame;
@@ -153,6 +154,7 @@ pub(crate) fn prove_exact_rust_external_call<'a, 'selection>(
     source: &str,
     tree: &Tree,
     request: &RustExactProofRequest,
+    syntax: MethodSite<'_>,
     state: &mut RustDefinitionState,
     cancellation: Option<&CancellationToken>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'a>,
@@ -169,6 +171,7 @@ pub(crate) fn prove_exact_rust_external_call<'a, 'selection>(
         source,
         tree,
         &request.site,
+        syntax,
         || {
             if !request.model_receiver_fallback {
                 return None;
@@ -205,6 +208,7 @@ pub(crate) fn apply_exact_rust_external_proof(
     evidence: &mut CallEvidence,
     site: &ResolvedReferenceSite,
     tree: &Tree,
+    syntax: MethodSite<'_>,
     RustExactProof {
         proof,
         identity,
@@ -214,13 +218,17 @@ pub(crate) fn apply_exact_rust_external_proof(
 ) -> bool {
     // Call evidence describes the containing call, but owner and generic-argument
     // navigation must retain the native type answer rather than the callable.
-    let member =
-        crate::analyzer::rust::external_calls::call_path_for_site(tree, site).and_then(|callee| {
-            brokk_bifrost_core::analyzer::structural::adapter_helpers::terminal_callee_leaf(
-                callee,
-                brokk_bifrost_rust::structural::callee_spine_step,
-            )
-        });
+    let member = match syntax {
+        MethodSite::Operand(_) => syntax.function(tree, site),
+        // Existing path, derive and binder proofs use the primary tree.
+        _ => MethodSite::Primary.function(tree, site),
+    }
+    .and_then(|callee| {
+        brokk_bifrost_core::analyzer::structural::adapter_helpers::terminal_callee_leaf(
+            callee,
+            brokk_bifrost_rust::structural::callee_spine_step,
+        )
+    });
     // Byte/line selection can cover only the ASCII prefix of a Unicode
     // identifier. The exact proof already accepts such contained focuses.
     let replaces_outcome = member.is_some_and(|member| {
@@ -326,6 +334,136 @@ fn builtin_derive_member_proof(
 impl<'a: 'selection, 'factory, 'selection, 'borrow>
     RustDefinitionBatchOperation<'a, 'factory, 'selection, 'borrow>
 {
+    fn selected_macro_identity(
+        &mut self,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>,
+        token: QueryToken<'_>,
+        cancellation: &CancellationToken,
+    ) -> Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity> {
+        use brokk_bifrost_core::analyzer::carried_context::{
+            RustProducerDimension, charge_rust_producer_work,
+        };
+        let (Some(factory), Some(operation)) = self.resolver_parts() else {
+            return None;
+        };
+        let identity: brokk_bifrost_analysis::analyzer::store::Result<_> = (|| {
+            let _frame = factory.operation_read_frame(operation)?;
+            let outcome = operation.standard_macro_identity(
+                file.rel_path(),
+                syntax,
+                cancellation,
+                &mut |statements| {
+                    !cancellation.is_cancelled()
+                        && charge_rust_producer_work(
+                            RustProducerDimension::InventoryStatements,
+                            statements,
+                        )
+                },
+                &mut |root, expected| {
+                    factory.rust_analyzer().standard_macro_root_prelude(
+                        token,
+                        &ProjectFile::new(file.root(), root),
+                        expected,
+                    )
+                },
+                &mut || {
+                    factory
+                        .rust_analyzer()
+                        .missing_standard_macro_prelude_root(file, cancellation)
+                },
+            )?;
+            if let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
+                ref resolved,
+            ) = outcome
+                && !matches!(
+                    resolved,
+                    brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::NotStandard
+                        | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::LocallyBound
+                        | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
+                            brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
+                                brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled
+                            )
+                        )
+                )
+                && let Err(error) = factory.rust_analyzer().record_standard_macro_ownership(
+                    Some(token),
+                    file,
+                    cancellation,
+                    !operation.inventory().has_unstaged_workspace_scope(),
+                )
+            {
+                return Ok(
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
+                        brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
+                            brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
+                                error,
+                            ),
+                        ),
+                    ),
+                );
+            }
+            Ok(outcome)
+        })();
+        if cancellation.is_cancelled() {
+            brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+            );
+            return None;
+        }
+        match identity {
+            Ok(
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
+                    identity,
+                ),
+            ) => Some(identity),
+            Ok(
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Cancelled(
+                    _,
+                ),
+            ) => {
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                None
+            }
+            Ok(
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Stale(
+                    _,
+                )
+                | brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Unavailable(
+                    _,
+                ),
+            ) => {
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
+                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ConversionSelectionUnavailable), scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
+                    },
+                );
+                Some(
+                    brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
+                        brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
+                            brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable,
+                        ),
+                    ),
+                )
+            }
+            Err(error) if error.is_cancelled() => {
+                cancellation.cancel();
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                None
+            }
+            Err(error) => {
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(error),
+                );
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exact_proof(
         &mut self,
@@ -335,6 +473,7 @@ impl<'a: 'selection, 'factory, 'selection, 'borrow>
         source: &str,
         tree: &Tree,
         request: &RustExactProofRequest,
+        syntax: MethodSite<'_>,
         state: &mut RustDefinitionState,
         cancellation: Option<&CancellationToken>,
         evaluated: &mut Vec<(
@@ -352,6 +491,7 @@ impl<'a: 'selection, 'factory, 'selection, 'borrow>
             source,
             tree,
             request,
+            syntax,
             state,
             cancellation,
             factory,
@@ -436,22 +576,72 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
             Some(BoundedResolution::Cancelled { work }),
         ),
     };
-    let rust_receiver_call = tree.is_some_and(|tree| {
-        crate::analyzer::rust::external_calls::call_path_for_site(tree, site)
-            .is_some_and(|callee| callee.kind() == "field_expression")
-    });
-    // The member in `lock.lock()` is not a lexical reference to its
-    // receiver parameter, even though the two identifiers match.
+    use crate::analyzer::rust::native_points::{
+        RustIncompleteReasonClass, classify_rust_incomplete_reason,
+    };
+    use brokk_bifrost_resolution::resolution::model::{
+        ResolutionCompletion, ResolutionIncompleteReason, RustOpenBoundaryKind,
+        RustOpenBoundaryProvenance,
+    };
+    // Only a selected method stopped solely at the standard unindexed
+    // boundary may gain a new proof from an embedded expression.
+    let boundary = stop.is_none()
+        && selection.unproven_method_site
+        && outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary
+        && outcome.definitions.is_empty()
+        && outcome.lexical_definition.is_none()
+        && outcome.modeled_definitions.is_empty()
+        && outcome.selection_reason.is_none()
+        && outcome
+            .incomplete_evidence
+            .as_ref()
+            .is_some_and(|evidence| {
+                let ResolutionCompletion::Incomplete(reasons) = &evidence.completion else {
+                    return false;
+                };
+                evidence.reasons.is_empty()
+                    && evidence.snapshot_stops.is_empty()
+                    && evidence.frozen_reasons.is_empty()
+                    && !reasons.is_empty()
+                    && reasons.iter().all(|reason| {
+                        matches!(
+                            classify_rust_incomplete_reason(reason, &[]),
+                            RustIncompleteReasonClass::ExternalBoundary(_)
+                        ) && matches!(
+                            reason,
+                            ResolutionIncompleteReason::OpenBoundary {
+                                provenance: Some(RustOpenBoundaryProvenance {
+                                    kind: RustOpenBoundaryKind::StdPrelude,
+                                    ..
+                                }),
+                                ..
+                            }
+                        )
+                    })
+            });
+    let mut backing = None;
+    let syntax = method_site(
+        &query,
+        context.token,
+        boundary,
+        &mut backing,
+        |syntax, cancel| {
+            rust_definition_batch.as_mut()?.selected_macro_identity(
+                file,
+                syntax,
+                context.token,
+                cancel,
+            )
+        },
+    );
+    let function = tree.and_then(|tree| syntax.function(tree, site));
+    let rust_receiver_call = function.is_some_and(|callee| callee.kind() == "field_expression");
     let has_no_workspace_target = outcome.definitions.is_empty()
         && (rust_receiver_call || outcome.lexical_definition.is_none());
-    let has_external_call_shape = tree.is_some_and(|tree| {
-        crate::analyzer::rust::external_calls::call_path_for_site(tree, site).is_some_and(
-            |callee| {
-                matches!(
-                    callee.kind(),
-                    "field_expression" | "scoped_identifier" | "generic_function"
-                )
-            },
+    let has_external_call_shape = function.is_some_and(|callee| {
+        matches!(
+            callee.kind(),
+            "field_expression" | "scoped_identifier" | "generic_function"
         )
     });
     let should_try_model_receiver_fallback = has_no_workspace_target
@@ -479,7 +669,15 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
             crate::analyzer::rust::external_calls::call_path_for_site(tree, site)
                 .is_some_and(|callee| callee.kind() == "identifier")
         });
-    let derived = tree.and_then(|_| builtin_derive_member_proof(&outcome, rust_receiver_call));
+    // Built-in derives keep their own primary-tree classification.
+    let derived = tree.and_then(|tree| {
+        builtin_derive_member_proof(
+            &outcome,
+            MethodSite::Primary
+                .function(tree, site)
+                .is_some_and(|node| node.kind() == "field_expression"),
+        )
+    });
     let mut glob_route = None;
     let mut evaluated_binders = Vec::new();
     let exact = if derived.is_some() {
@@ -499,6 +697,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
                 source,
                 tree,
                 &proof,
+                syntax,
                 context.language_state::<RustDefinitionState>(),
                 cancellation,
                 &mut evaluated_binders,
@@ -552,14 +751,35 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
     });
     let proved = exact.is_some();
     let replaced = if let Some(exact) = exact {
-        apply_exact_rust_external_proof(
+        // Replacing a method boundary must preserve the caller's cfg condition.
+        // A turbofish method (`s.parse::<u32>()`) is a `generic_function`
+        // around the field expression the exact proof unwraps.
+        let method_call = function.is_some_and(|callee| {
+            brokk_bifrost_rust::structural::call_function_target(callee).kind()
+                == "field_expression"
+        });
+        let condition = if method_call && selection.unproven_method_site {
+            outcome
+                .diagnostics
+                .iter()
+                .find(|d| d.kind == "conditional_cfg")
+                .cloned()
+        } else {
+            None
+        };
+        let replaced = apply_exact_rust_external_proof(
             &mut outcome,
             &mut evidence,
             site,
             tree.expect("an exact Rust call proof requires parsed syntax"),
+            syntax,
             exact,
             glob_route.as_deref(),
-        )
+        );
+        if replaced {
+            outcome.diagnostics.extend(condition);
+        }
+        replaced
     } else {
         false
     };
@@ -694,127 +914,7 @@ impl<'a: 'selection, 'factory, 'selection, 'borrow> DefinitionBatchResolver<'a>
         Option<brokk_bifrost_rust::macro_matcher::StandardMacroIdentity>,
         brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetExceeded,
     > {
-        use brokk_bifrost_core::analyzer::carried_context::{
-            RustProducerDimension, charge_rust_producer_work,
-        };
-        let (Some(factory), Some(operation)) = self.resolver_parts() else {
-            return Ok(None);
-        };
-        let identity: brokk_bifrost_analysis::analyzer::store::Result<_> = (|| {
-            let _frame = factory.operation_read_frame(operation)?;
-            let outcome = operation.standard_macro_identity(
-                file.rel_path(),
-                syntax,
-                cancellation,
-                &mut |statements| {
-                    !cancellation.is_cancelled()
-                        && charge_rust_producer_work(
-                            RustProducerDimension::InventoryStatements,
-                            statements,
-                        )
-                },
-                &mut |root, expected| {
-                    factory.rust_analyzer().standard_macro_root_prelude(
-                        token,
-                        &ProjectFile::new(file.root(), root),
-                        expected,
-                    )
-                },
-                &mut || {
-                    factory
-                        .rust_analyzer()
-                        .missing_standard_macro_prelude_root(file, cancellation)
-                },
-            )?;
-            if let brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
-                ref resolved,
-            ) = outcome
-                && !matches!(
-                    resolved,
-                    brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::NotStandard
-                        | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::LocallyBound
-                        | brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
-                            brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
-                                brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled
-                            )
-                        )
-                )
-                && let Err(error) = factory.rust_analyzer().record_standard_macro_ownership(
-                    Some(token),
-                    file,
-                    cancellation,
-                    !operation.inventory().has_unstaged_workspace_scope(),
-                )
-            {
-                return Ok(
-                    brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
-                        brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
-                            brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
-                                error,
-                            ),
-                        ),
-                    ),
-                );
-            }
-            Ok(outcome)
-        })();
-        if cancellation.is_cancelled() {
-            brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
-            );
-            return Ok(None);
-        }
-        match identity {
-            Ok(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native(
-                    identity,
-                ),
-            ) => Ok(Some(identity)),
-            Ok(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Cancelled(
-                    _,
-                ),
-            ) => {
-                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
-                );
-                Ok(None)
-            }
-            Ok(
-                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Stale(
-                    _,
-                )
-                | brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Unavailable(
-                    _,
-                ),
-            ) => {
-                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ConversionSelectionUnavailable), scope: brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GLOBAL_STOP,
-                    },
-                );
-                Ok(Some(
-                    brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
-                        brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Route(
-                            brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable,
-                        ),
-                    ),
-                ))
-            }
-            Err(error) if error.is_cancelled() => {
-                cancellation.cancel();
-                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
-                );
-                Ok(None)
-            }
-            Err(error) => {
-                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(error),
-                );
-                Ok(None)
-            }
-        }
+        Ok(self.selected_macro_identity(file, syntax, token, cancellation))
     }
 
     fn expand_imported_external_callee(
@@ -1353,6 +1453,7 @@ mod tests {
                     &mut evidence,
                     &site,
                     &tree,
+                    MethodSite::Primary,
                     RustExactProof::new(
                         (
                             ExactExternalCallProof::rust_external_call("dep::café", 0),

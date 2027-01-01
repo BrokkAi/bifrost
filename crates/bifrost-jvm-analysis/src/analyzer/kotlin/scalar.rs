@@ -7,28 +7,48 @@ use brokk_bifrost_analysis::analyzer::semantic::{ProcedureHandle, ValueId};
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::analyzer::tree_walk::named_children;
 use brokk_bifrost_jvm::kotlin::syntax::{
-    KotlinScalarType, kotlin_binding_type_node, kotlin_declared_scalar_type,
-    kotlin_literal_scalar_type,
+    KotlinScalarType, kotlin_binding_type_node, kotlin_literal_scalar_type,
 };
 use tree_sitter::Node;
+
+use super::semantic::TypeNames;
 
 /// The declared type of each Kotlin local or by-value formal whose type is a
 /// supported non-nullable primitive, or whose initializer is a decimal integer
 /// or Boolean literal. Delegated properties and members have no entry because
 /// their access can dispatch to user code.
+///
+/// This collects the file's type names itself. A caller that asks about many
+/// procedures of one file holds the index and calls
+/// `kotlin_declared_scalar_types_with` instead.
 pub fn kotlin_declared_scalar_types(
     procedure: &ProcedureHandle,
     prepared: &PreparedSyntaxTree,
 ) -> Vec<(ValueId, DeclaredScalarType)> {
+    kotlin_declared_scalar_types_with(procedure, prepared, &TypeNames::collect(prepared))
+}
+
+/// `kotlin_declared_scalar_types` against the whole-file index of `prepared`.
+pub(super) fn kotlin_declared_scalar_types_with(
+    procedure: &ProcedureHandle,
+    prepared: &PreparedSyntaxTree,
+    names: &TypeNames,
+) -> Vec<(ValueId, DeclaredScalarType)> {
     let source = prepared.source();
-    let from_type = |node: Node<'_>| match kotlin_declared_scalar_type(node, source)? {
-        KotlinScalarType::Int => Some(DeclaredScalarType::Signed(32)),
-        KotlinScalarType::Long => Some(DeclaredScalarType::Signed(64)),
-        KotlinScalarType::Short => Some(DeclaredScalarType::Signed(16)),
-        KotlinScalarType::Byte => Some(DeclaredScalarType::Signed(8)),
-        KotlinScalarType::Boolean => Some(DeclaredScalarType::Boolean),
+    let declared = |scalar: KotlinScalarType| match scalar {
+        KotlinScalarType::Int => DeclaredScalarType::Signed(32),
+        KotlinScalarType::Long => DeclaredScalarType::Signed(64),
+        KotlinScalarType::Short => DeclaredScalarType::Signed(16),
+        KotlinScalarType::Byte => DeclaredScalarType::Signed(8),
+        KotlinScalarType::Boolean => DeclaredScalarType::Boolean,
     };
-    binding_nodes(procedure, prepared)
+    // A literal initializer proves its scalar alone; a written type is checked
+    // against the file's own type names below.
+    enum Candidate<'tree> {
+        Literal(DeclaredScalarType),
+        Written(Node<'tree>),
+    }
+    let candidates = binding_nodes(procedure, prepared)
         .into_iter()
         .filter_map(|(value, parameter, node)| {
             if parameter {
@@ -47,7 +67,10 @@ pub fn kotlin_declared_scalar_types(
                 {
                     return None;
                 }
-                return Some((value, from_type(kotlin_binding_type_node(declaration)?)?));
+                return Some((
+                    value,
+                    Candidate::Written(kotlin_binding_type_node(declaration)?),
+                ));
             }
             let binding = match node.kind() {
                 "variable_declaration" => node,
@@ -66,22 +89,21 @@ pub fn kotlin_declared_scalar_types(
             {
                 return None;
             }
-            let scalar = if let Some(written) = kotlin_binding_type_node(binding) {
-                from_type(written)
-            } else {
-                brokk_bifrost_jvm::kotlin::syntax::kotlin_property_initializer(named_children(
-                    property,
-                ))
+            if let Some(written) = kotlin_binding_type_node(binding) {
+                return Some((value, Candidate::Written(written)));
+            }
+            brokk_bifrost_jvm::kotlin::syntax::kotlin_property_initializer(named_children(property))
                 .and_then(|initializer| kotlin_literal_scalar_type(initializer, source))
-                .map(|scalar| match scalar {
-                    KotlinScalarType::Int => DeclaredScalarType::Signed(32),
-                    KotlinScalarType::Long => DeclaredScalarType::Signed(64),
-                    KotlinScalarType::Short => DeclaredScalarType::Signed(16),
-                    KotlinScalarType::Byte => DeclaredScalarType::Signed(8),
-                    KotlinScalarType::Boolean => DeclaredScalarType::Boolean,
-                })
-            }?;
-            Some((value, scalar))
+                .map(|scalar| (value, Candidate::Literal(declared(scalar))))
+        })
+        .collect::<Vec<_>>();
+    candidates
+        .into_iter()
+        .filter_map(|(value, candidate)| match candidate {
+            Candidate::Literal(scalar) => Some((value, scalar)),
+            Candidate::Written(written) => names
+                .written_scalar(written, source)
+                .map(|scalar| (value, declared(scalar))),
         })
         .collect()
 }

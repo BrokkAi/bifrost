@@ -309,22 +309,19 @@ impl AnalyzerStore {
             if captures_unavailable && !tracks_unavailable_configuration(&snapshot.lang) {
                 return Ok(false);
             }
-            // `None` means the stored bytes are no longer within the limit.
+            use brokk_bifrost_resolution::workspace_inputs::{
+                ConfigurationInputRead, read_configuration_snapshot,
+            };
             let read_oid = |provider: &dyn crate::analyzer::Project,
-                            file: &brokk_bifrost_core::analyzer::ProjectFile|
+                            file: &brokk_bifrost_core::analyzer::ProjectFile,
+                            max|
              -> std::io::Result<Option<Oid>> {
-                let max = support
-                    .and_then(|support| support.configuration_input_max_bytes(file.rel_path()));
+                // Selected snapshots can differ from the physical bytes
+                // used to verify non-Python generations.
                 if language == crate::analyzer::Language::Python {
-                    let snapshot = match max {
-                        Some(max) => provider.read_file_snapshot_limited(file, max)?,
-                        None => Some(provider.read_file_snapshot(file)?),
-                    };
-                    return Ok(snapshot
-                        .filter(|snapshot| max.is_none_or(|max| snapshot.bytes().len() <= max))
+                    return Ok(read_configuration_snapshot(provider, file, max)?
                         .map(|snapshot| snapshot.oid()));
                 }
-                // Other native contexts retain the physical generation.
                 let bytes = match max {
                     Some(max) => provider.read_disk_bytes_limited(file, max)?,
                     None => Some(provider.read_disk_bytes(file)?),
@@ -471,12 +468,17 @@ impl AnalyzerStore {
                     };
                     let current_oid = if kind == "source" {
                         Some(project.read_source_snapshot(&file)?.oid())
-                    } else if captures_unavailable {
-                        // A retained input that is now unreadable or over the
-                        // limit has changed; it is not a failure to match.
-                        read_oid(provider, &file).unwrap_or(None)
                     } else {
-                        read_oid(provider, &file)?
+                        // A retained file must still be readable. No absence
+                        // or unavailable cause can match a present row.
+                        let max =
+                            support.and_then(|s| s.configuration_input_max_bytes(file.rel_path()));
+                        let current = read_oid(provider, &file, max);
+                        if captures_unavailable {
+                            current.unwrap_or(None)
+                        } else {
+                            current?
+                        }
                     };
                     if current_oid.is_none_or(|current| current.to_string() != oid) {
                         return Ok(false);
@@ -515,21 +517,20 @@ impl AnalyzerStore {
                 {
                     cause
                 } else {
-                    match read_oid(provider, file) {
-                        Ok(Some(_)) => return Ok(false),
-                        Ok(None) => UnavailableConfigurationCause::Oversized,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::NotFound
-                                && support.is_some_and(|support| {
-                                    support.retains_absent_configuration_input(file.rel_path())
-                                }) =>
-                        {
+                    match ConfigurationInputRead::classify(support, file, |max| {
+                        read_oid(provider, file, max)
+                    }) {
+                        ConfigurationInputRead::Present(_) => return Ok(false),
+                        ConfigurationInputRead::Oversized(_) => {
+                            UnavailableConfigurationCause::Oversized
+                        }
+                        ConfigurationInputRead::Absent => {
                             if retained_configuration.get(file.rel_path()) == Some(&false) {
                                 continue;
                             }
                             return Ok(false);
                         }
-                        Err(error) => UnavailableConfigurationCause::from_io_error(&error),
+                        ConfigurationInputRead::Failed(cause, _) => cause,
                     }
                 };
                 let key = brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())
@@ -1304,8 +1305,7 @@ impl super::AnalyzerStore {
         })
     }
 
-    /// Native configuration overlays no longer exist: unsaved-buffer projects
-    /// are deleted, so the selected disk revision is the only authority.
+    /// The selected revision is authoritative. Only cancellation prevents reuse here.
     #[doc(hidden)]
     pub fn native_configuration_overlay_mismatch(
         &self,
@@ -1322,7 +1322,7 @@ impl super::AnalyzerStore {
         })
     }
 
-    /// Check configuration bytes on the connection held by a selected operation.
+    /// Apply the same cancellation check on a selected operation's connection.
     #[doc(hidden)]
     pub fn native_configuration_overlay_mismatch_on_connection(
         _conn: &Connection,
@@ -1528,17 +1528,78 @@ pub(crate) fn tracks_unavailable_configuration(lang: &str) -> bool {
         .is_some_and(|support| support.captures_unavailable_configuration_inputs())
 }
 
+pub(crate) fn tracks_listing_omissions(lang: &str) -> bool {
+    storage_language_to_language(lang)
+        .and_then(super::store_language_support)
+        .and_then(|support| support.configuration_listing_selector())
+        .is_some()
+}
+
+/// The open intervals, kept apart from the revision read so SQLite uses the
+/// partial open-row index. Without statistics the planner picks the primary
+/// key, which also visits closed intervals.
+pub(super) const OPEN_LISTING_OMISSIONS_SQL: &str =
+    "SELECT rel_path, reason FROM workspace_configuration_listing_omissions
+     INDEXED BY idx_workspace_configuration_listing_omissions_open
+     WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND valid_until IS NULL
+     ORDER BY rel_path, reason";
+
+/// None selects the open intervals inside a writer transaction.
+pub(super) fn listing_omissions(
+    conn: &Connection,
+    id: &WorkspaceId,
+    lang: &str,
+    generation: GenerationId,
+    revision: Option<i64>,
+) -> Result<Vec<(String, String)>> {
+    if !tracks_listing_omissions(lang) {
+        return Ok(Vec::new());
+    }
+    let (mut stmt, mut rows);
+    match revision {
+        None => {
+            stmt = conn.prepare_cached(OPEN_LISTING_OMISSIONS_SQL)?;
+            rows = stmt.query(params![id.as_str(), lang, generation.0])?;
+        }
+        Some(revision) => {
+            stmt = conn.prepare_cached(
+                "SELECT rel_path, reason FROM workspace_configuration_listing_omissions
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+                   AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)
+                 ORDER BY rel_path, reason",
+            )?;
+            rows = stmt.query(params![id.as_str(), lang, generation.0, revision])?;
+        }
+    }
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let reason: String = row.get(1)?;
+        if !brokk_bifrost_resolution::workspace_inputs::listing_omission_reason_is_known(&reason) {
+            return Err(StoreError::corrupt(format!(
+                "unknown listing omission reason {reason:?}"
+            )));
+        }
+        result.push((row.get(0)?, reason));
+    }
+    Ok(result)
+}
+
 /// Unavailable-configuration rows one publication closes and opens, applied
 /// at the revision that also carries its file-version changes.
 #[derive(Default)]
 pub(super) struct WorkspaceUnavailableConfigurationChanges<'a> {
+    closed_omissions: Vec<(String, String)>,
+    opened_omissions: Vec<&'a (String, String)>,
     closed_paths: Vec<String>,
     opened: Vec<&'a UnavailableConfigurationInput>,
 }
 
 impl<'a> WorkspaceUnavailableConfigurationChanges<'a> {
     fn is_empty(&self) -> bool {
-        self.closed_paths.is_empty() && self.opened.is_empty()
+        self.closed_paths.is_empty()
+            && self.opened.is_empty()
+            && self.closed_omissions.is_empty()
+            && self.opened_omissions.is_empty()
     }
 
     /// Replace every open unavailable row of one storage language with
@@ -1550,13 +1611,28 @@ impl<'a> WorkspaceUnavailableConfigurationChanges<'a> {
         lang: &str,
         generation: GenerationId,
         rows: &'a [UnavailableConfigurationInput],
+        omissions: Option<&'a [(String, String)]>,
     ) -> Result<Self> {
+        let mut changes = Self::default();
+        if let Some(incoming) = omissions {
+            assert!(incoming.windows(2).all(|pair| pair[0] < pair[1]));
+            let open = listing_omissions(tx, workspace_id, lang, generation, None)?;
+            changes.opened_omissions.extend(
+                incoming
+                    .iter()
+                    .filter(|row| open.binary_search(row).is_err()),
+            );
+            changes.closed_omissions.extend(
+                open.into_iter()
+                    .filter(|row| incoming.binary_search(row).is_err()),
+            );
+        }
         if !tracks_unavailable_configuration(lang) {
             assert!(
                 rows.is_empty(),
                 "{lang} does not capture unavailable configuration inputs: {rows:?}"
             );
-            return Ok(Self::default());
+            return Ok(changes);
         }
         let mut incoming = HashMap::default();
         for row in rows {
@@ -1565,7 +1641,7 @@ impl<'a> WorkspaceUnavailableConfigurationChanges<'a> {
                 "unique unavailable configuration paths"
             );
         }
-        let mut changes = Self::default();
+
         let mut statement = tx.prepare_cached(OPEN_UNAVAILABLE_CONFIGURATION_SQL)?;
         let mut open = statement.query(params![workspace_id.as_str(), lang, generation.0])?;
         while let Some(row) = open.next()? {
@@ -2349,7 +2425,40 @@ pub(super) fn publish_workspace_input_changes(
                     ])?;
                 }
             }
-            if !unavailable.is_empty() {
+            for (path, reason) in &unavailable.closed_omissions {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE workspace_configuration_listing_omissions SET valid_until=?6
+                         WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+                           AND rel_path=?4 AND reason=?5 AND valid_until IS NULL",
+                        params![
+                            workspace_id.as_str(),
+                            lang,
+                            generation.0,
+                            path,
+                            reason,
+                            revision
+                        ],
+                    )?,
+                    1
+                );
+            }
+            for (path, reason) in &unavailable.opened_omissions {
+                tx.execute(
+                    "INSERT INTO workspace_configuration_listing_omissions
+                     (workspace_id,lang,generation,rel_path,reason,valid_from)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        workspace_id.as_str(),
+                        lang,
+                        generation.0,
+                        path,
+                        reason,
+                        revision
+                    ],
+                )?;
+            }
+            if !unavailable.closed_paths.is_empty() || !unavailable.opened.is_empty() {
                 assert!(
                     tracks_unavailable_configuration(lang),
                     "{lang} does not capture unavailable configuration inputs"

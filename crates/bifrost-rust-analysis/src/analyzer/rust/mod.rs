@@ -7315,6 +7315,31 @@ impl IAnalyzer for RustAnalyzer {
     ) -> Result<bool, brokk_bifrost_analysis::analyzer::QueryReadIncomplete> {
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
 
+        // A request that reads source placements takes the verdict from the
+        // same source walk, with the outcomes of the published routes below.
+        if let Some(scope) = self.inner.source_file_test_scope(file) {
+            use brokk_bifrost_analysis::analyzer::store::declaration_placements::SourceFileTestScope;
+            return match scope? {
+                // No target compiles an unmounted file, so nothing shows it is
+                // test code.
+                SourceFileTestScope::Production | SourceFileTestScope::Unmounted => Ok(false),
+                SourceFileTestScope::TestOnly => Ok(true),
+                SourceFileTestScope::Inactive => {
+                    Err(QueryReadIncomplete::RouteEvidenceGap(Box::new(
+                        RustRouteEvidenceGap::InactivePlacement(route_kinds::route_file(file)),
+                    )))
+                }
+                SourceFileTestScope::Undecided => Err(QueryReadIncomplete::SemanticEvidenceGap(
+                    route_kinds::uncertain_test_verdict_gap_text(file).into(),
+                )),
+                SourceFileTestScope::Unknown => Err(QueryReadIncomplete::SemanticEvidenceGap(
+                    format!("incomplete Rust file routes for {file:?}")
+                        .into_boxed_str()
+                        .into(),
+                )),
+            };
+        }
+
         if !self.inner.declaration_placement_ready_for_query() {
             return Err(QueryReadIncomplete::ProofStopped {
                 stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
@@ -7843,6 +7868,11 @@ fn open_declared_rust_route_recipe(
         analyzer,
     )
     .ok_or(UnavailableCause::ValidationFailed)?;
+    // Unframed replay cannot substitute Main for live source or publish
+    // overlay content just to verify a receipt.
+    if rust.inner.selected_membership_needs_live_source() {
+        return Err(UnavailableCause::ValidationFailed);
+    }
     #[cfg(test)]
     tests::observe_declared_route_recipe_open();
     let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
@@ -9445,6 +9475,20 @@ impl LanguageSupport for RustSupport {
     ) -> Option<Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>> {
         resolve_analyzer::<RustAnalyzer>(analyzer)?.prepared_syntax(token, file)
     }
+    fn resident_prepared_definition_syntax(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        language: Language,
+        source: &str,
+    ) -> Option<Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>> {
+        if language != Language::Rust {
+            return None;
+        }
+        resolve_analyzer::<RustAnalyzer>(analyzer)?
+            .inner
+            .resident_indexed_prepared_syntax(file, source)
+    }
 
     fn self_recursion_call_exclusions(
         &self,
@@ -10819,6 +10863,7 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome,
         brokk_bifrost_analysis::analyzer::store::StoreError,
     > {
+        use brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite as Site;
         use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome as Outcome;
         if cancellation.is_cancelled() {
             return Ok(Outcome::Cancelled);
@@ -10832,19 +10877,19 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
             if let Some(error) = self.inner.source_publication_error() {
                 return Err(error.clone());
             }
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::SnapshotMissing));
         };
         let candidate_fence =
             if brokk_bifrost_core::analyzer::carried_context::has_candidate_publication() {
                 let Some(fence) = store.building_candidate_fence_id(&snapshot.workspace_id) else {
-                    return Ok(Outcome::NotPrepared);
+                    return Ok(Outcome::NotPrepared(Site::CandidateFenceMissing));
                 };
                 Some(fence)
             } else {
                 None
             };
         if !store.candidate_context_is_reversible(&snapshot)? {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::CandidateIrreversible));
         }
         let ready = store.rust_resolution_context_ready(&snapshot)?;
         let invalidated = self
@@ -10958,10 +11003,10 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
             };
         }
         let Some(report) = report.lock().unwrap().take() else {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::ReportMissing));
         };
         if !report.rust_attempt_is_terminal() {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::ReportNonterminal));
         }
         // Capture before the durable check so a concurrent Rust publisher
         // cannot turn an older proof into a receipt for its newer epoch.
@@ -10971,14 +11016,14 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
             return Ok(if cancellation.is_cancelled() {
                 Outcome::Cancelled
             } else {
-                Outcome::NotPrepared
+                Outcome::NotPrepared(Site::WriteEpochMissing)
             });
         };
         let cancelled_or_unprepared = || {
             if cancellation.is_cancelled() {
                 Outcome::Cancelled
             } else {
-                Outcome::NotPrepared
+                Outcome::NotPrepared(Site::QuiescentProofMissing)
             }
         };
         // A current head needs a durable attempt stamp. A historical snapshot
@@ -11008,7 +11053,7 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
                     .as_deref()
                     != Some(fence.as_str()))
         {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::CandidatePublicationUnconfirmed));
         }
         let checked_stamp = if head_ready || candidate_fence.is_none() {
             let proof = match verify_quiescent_rust_proof(
@@ -11063,7 +11108,7 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         let Some((derivation, derivation_generation)) =
             current_readiness_derivation(store.as_ref())
         else {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::ReadinessDerivationMissing));
         };
         let mut state = self.resolution_context.write().unwrap();
         state.readiness_derivation = Some((derivation, derivation_generation));
@@ -12099,6 +12144,29 @@ mod tests {
 
     #[test]
     fn placement_witness_rechecks_after_derivation_override_changes() {
+        // The derivation identity override and its generation are process-wide,
+        // and every concurrent Rust fixture's placement witness reads them.
+        // Override only inside a one-test subprocess (#21600, #23172).
+        const CHILD_ENV: &str = "BIFROST_21600_DERIVATION_OVERRIDE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "analyzer::rust::tests::placement_witness_rechecks_after_derivation_override_changes",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "isolated derivation override test failed: {}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         use super::*;
         use brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationPlacementReadiness;
         use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillProvider;
@@ -14008,7 +14076,7 @@ mod tests {
         );
         assert!(matches!(
             outcome.unwrap(),
-            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::NotPrepared
+            brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome::NotPrepared(brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite::QuiescentProofMissing)
         ));
         assert!(
             events
@@ -14720,6 +14788,110 @@ mod tests {
         drop(second);
         assert!(owner.upgrade().is_none());
     }
+
+    #[test]
+    #[hardwon("#22647: Rust definition probes reparsed already resident indexed syntax")]
+    fn rust_definition_probes_borrow_only_matching_resident_syntax() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionBatchContext, DefinitionLookupRequest, parse_tree_for_language,
+            record_definition_batch_probe_reads, resolve_definition_only_batch_with_source_tree,
+            test_support::preparation_work,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, Language, QueryScope};
+        use std::sync::Arc;
+
+        let source = "pub fn target() {}\npub fn caller() { target(); }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = workspace.analyzer();
+        let rust = resolve_analyzer::<super::RustAnalyzer>(analyzer).unwrap();
+        let file = project.file("src/lib.rs");
+        let start = source.rfind("target").unwrap();
+        let request = DefinitionLookupRequest {
+            file: file.clone(),
+            start_byte: Some(start),
+            end_byte: Some(start + "target".len()),
+            line: None,
+            column: None,
+        };
+        let lookup = |primary| {
+            resolve_definition_only_batch_with_source_tree(
+                analyzer,
+                vec![request.clone()],
+                file.clone(),
+                Arc::from(source),
+                primary,
+                None,
+            )
+            .pop()
+            .unwrap()
+        };
+        let ordinary = parse_tree_for_language(&file, Language::Rust, source).unwrap();
+        let cold = lookup(Some(ordinary.clone()));
+        assert!(!cold.definitions.is_empty(), "{cold:?}");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let prepared = rust.prepared_syntax(scope.token(), &file).unwrap();
+        let probe = |supply_primary: bool| {
+            let mut batch = DefinitionBatchContext::new(analyzer, scope.token());
+            batch.sources.insert(file.clone(), Ok(Arc::from(source)));
+            if supply_primary {
+                batch.set_primary_tree_for_test(file.clone(), ordinary.clone());
+            }
+            let owners = Arc::strong_count(&prepared);
+            let parses = preparation_work().0;
+            let (_, receipt) = QueryReadReceipt::capture(analyzer, || {
+                record_definition_batch_probe_reads(
+                    analyzer,
+                    &mut batch,
+                    std::slice::from_ref(&request),
+                );
+            });
+            assert_eq!(preparation_work().0, parses);
+            assert_eq!(
+                Arc::strong_count(&prepared),
+                owners + usize::from(!supply_primary)
+            );
+            assert!(!receipt.captured_keys_for_test().is_empty());
+            receipt
+        };
+        let supplied = probe(true);
+        let resident = probe(false);
+        assert_eq!(
+            supplied.captured_keys_for_test(),
+            resident.captured_keys_for_test()
+        );
+        assert_eq!(supplied.channels(), resident.channels());
+        let warm = lookup(None);
+        assert_eq!(cold.status, warm.status);
+        assert_eq!(cold.definitions, warm.definitions);
+
+        let mut batch = DefinitionBatchContext::new(analyzer, scope.token());
+        let budget = rust.inner.analyzer_store().retention_budget();
+        let bytes = budget.accounted_bytes();
+        let parses = preparation_work().0;
+        let reused = batch.tree(&file, Language::Rust, source).unwrap();
+        assert_eq!(preparation_work().0, parses);
+        assert_eq!(budget.accounted_bytes(), bytes);
+        assert_eq!(reused.root_node().to_sexp(), ordinary.root_node().to_sexp());
+        drop(batch);
+
+        let changed = source.replace("target();", "let x=42;");
+        assert_eq!(changed.len(), source.len());
+        let mut edited = DefinitionBatchContext::new(analyzer, scope.token());
+        let fresh = edited.tree(&file, Language::Rust, &changed).unwrap();
+        assert_eq!(preparation_work().0, parses + 1);
+        assert!(fresh.root_node().to_sexp().contains("let_declaration"));
+    }
+
     #[test]
     fn reverse_dependency_cone_covers_targets_dependents_and_detached_files() {
         use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
@@ -14953,6 +15125,66 @@ mod tests {
         if let Some(observer) = observer {
             observer();
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23260: declared route replay substituted Main for a live re-export overlay"
+    )]
+    fn declared_route_recipe_refuses_live_reexport_overlay() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+        use brokk_bifrost_store::analyzer::store::liveness::LivePathEntry;
+
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"recipe_overlay\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "mod inner; pub use inner::item; pub fn old() {} pub fn new() {}\n",
+            )
+            .file("src/inner.rs", "pub use crate::old as item;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = workspace.analyzer();
+        let rust = resolve_analyzer::<super::RustAnalyzer>(analyzer).unwrap();
+        let inner = project.file("src/inner.rs");
+        let edited =
+            git2::Oid::hash_object(git2::ObjectType::Blob, b"pub use crate::new as item;\n")
+                .unwrap();
+        assert_ne!(
+            rust.inner.live_snapshot().oid_for_path(&inner).unwrap(),
+            edited
+        );
+        assert!(!rust.inner.selected_membership_needs_live_source());
+        rust.inner
+            .store_context
+            .live_paths
+            .refresh([LivePathEntry::overlay(inner, edited)]);
+        assert!(rust.inner.selected_membership_needs_live_source());
+
+        let _request = AnalyzerQueryScope::new(analyzer);
+        let snapshots = analyzer.request_workspace_snapshots_for_reads().unwrap();
+        let mut opened = None;
+        let result =
+            super::open_declared_rust_route_recipe(analyzer, &snapshots, &mut |inventory| {
+                let _lease = inventory.derivation_read_boxed().unwrap();
+                let binding = inventory.derivation_reader_binding().unwrap();
+                let main = binding.proves_main_selection();
+                let mounted = inventory
+                    .selected_source_membership(Language::Rust, "src/inner.rs")
+                    .unwrap();
+                opened = Some((main, mounted));
+            });
+        assert_eq!(
+            result,
+            Err(UnavailableCause::ValidationFailed),
+            "(Main, inner mounted) = {opened:?}"
+        );
+        assert_eq!(opened, None);
     }
 
     #[test]

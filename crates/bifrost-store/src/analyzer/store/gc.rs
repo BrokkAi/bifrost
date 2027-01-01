@@ -98,10 +98,17 @@ impl AnalyzerGcCoordinator {
         let hold = self.hold_workers_for_test.clone();
         let spawned = std::thread::Builder::new()
             .name("bifrost-analyzer-store-gc".to_string())
-            .spawn(move || {
+            .spawn(guard_gc_worker(move || {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(hold) = hold {
                     hold.park_until_released();
+                }
+                #[cfg(test)]
+                if tests::INJECT.load(std::sync::atomic::Ordering::Relaxed) {
+                    store
+                        .conn
+                        .execute_maintenance::<(), _>(|_, _| panic!("{}", tests::MARKER))
+                        .unwrap();
                 }
                 let Some(repo) = gitblob::discover(&root) else {
                     return;
@@ -116,7 +123,7 @@ impl AnalyzerGcCoordinator {
                 {
                     eprintln!("Bifrost cache GC failed: {error}");
                 }
-            });
+            }));
         match spawned {
             Ok(handle) => self
                 .tasks
@@ -142,6 +149,40 @@ impl AnalyzerGcCoordinator {
             }
         }
         *tasks = running;
+    }
+}
+
+fn guard_gc_worker(work: impl FnOnce()) -> impl FnOnce() {
+    use brokk_bifrost_core::{hosted_resident, panic_report::AttributedPanic};
+
+    move || {
+        if !hosted_resident::enabled() {
+            return work();
+        }
+        // GC has no request to reply to. A request that already claimed
+        // retirement still owns its reply and the eventual exit.
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            let owner = hosted_resident::claim_retirement();
+            let panic = AttributedPanic::from_payload(payload);
+            let context = "analyzer cache GC thread";
+            let policy_id = panic.policy_id.as_deref().unwrap_or("");
+            let message = panic.message_with_file();
+            if owner {
+                tracing::error!(
+                    context,
+                    policy_id,
+                    message,
+                    "hosted-resident server retiring after a panic"
+                );
+                hosted_resident::exit_retired();
+            }
+            tracing::error!(
+                context,
+                policy_id,
+                message,
+                "additional panic while retiring"
+            );
+        }
     }
 }
 
@@ -243,4 +284,56 @@ pub fn set_min_interval_secs_for_test(seconds: i64) -> GcIntervalGuard {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::{AnalyzerGcCoordinator, AnalyzerStore, Arc};
+    use brokk_bifrost_core::hosted_resident;
+
+    pub(super) static INJECT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(super) const MARKER: &str = "GC maintenance job panic";
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#20170: GC swallowed a maintenance panic in hosted mode")]
+    fn hosted_resident_retires_on_gc_panic() {
+        const ROOT: &str = "BIFROST_TEST_HOSTED_GC_ROOT";
+        const CLAIMED: &str = "BIFROST_TEST_ALREADY_RETIRING";
+        if let Some(root) = std::env::var_os(ROOT) {
+            assert!(hosted_resident::configure(true).unwrap());
+            let claimed = std::env::var_os(CLAIMED).is_some();
+            if claimed {
+                assert!(hosted_resident::claim_retirement());
+            }
+            let root = std::path::Path::new(&root);
+            let store = AnalyzerStore::open_persistent(&root.join("cache.db")).unwrap();
+            let coordinator = AnalyzerGcCoordinator::default();
+            INJECT.store(true, std::sync::atomic::Ordering::Relaxed);
+            coordinator.schedule(root, Arc::new(store));
+            // The worker must retire before the coordinator reaps it.
+            let worker = coordinator.tasks.lock().unwrap().pop().unwrap();
+            worker.join().unwrap();
+            assert!(claimed);
+            return;
+        }
+
+        for expected in [hosted_resident::RETIRED_EXIT_CODE, 0] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.env_remove(CLAIMED);
+            if expected == 0 {
+                command.env(CLAIMED, "1");
+            }
+            let output = command
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(ROOT, temp.path())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(MARKER), "{output:?}");
+            assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        }
+    }
+}

@@ -2676,7 +2676,7 @@ fn adapt_definition_answer_impl(
         }
         _ => None,
     };
-    if let Some((path, package_id, member)) = unindexed_family {
+    if let Some((path, _, member)) = unindexed_family {
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: Some(
                 crate::analyzer::usages::get_definition::UnindexedClaim::external_boundary(
@@ -2686,7 +2686,7 @@ fn adapt_definition_answer_impl(
             ),
             kind: "native_unindexed_external_member".into(),
             message: format!(
-                "external member {member:?} of unindexed provider {path:?}, package_id={package_id:?}; value type unknown"
+                "external member {member:?} of unindexed provider {path:?}; value type unknown"
             ),
         });
     }
@@ -3612,12 +3612,12 @@ fn adapt_type_answer_with_spelling(
     if let Some(
         crate::analyzer::store::resolution_operation::NativeExternalMemberTarget::Unindexed {
             provider_path,
-            provider_package_id,
             member_name,
+            ..
         },
     ) = answer.direct_target
     {
-        diagnostics.push(TypeLookupDiagnostic { kind: "native_unindexed_external_member".into(), message: format!("external member {member_name:?} of unindexed provider {provider_path:?}, package_id={provider_package_id:?}; value type unknown") });
+        diagnostics.push(TypeLookupDiagnostic { kind: "native_unindexed_external_member".into(), message: format!("external member {member_name:?} of unindexed provider {provider_path:?}; value type unknown") });
     }
     let resolution = answer.answer;
     let observed = resolution

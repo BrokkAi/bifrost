@@ -300,9 +300,13 @@ fn map_policy_resolution(
         Ok(ResolutionEnsureOutcome::StillPreparing { completed, total }) => Err(
             PolicyCoordinatorError::resolution_still_preparing(completed, total),
         ),
-        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => Err(
-            PolicyCoordinatorError::resolution_not_prepared(missing_count),
-        ),
+        Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause,
+            missing_count,
+        }) => Err(PolicyCoordinatorError::resolution_not_prepared(
+            missing_count,
+            cause,
+        )),
         Ok(ResolutionEnsureOutcome::Cancelled) => {
             Err(PolicyCoordinatorError::resolution_cancelled())
         }
@@ -4863,6 +4867,7 @@ impl ResidentSelectionBatch {
                             if matches!(
                                 omission.reason,
                                 WorkspaceFileOmissionReason::DanglingSymlink
+                                    | WorkspaceFileOmissionReason::SymlinkToNonRegular
                                     | WorkspaceFileOmissionReason::NonRegular
                                     | WorkspaceFileOmissionReason::NonUtf8Name
                             ) {
@@ -9799,7 +9804,14 @@ pub(crate) fn base_evaluation_key_under_icfg_domains(
     // #14930: v18 retires base evaluations that recorded no read of the Cargo
     // configuration acquired outside the tree.
     // Both sides retired v18, so the final merge rotates to v19.
-    let mut engine = b"bifrost-policy-evaluation-key:engine:v19".to_vec();
+    // #21077: v21 retires base diagnostics that counted one diagnostic once
+    // per seed unit that reached it. It skips v20, reserved for #23006.
+    // #21227: v22 retires base diagnostics that rendered resolution NotPrepared
+    // without its typed cause.
+    // Both sides moved past v20 (v21 and v22), so the final merge rotates to v23.
+    // #14969: v24 retires base evaluations whose findings rested on a closed
+    // extern prelude in a crate that another workspace builds with `--extern`.
+    let mut engine = b"bifrost-policy-evaluation-key:engine:v24".to_vec();
     for part in [
         inputs.epoch().as_bytes().as_slice(),
         icfg_domains.0,

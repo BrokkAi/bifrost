@@ -850,6 +850,15 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         1,
         Derivation,
     ),
+    (
+        // The source walk placement index checks out its own reader and pins
+        // its walks to one read snapshot. Rolling it back on exit removes the
+        // walk's TEMP schema before the reader returns to the pool.
+        "bifrost-store/src/analyzer/store/rust_source_placements.rs",
+        Typed,
+        1,
+        Derivation,
+    ),
     // The witness transactions run on the private spool connection.
     (
         "bifrost-store/src/analyzer/store/rust_package_routes.rs",
@@ -1007,7 +1016,8 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // Migration 0609 stores the parser-token words of malformed JVM files.
     // Migration 0611 adds the unavailable configuration input relation.
     // Migration 0612 adds reference mutability masks and drops the operator RHS flag.
-    ("bifrost-core/src/cache_db.rs", Ddl, 27, OwnConnection),
+    // Migration 0623 adds the configuration listing omission relation.
+    ("bifrost-core/src/cache_db.rs", Ddl, 29, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",

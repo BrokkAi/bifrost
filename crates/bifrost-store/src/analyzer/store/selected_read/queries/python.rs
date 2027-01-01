@@ -94,6 +94,16 @@ pub struct PythonAdmittedSpellingsKey {
     pub unit: [u8; 32],
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct PythonImportModulesKey {
+    pub summary: i64,
+    pub unit: [u8; 32],
+}
+
+/// Every summary member's resolved import module names. Unplaced relative
+/// routes carry an empty module and have their own caller obligation.
+pub(crate) const PYTHON_IMPORT_MODULES_SQL: &str = "SELECT DISTINCT member.rel_path,imports.module_name FROM python_unit_summary_imports AS imports CROSS JOIN resolution_unit_summary_members AS member ON member.summary_id=imports.summary_id AND member.member_ordinal=imports.member_ordinal WHERE imports.summary_id=?1 AND imports.module_name<>'' ORDER BY member.rel_path,imports.module_name";
+
 pub(crate) const PYTHON_ADMITTED_SPELLINGS_SQL: &str = "SELECT spelling.module_name FROM resolution_unit_summary_members AS member INDEXED BY resolution_unit_summary_members_path CROSS JOIN resolution_unit_summary_placements AS placement INDEXED BY resolution_unit_summary_placements_member ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal CROSS JOIN python_unit_summary_providers AS provider ON provider.summary_id=placement.summary_id AND provider.container_path=placement.container_path CROSS JOIN python_unit_summary_spellings AS spelling INDEXED BY python_unit_summary_spellings_target ON spelling.summary_id=provider.summary_id AND spelling.target_container=provider.container_path WHERE member.rel_path=?2 AND member.summary_id=?1 AND spelling.admitted=1";
 
 /// The attribute-name argument of a `getattr` call. The answer is the callee's
@@ -343,6 +353,19 @@ selected_queries! {
 
 
 
+    selection PythonImportModules {
+        params: PythonImportModulesKey, answer: Vec<(String, String)>, sql: PYTHON_IMPORT_MODULES_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &PythonImportModulesKey| {
+            Ok(statement.query_map(params![key.summary], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |rows: &Vec<(String, String)>| rows.iter().map(|(path, module)| path.len() + module.len()).sum(),
+        params_bytes: |_: &PythonImportModulesKey| std::mem::size_of::<PythonImportModulesKey>(),
+        contract: |key: &PythonImportModulesKey, _: &Vec<(String, String)>| NonEmpty {
+            first: SelectedDependency::Derivation { kind: DerivationKindId("derivation:unit_summary:v1"), question: Box::new(DerivationQuestion { language: Some(Language::Python), subject: Some(key.unit), rel_path: None, name: None }) },
+            rest: vec![SelectedDependency::Scope { languages: vec![Language::Python].into_boxed_slice() }],
+        },
+        cache_in_memo: false
+    }
     selection PythonAdmittedSpellings {
         params: PythonAdmittedSpellingsKey, answer: Vec<String>, sql: PYTHON_ADMITTED_SPELLINGS_SQL,
         read: |statement: &mut rusqlite::Statement<'_>, key: &PythonAdmittedSpellingsKey| {

@@ -69,7 +69,9 @@ use brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId;
 use brokk_bifrost_core::analyzer::structural::callable::{
     ApplicabilityVerdict, CallableRejectionReason,
 };
-use brokk_bifrost_jvm::java::declarations::{JavaScopeDeclaration, java_scope_declarations};
+use brokk_bifrost_jvm::java::declarations::{
+    JavaScopeDeclaration, java_declared_binding_type, java_scope_declarations,
+};
 use brokk_bifrost_jvm::java::graph::resolver::{
     argument_list_arity, java_field_type_text_from_metadata,
 };
@@ -97,6 +99,9 @@ pub(crate) struct JavaResolutionSession<'a> {
     /// first stop wins, so this is set only while `resolution` runs.
     unavailable: Cell<Option<&'static str>>,
     provider_stop: Cell<Option<brokk_bifrost_jvm::ExternalDataStop>>,
+    /// Only the first provider expansion per owner consumes the summary budget.
+    /// Repeat reads still need their own dependency receipts and scope work.
+    expanded_ancestor_owners: RefCell<HashSet<CodeUnit>>,
     /// What each type parameter this request has already expanded denotes for
     /// member lookup, keyed by its `type_parameter` declaration site. `None`
     /// marks an expansion still in progress, which is the cycle a bound that
@@ -109,9 +114,8 @@ pub(crate) struct JavaResolutionSession<'a> {
     // Retained only for this resolution; request memo entries clone it to pin
     // the tree identity that certifies their scope and source bytes.
     identity_tree: RefCell<Option<Tree>>,
-    /// The gap of the first type name this request bound past a supertype
-    /// nothing resolves (#14293). Such a supertype may declare a member type
-    /// that shadows the binding, so the answer is reported as incomplete.
+    /// The first binding past an open supertype. An inherited member type
+    /// (#14293) or field (#22259) may shadow it.
     open_supertype: RefCell<Option<String>>,
     pub(crate) type_names: crate::analyzer::jvm::peer_types::JavaTypeNameLog,
 }
@@ -128,6 +132,7 @@ impl<'a> JavaResolutionSession<'a> {
             bounded,
             unavailable: Cell::new(None),
             provider_stop: Cell::new(None),
+            expanded_ancestor_owners: RefCell::default(),
             type_parameter_bounds:
                 brokk_bifrost_analysis::analyzer::workspace_authority::CaptureScopedMemo::default(),
             receiver_depth: Cell::new(0),
@@ -259,7 +264,17 @@ impl<'a> JavaResolutionSession<'a> {
     /// doubt in its own answer (a conversion proof, a receiver type) still
     /// reports its query incomplete.
     fn note_open_supertype(&self, analyzer: &dyn IAnalyzer, open: &OpenSupertype, name: &str) {
-        let gap = open.gap(name);
+        self.record_open_supertype_gap(analyzer, open.gap(name));
+    }
+
+    fn note_open_field_hierarchy(&self, analyzer: &dyn IAnalyzer, owner: &CodeUnit, name: &str) {
+        self.record_open_supertype_gap(analyzer, format!(
+            "the hierarchy of `{}` is incomplete and may declare a field `{name}` that obscures this qualifier",
+            owner.fq_name()
+        ));
+    }
+
+    fn record_open_supertype_gap(&self, analyzer: &dyn IAnalyzer, gap: String) {
         analyzer.record_query_incomplete(
             brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::SemanticEvidenceGap(
                 gap.clone().into_boxed_str().into(),
@@ -268,8 +283,7 @@ impl<'a> JavaResolutionSession<'a> {
         self.open_supertype.borrow_mut().get_or_insert(gap);
     }
 
-    /// The gap of the first type name this request bound past a supertype
-    /// nothing resolves.
+    /// The gap of the first binding past an open supertype.
     pub(crate) fn open_supertype_gap(&self) -> Option<String> {
         self.open_supertype.borrow().clone()
     }
@@ -696,13 +710,29 @@ impl<'a> JavaResolutionSession<'a> {
         self.type_names.record_supertypes(java, token, unit);
     }
 
+    fn charge_ancestor_lookup(&self, unit: &CodeUnit) -> bool {
+        if !self.bounded {
+            return self.charge_hierarchy_expansion();
+        }
+        if self.expanded_ancestor_owners.borrow().contains(unit) {
+            return self.charge_scope_step();
+        }
+        if !self.charge_hierarchy_expansion() {
+            return false;
+        }
+        self.expanded_ancestor_owners
+            .borrow_mut()
+            .insert(unit.clone());
+        true
+    }
+
     fn direct_ancestors(
         &self,
         analyzer: &dyn IAnalyzer,
         provider: &dyn brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider,
         unit: &CodeUnit,
     ) -> Result<Vec<CodeUnit>, JavaHierarchyFactError> {
-        if !self.charge_hierarchy_expansion() {
+        if !self.charge_ancestor_lookup(unit) {
             return Ok(Vec::new());
         }
         if let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) {
@@ -1105,10 +1135,17 @@ fn resolve_java_in_session(
                                     JavaDefinitionResolution { outcome, evidence },
                                 )
                             }
-                            Some(QualifiedAccessFocus::Qualifier) | None => finish_java(
+                            None => finish_java(
                                 analyzer,
                                 session,
                                 resolve_java_bare_identifier(
+                                    analyzer, token, java, session, file, source, root, node,
+                                ),
+                            ),
+                            Some(QualifiedAccessFocus::Qualifier) => finish_java(
+                                analyzer,
+                                session,
+                                resolve_java_qualifier_head(
                                     analyzer, token, java, session, file, source, root, node,
                                 ),
                             ),
@@ -1120,7 +1157,7 @@ fn resolve_java_in_session(
                             session,
                             match qualified_access_focus(node, parent, &["object"], &["field"]) {
                                 Some(QualifiedAccessFocus::Qualifier) => {
-                                    resolve_java_bare_identifier(
+                                    resolve_java_qualifier_head(
                                         analyzer, token, java, session, file, source, root, node,
                                     )
                                 }
@@ -1152,7 +1189,7 @@ fn resolve_java_in_session(
                             analyzer,
                             session,
                             if java_method_reference_receiver_contains_focus(parent, node) {
-                                resolve_java_bare_identifier(
+                                resolve_java_qualifier_head(
                                     analyzer, token, java, session, file, source, root, node,
                                 )
                             } else {
@@ -1217,14 +1254,23 @@ fn java_type_lookup_node_fqn(
     if let Some(parent) = node.parent() {
         if matches!(parent.kind(), "field_access" | "method_invocation")
             && parent.child_by_field_name("object") == Some(node)
-            && !java_names_inferred_local(session, file, source, root, node)
-            && let Some(receiver) =
-                java_sole_receiver_type(analyzer, token, session, file, source, root, node)
+            && !java_names_inferred_local(analyzer, token, session, file, source, root, node)
         {
-            return Some(JavaTypeLookupResolution::Type {
-                fqn: receiver.unit.fq_name().to_string(),
-                target_kind: TypeLookupTargetKind::ValueExpression,
-            });
+            match java_sole_receiver_type(analyzer, token, session, file, source, root, node) {
+                Ok(Some(receiver)) => {
+                    return Some(JavaTypeLookupResolution::Type {
+                        fqn: receiver.unit.fq_name().to_string(),
+                        target_kind: TypeLookupTargetKind::ValueExpression,
+                    });
+                }
+                Ok(None) => {}
+                // Competing inherited fields give the name no single type.
+                Err(refusal) if refusal.status == DefinitionLookupStatus::Ambiguous => return None,
+                Err(_) => {
+                    session.unavailable("Java receiver hierarchy is unavailable");
+                    return None;
+                }
+            }
         }
         if java_is_callable_declaration_name(parent, node) {
             return Some(JavaTypeLookupResolution::InappropriateSymbolContext);
@@ -1265,16 +1311,26 @@ fn java_type_lookup_node_fqn(
 /// inferred local writes none, which is the same answer the declared-binding
 /// tiers already give through [`JavaLocalType::Declared`].
 fn java_names_inferred_local(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
     root: Node<'_>,
     node: Node<'_>,
 ) -> bool {
-    let bindings = java_bindings_before_scoped(session, file, source, root, node.start_byte());
     matches!(
-        first_precise(&bindings, java_node_text(node, source)),
-        Some(JavaLocalType::Initializer(_))
+        java_select_simple_name(
+            analyzer,
+            token,
+            session,
+            file,
+            source,
+            root,
+            java_node_text(node, source),
+            node.start_byte(),
+        ),
+        JavaSimpleName::Local(Some(JavaLocalType::Initializer(_)))
     )
 }
 
@@ -2642,7 +2698,10 @@ fn java_bound_method_invocation_binding(
             JavaTypeQualifier::Unbound => {}
         }
     }
-    let receiver = java_receiver_types(analyzer, token, session, file, source, root, object);
+    let receiver = match java_receiver_types(analyzer, token, session, file, source, root, object) {
+        Ok(types) => types,
+        Err(refusal) => return JavaInvocationBinding::without_receiver(*refusal),
+    };
     if !receiver.is_empty() {
         let outcome = java_member_candidates_across(
             analyzer,
@@ -2683,7 +2742,7 @@ fn java_bound_method_invocation_binding(
 /// types are an intersection bound (JLS 4.9): the receiver names every bound's
 /// members at once, so the answer is their union, and a member more than one
 /// bound declares is honestly ambiguous rather than resolved to whichever bound
-/// was written first.
+/// was written first. A bound whose own lookup stays open keeps the union open.
 #[allow(clippy::too_many_arguments)]
 fn java_member_candidates_across(
     analyzer: &dyn IAnalyzer,
@@ -2698,7 +2757,7 @@ fn java_member_candidates_across(
     let mut outcomes = receiver
         .iter()
         .map(|candidate| {
-            java_member_candidates(
+            let outcome = java_member_candidates(
                 analyzer,
                 token,
                 session,
@@ -2707,34 +2766,124 @@ fn java_member_candidates_across(
                 kind,
                 arity,
                 call_site,
+            );
+            // A qualified miss can still name a member inherited through a
+            // supertype outside the workspace (#23658). Bare names and enum
+            // labels keep their own rules; an interrupted lookup keeps its stop.
+            if arity.is_some()
+                || outcome.status != DefinitionLookupStatus::NoDefinition
+                || !outcome
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.kind == "no_indexed_definition")
+            {
+                return outcome;
+            }
+            let owner = &candidate.unit;
+            let open = java_hierarchy_crosses_external_or_unindexed_supertype(
+                analyzer, token, session, owner,
+            );
+            if session.is_stopped() {
+                return no_definition(
+                    "java_resolution_interrupted",
+                    "Java member hierarchy resolution was interrupted",
+                );
+            }
+            let subject = format!("{}.{member}", owner.fq_name());
+            gated_boundary(
+                || !open,
+                format!(
+                    "`{subject}` may be inherited from a Java supertype not indexed in this workspace"
+                ),
+                UnindexedClaim::unindexed_owner(subject.clone(), ClaimSubjectRole::Member),
+                "no_indexed_definition",
+                format!("`{subject}` is not indexed as a Java definition"),
             )
         })
         .collect::<Vec<_>>();
     if outcomes.len() == 1 {
         return outcomes.remove(0);
     }
+    // A bound whose lookup is not a complete answer (a found set, an honest
+    // ambiguity or a proven miss) leaves the member surface open: its
+    // unindexed supertype may declare the member, or a more specific overload
+    // of it, so another bound's declaration is a partial answer, never exact.
+    let is_open = |outcome: &DefinitionLookupOutcome| {
+        !matches!(
+            outcome.status,
+            DefinitionLookupStatus::Resolved
+                | DefinitionLookupStatus::Ambiguous
+                | DefinitionLookupStatus::NoDefinition
+        )
+    };
+    // How the most severe open bound stopped is how the union stopped: an
+    // operational stop outranks missing metadata, which outranks content doubt.
+    let severity = |status: DefinitionLookupStatus| match status {
+        DefinitionLookupStatus::Cancelled => 4,
+        DefinitionLookupStatus::ExceededBudget(_) => 3,
+        DefinitionLookupStatus::Unavailable => 2,
+        DefinitionLookupStatus::Incomplete => 1,
+        _ => 0,
+    };
+    let mut worst: Option<usize> = None;
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if is_open(outcome)
+            && worst.is_none_or(|kept| severity(outcomes[kept].status) < severity(outcome.status))
+        {
+            worst = Some(index);
+        }
+    }
+    // An open bound's indexing claim names that bound's member; beside another
+    // bound's answer it is no longer the whole report, so only its doubt carries.
+    let unclaimed = |diagnostics: Vec<DefinitionLookupDiagnostic>| {
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| DefinitionLookupDiagnostic {
+                claim: None,
+                ..diagnostic
+            })
+    };
     let union = outcomes
         .iter()
         .flat_map(|outcome| outcome.definitions.iter().cloned())
         .collect::<Vec<_>>();
-    if !union.is_empty() {
-        return candidates_outcome(union);
-    }
-    // No bound declares the member. A bound whose own hierarchy leaves the
-    // workspace is the strongest report available, so it wins over a plain
-    // miss on another bound.
-    let boundary = outcomes
-        .iter()
-        .position(|outcome| outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary);
-    match boundary {
-        Some(index) => outcomes.remove(index),
-        None => outcomes.into_iter().next().unwrap_or_else(|| {
+    let Some(index) = worst else {
+        if !union.is_empty() {
+            return candidates_outcome(union);
+        }
+        return outcomes.into_iter().next().unwrap_or_else(|| {
             no_definition(
                 "no_indexed_definition",
                 format!("`{member}` did not resolve to an indexed Java member"),
             )
-        }),
+        });
+    };
+    if severity(outcomes[index].status) < severity(DefinitionLookupStatus::Unavailable)
+        && !union.is_empty()
+    {
+        let mut combined = candidates_outcome(union);
+        combined.status = DefinitionLookupStatus::Incomplete;
+        combined.diagnostics.extend(
+            outcomes
+                .into_iter()
+                .filter(|outcome| is_open(outcome))
+                .flat_map(|outcome| unclaimed(outcome.diagnostics)),
+        );
+        return combined;
     }
+    // A stop (cancellation, an exhausted budget, missing metadata) names no
+    // definition, so it answers whatever another bound found. With nothing
+    // found, the most severe open bound is the strongest report and wins over
+    // a plain miss on another bound. Either way it keeps its own claim, and a
+    // rival open bound keeps its doubt beside it.
+    let mut selected = outcomes.remove(index);
+    selected.diagnostics.extend(
+        outcomes
+            .into_iter()
+            .filter(|outcome| is_open(outcome))
+            .flat_map(|outcome| unclaimed(outcome.diagnostics)),
+    );
+    selected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2762,7 +2911,10 @@ fn resolve_java_method_reference(
         );
     }
     let mut owner =
-        java_receiver_types(analyzer, token, session, file, source, root, receiver_node);
+        match java_receiver_types(analyzer, token, session, file, source, root, receiver_node) {
+            Ok(types) => types,
+            Err(refusal) => return *refusal,
+        };
     // An explicit `super` is a receiver, never a type name: resolving its text
     // as a type would ask the type resolver about a type called `super` after
     // receiver typing already found the superclass open (#9703).
@@ -4664,7 +4816,10 @@ fn resolve_java_field_access(
             JavaTypeQualifier::Resolved(_) | JavaTypeQualifier::Unbound => {}
         }
     }
-    let owner = java_receiver_types(analyzer, token, session, file, source, root, object);
+    let owner = match java_receiver_types(analyzer, token, session, file, source, root, object) {
+        Ok(types) => types,
+        Err(refusal) => return *refusal,
+    };
     if !owner.is_empty() {
         let mut nested_types = Vec::new();
         let site_enclosing = session.enclosing_units(analyzer, file, node.start_byte());
@@ -4901,7 +5056,7 @@ fn java_unresolved_receiver_outcome(
         let identity_support = brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup::new(analyzer, Language::Java);
         let identity_session = JavaResolutionSession::bounded(&identity_support, ReceiverAnalysisBudget::default(), cancellation.as_ref()).with_type_names(&session.type_names);
         let session = &identity_session;
-        let receiver_type = java_independent_instance_receiver_type(session, file, source, root, object, &pattern_names)?;
+        let receiver_type = java_independent_instance_receiver_type(analyzer, token, session, file, source, root, object, &pattern_names)?;
         if !java_identity_written_type_closed(analyzer, token, java, session, file, source, receiver_type) { return None; }
         let hit = owner.resolved_hit.as_ref()?;
         let active = pinned_snapshot.as_ref()?;
@@ -5154,7 +5309,7 @@ fn java_unresolved_receiver_outcome(
                 if let Some(proof) = evidence.exact_external_call.as_mut() {
                     proof.declaration_is_abstract = owner.declaration_is_abstract;
                 }
-                if owner.non_overridable.is_some() {
+                if owner.dispatch_closed {
                     evidence.dispatch_extensibility = Some(DispatchExtensibility::Closed);
                     if let Some(proof) = evidence.exact_external_call.as_mut() {
                         proof.dispatch_extensibility = Some(DispatchExtensibility::Closed);
@@ -5433,8 +5588,9 @@ enum JavaExternalReceiverForm {
 
 #[derive(Debug)]
 struct JavaExternalOwner {
-    non_overridable:
-        Option<brokk_bifrost_analysis::analyzer::semantic_model::NonOverridableEvidence>,
+    /// The selected member is the only runtime target of this call: it is a
+    /// final method, or the receiver is an array, which no class can extend.
+    dispatch_closed: bool,
     declaration_is_abstract: Option<bool>,
     fqn: String,
     member_declared: bool,
@@ -5468,13 +5624,8 @@ impl JavaExternalOwner {
         self
     }
 
-    fn with_non_overridable(
-        mut self,
-        non_overridable: Option<
-            brokk_bifrost_analysis::analyzer::semantic_model::NonOverridableEvidence,
-        >,
-    ) -> Self {
-        self.non_overridable = non_overridable;
+    fn with_dispatch_closed(mut self, dispatch_closed: bool) -> Self {
+        self.dispatch_closed = dispatch_closed;
         self
     }
 
@@ -5484,7 +5635,7 @@ impl JavaExternalOwner {
             fqn,
             member_declared: false,
             receiver_proven: true,
-            non_overridable: None,
+            dispatch_closed: false,
             declaration_is_abstract: None,
             form,
             jdk_artifact_sha256: None,
@@ -5506,7 +5657,7 @@ impl JavaExternalOwner {
             fqn,
             member_declared: true,
             receiver_proven: true,
-            non_overridable: None,
+            dispatch_closed: false,
             declaration_is_abstract: None,
             form,
             jdk_artifact_sha256,
@@ -5760,9 +5911,8 @@ fn java_scan_identity_binders(
         {
             names.insert(java_node_text(binding, source).to_owned());
         }
-        // Spread and catch parameters are not seeded as typed lexical
-        // bindings by the incumbent walk. Enhanced-for names are shadows,
-        // but conservatively include them too for captured nested scopes.
+        // Spread parameters lack typed bindings. Conservatively include
+        // catch and enhanced-for bindings too for captured nested scopes.
         let other_binding = match node.kind() {
             "spread_parameter" => {
                 let mut cursor = node.walk();
@@ -5784,7 +5934,10 @@ fn java_scan_identity_binders(
     Some(names)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn java_independent_identifier_type<'tree>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
@@ -5803,13 +5956,18 @@ fn java_independent_identifier_type<'tree>(
     {
         return None;
     }
-    let bindings = java_bindings_before_scoped(session, file, source, root, object.start_byte());
-    let JavaLocalType::Declared(declared) =
-        brokk_bifrost_core::analyzer::usages::inverted_edges::unique_precise(&bindings, name)?
-    else {
-        return None;
-    };
-    let ty = session.smallest_named_node_covering(root, declared.start_byte, declared.end_byte)?;
+    let ty = java_identifier_declared_type_node(
+        analyzer,
+        token,
+        session,
+        file,
+        source,
+        root,
+        name,
+        object.start_byte(),
+    )
+    .ok()
+    .flatten()?;
     let mut outer_types = vec![ty];
     while let Some(node) = outer_types.pop() {
         if node.kind() == "type_identifier" && java_node_text(node, source) == "var" {
@@ -5918,7 +6076,10 @@ fn java_creation_starts_with_new(object: Node<'_>) -> bool {
         .is_some_and(|child| child.kind() == "new")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn java_independent_instance_receiver_type<'tree>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
@@ -5927,9 +6088,16 @@ fn java_independent_instance_receiver_type<'tree>(
     pattern_names: &HashSet<String>,
 ) -> Option<Node<'tree>> {
     match object.kind() {
-        "identifier" => {
-            java_independent_identifier_type(session, file, source, root, object, pattern_names)
-        }
+        "identifier" => java_independent_identifier_type(
+            analyzer,
+            token,
+            session,
+            file,
+            source,
+            root,
+            object,
+            pattern_names,
+        ),
         "object_creation_expression" => {
             let ty = object.child_by_field_name("type")?;
             if object.has_error()
@@ -5960,16 +6128,33 @@ fn java_receiver_has_scalar_declarator(object: Node<'_>, ty: Node<'_>, source: &
     if object.kind() != "identifier" {
         return true;
     }
-    let Some(parent) = ty.parent() else {
-        return false;
+    ty.parent()
+        .is_some_and(|parent| parent.kind() != "enhanced_for_statement")
+        && java_declarator_adds_dimensions(object, ty, source) == Some(false)
+}
+
+/// Whether the declaration whose type node is `ty` gives the variable `object`
+/// array dimensions after its name, or a varargs `...`, so `ty` spells only the
+/// element type. `None` when `ty` is not the type of exactly one declarator
+/// named `object`.
+fn java_declarator_adds_dimensions(object: Node<'_>, ty: Node<'_>, source: &str) -> Option<bool> {
+    let parent = ty.parent()?;
+    // A catch type alternative sits one level below its declarator.
+    let parent = if parent.kind() == "catch_type" {
+        parent.parent()?
+    } else {
+        parent
     };
     let has_dimensions = |node: Node<'_>| {
         node.named_children(&mut node.walk())
             .any(|child| child.kind() == "dimensions")
     };
     match parent.kind() {
-        "formal_parameter" | "catch_formal_parameter" | "spread_parameter" | "resource" => {
-            parent.kind() != "spread_parameter" && !has_dimensions(parent)
+        "spread_parameter" => Some(true),
+        // A pattern binder takes no dimensions after its name.
+        "instanceof_expression" | "type_pattern" | "record_pattern_component" => Some(false),
+        "formal_parameter" | "catch_formal_parameter" | "resource" | "enhanced_for_statement" => {
+            Some(has_dimensions(parent))
         }
         "local_variable_declaration" | "field_declaration" | "constant_declaration" => {
             let mut cursor = parent.walk();
@@ -5979,12 +6164,13 @@ fn java_receiver_has_scalar_declarator(object: Node<'_>, ty: Node<'_>, source: &
                         java_node_text(name, source) == java_node_text(object, source)
                     })
             });
-            match matching.next() {
-                Some(declarator) => !has_dimensions(declarator) && matching.next().is_none(),
-                None => false,
-            }
+            let declarator = matching.next()?;
+            matching
+                .next()
+                .is_none()
+                .then(|| has_dimensions(declarator))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -6033,7 +6219,65 @@ fn java_external_receiver_owner_fqn(
     if object.kind() == "object_creation_expression" && !java_creation_starts_with_new(object) {
         return None;
     }
-    if let Some(type_node) = java_receiver_type_node(session, file, source, root, object) {
+    let array_owner = || {
+        // JLS 10.7: clone and length belong to the array itself. Resolve
+        // inherited methods on the absolute root, never on the element
+        // or a type named Object in the caller's scope.
+        if member_name == "clone" || matches!(kind, JvmMemberKind::Field) || call_arity.is_none() {
+            return None;
+        }
+        use crate::analyzer::jvm::external::{
+            ConsumedJvmModels, ExplicitImportHit, QueryGapRecorder,
+        };
+        let root = brokk_bifrost_jvm::intrinsics::array_receiver_member_root(Language::Java)?;
+        let hit = session.query_external_optional(|| {
+            let packs = ConsumedJvmModels::read(analyzer);
+            let external = match java.selected_jdk_identity_for_file(analyzer, file) {
+                Some(digest) => java.external_declarations_for_jdk_identity(packs, &digest),
+                None => java.external_declarations(packs),
+            }?;
+            Ok(external
+                .resolve_canonical_jdk_owner(root)
+                .map(ExplicitImportHit::Unshadowed)
+                .or_else(|| {
+                    external
+                        .resolve_model_signature_type(&QueryGapRecorder::new(java), root, None)
+                        .map(Into::into)
+                }))
+        })?;
+        java_owner_of_external_type(
+            analyzer,
+            java,
+            session,
+            file,
+            &hit,
+            member_name,
+            JavaExternalReceiverForm::BoundValue,
+            call_arity,
+            true,
+            JvmMemberKind::Method,
+        )
+        .filter(|owner| owner.member_declared && owner.fqn == root)
+        // JLS 10.7: no class can extend an array type, and the root's member
+        // is the array's own, so it is the call's only runtime target.
+        .map(|owner| owner.with_dispatch_closed(true))
+    };
+    if let Some(type_node) =
+        java_receiver_type_node(analyzer, token, session, file, source, root, object)
+    {
+        // A declarator can add dimensions after the name (`String items[]`) or
+        // a varargs `...`. `None` means no single declarator in the active
+        // tree is known to own this type node, so neither the scalar nor the
+        // array reading is proven: fail closed rather than guess.
+        let extra_dimensions = match object.kind() {
+            "identifier" | "resource" => {
+                java_declarator_adds_dimensions(object, type_node, source)?
+            }
+            _ => false,
+        };
+        if extra_dimensions || java_type_node_is_array(type_node) {
+            return array_owner();
+        }
         let normalized = normalize_java_type_text(java_node_text(type_node, source));
         if !normalized.is_empty()
             && brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
@@ -6082,11 +6326,22 @@ fn java_external_receiver_owner_fqn(
     // variable, and an anonymous class body makes the static type the
     // anonymous class rather than the class it names.
     if object.kind() == "identifier"
-        && let Some(JavaLocalType::Initializer(initializer)) = first_precise(
-            &java_bindings_before_scoped(session, file, source, root, object.start_byte()),
+        && let JavaSimpleName::Local(Some(local)) = java_select_simple_name(
+            analyzer,
+            token,
+            session,
+            file,
+            source,
+            root,
             java_node_text(object, source),
+            object.start_byte(),
         )
     {
+        let initializer = match local {
+            JavaLocalType::Varargs => return array_owner(),
+            JavaLocalType::Initializer(initializer) => initializer,
+            JavaLocalType::Declared(_) => return None,
+        };
         let initializer = session.smallest_named_node_covering(
             root,
             initializer.start_byte,
@@ -6164,31 +6419,37 @@ fn java_external_receiver_owner_fqn(
     // TypeName (JLS 6.5.2). Resolve the written spelling through imports and
     // the activated overlay so `URLDecoder.decode` carries the same owner FQN
     // as `java.net.URLDecoder.decode`.
-    let spelling = match object.kind() {
-        "identifier" => {
-            let name = java_node_text(object, source);
-            if java_bindings_before_scoped_inner(
+    if matches!(object.kind(), "identifier" | "field_access") {
+        let mut head = object;
+        while head.kind() == "field_access" {
+            head = head.child_by_field_name("object")?;
+        }
+        if head.kind() == "identifier" {
+            let name = java_node_text(head, source);
+            match java_select_simple_name(
+                analyzer,
+                token,
                 session,
                 file,
                 source,
                 root,
-                object.start_byte(),
-                true,
-            )
-            .is_shadowed(name)
-            {
-                return None;
+                name,
+                head.start_byte(),
+            ) {
+                JavaSimpleName::Unbound => {}
+                JavaSimpleName::Blocked(_) => {
+                    session.unavailable("Java field hierarchy is unavailable");
+                    return None;
+                }
+                _ => return None,
             }
-            // A variable beats a type of the same name as a qualifier (JLS
-            // 6.5.2), and a static import brings fields into scope. A
-            // workspace field found there makes the qualifier a field access,
-            // so the type ladder does not answer for it.
             if java_static_import_binds_workspace_field(analyzer, token, session, file, name) {
                 return None;
             }
-            name
         }
-        "field_access" | "scoped_type_identifier" | "type_identifier" => {
+    }
+    let spelling = match object.kind() {
+        "identifier" | "field_access" | "scoped_type_identifier" | "type_identifier" => {
             java_node_text(object, source)
         }
         _ => return None,
@@ -6756,6 +7017,8 @@ fn java_external_call_actual_types(
         // an arity-only call result, so they cannot certify overloads.
         if expression.kind() == "identifier" {
             let ty = java_independent_identifier_type(
+                analyzer,
+                token,
                 session,
                 file,
                 source,
@@ -6981,8 +7244,10 @@ fn java_owner_of_external_type(
         )
         .with_receiver_proof(receiver_proven)
         .with_witness(external_type.witness())
-        .with_non_overridable(applicable.and(call_arity).and_then(|arity| {
-            member.non_overridable_at(matches!(form, JavaExternalReceiverForm::BoundValue), arity)
+        .with_dispatch_closed(applicable.and(call_arity).is_some_and(|arity| {
+            member
+                .non_overridable_at(matches!(form, JavaExternalReceiverForm::BoundValue), arity)
+                .is_some()
         }));
         owner.resolved_hit = Some(external_type.clone());
         owner.declaration_is_abstract = applicable.and(call_arity).and_then(|arity| {
@@ -7025,7 +7290,14 @@ fn java_imported_receiver_bound(
     root: Node<'_>,
     object: Node<'_>,
 ) -> Option<String> {
-    let type_node = java_receiver_type_node(session, file, source, root, object)?;
+    let type_node = java_receiver_type_node(analyzer, token, session, file, source, root, object)?;
+    // An array of `T` has the array's members, not those of `T`'s bound.
+    if java_type_node_is_array(type_node)
+        || (matches!(object.kind(), "identifier" | "resource")
+            && java_declarator_adds_dimensions(object, type_node, source) != Some(false))
+    {
+        return None;
+    }
     let normalized = normalize_java_type_text(java_node_text(type_node, source));
     let parameter = brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
         type_node, source, normalized,
@@ -7041,6 +7313,43 @@ fn java_field_access_is_selector_receiver(node: Node<'_>) -> bool {
     node.parent()
         .is_some_and(|parent| parent.kind() == "method_reference")
         || brokk_bifrost_jvm::java::declarations::java_field_access_is_selector_object(node)
+}
+
+/// The bare lookup can retain a candidate even when an inherited field
+/// could obscure it. Apply the same head check as the member lookup.
+#[allow(clippy::too_many_arguments)]
+fn resolve_java_qualifier_head(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    source: &str,
+    root: Node<'_>,
+    node: Node<'_>,
+) -> DefinitionLookupOutcome {
+    let outcome =
+        resolve_java_bare_identifier(analyzer, token, java, session, file, source, root, node);
+    if !matches!(
+        outcome.status,
+        DefinitionLookupStatus::Resolved
+            | DefinitionLookupStatus::Incomplete
+            | DefinitionLookupStatus::Ambiguous
+            | DefinitionLookupStatus::UnresolvableImportBoundary
+            | DefinitionLookupStatus::NoDefinition
+    ) {
+        return outcome;
+    }
+    let name = java_node_text(node, source);
+    if let Err(blame) = java_qualifier_head_obscured_by_variable(
+        analyzer, token, java, session, file, source, root, node, name,
+    ) {
+        if outcome.status == DefinitionLookupStatus::NoDefinition {
+            return java_hierarchy_unavailable(&blame);
+        }
+        session.note_open_field_hierarchy(analyzer, &blame, name);
+    }
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7329,7 +7638,8 @@ fn resolve_java_switch_label(
 ) -> DefinitionLookupOutcome {
     let name = java_node_text(node, source);
     match java_switch_selector_type(analyzer, token, java, session, file, source, root, node) {
-        JavaSwitchSelectorType::Indexed(owner) => java_member_candidates(
+        Err(refusal) => *refusal,
+        Ok(JavaSwitchSelectorType::Indexed(owner)) => java_member_candidates(
             analyzer,
             token,
             session,
@@ -7339,10 +7649,10 @@ fn resolve_java_switch_label(
             None,
             None,
         ),
-        JavaSwitchSelectorType::ConstantVariable => {
+        Ok(JavaSwitchSelectorType::ConstantVariable) => {
             resolve_java_bare_identifier(analyzer, token, java, session, file, source, root, node)
         }
-        JavaSwitchSelectorType::Unknown => no_definition(
+        Ok(JavaSwitchSelectorType::Unknown) => no_definition(
             "unresolved_switch_selector_type",
             format!(
                 "`{name}` is a Java case label whose switch selector type did not resolve, so the enum scope that binds it is unknown"
@@ -7395,19 +7705,19 @@ fn java_switch_selector_type(
     source: &str,
     root: Node<'_>,
     label: Node<'_>,
-) -> JavaSwitchSelectorType {
+) -> Result<JavaSwitchSelectorType, Box<DefinitionLookupOutcome>> {
     if !session.charge_scope_step() {
-        return JavaSwitchSelectorType::Unknown;
+        return Ok(JavaSwitchSelectorType::Unknown);
     }
     let Some(selector) =
         brokk_bifrost_jvm::java::graph_support::java_switch_selector_expression(label)
     else {
-        return JavaSwitchSelectorType::Unknown;
+        return Ok(JavaSwitchSelectorType::Unknown);
     };
     if let Some(owner) =
-        java_sole_receiver_type(analyzer, token, session, file, source, root, selector)
+        java_sole_receiver_type(analyzer, token, session, file, source, root, selector)?
     {
-        return JavaSwitchSelectorType::Indexed(owner.unit);
+        return Ok(JavaSwitchSelectorType::Indexed(owner.unit));
     }
     if let Some(type_text) = java_expression_type_text(
         analyzer,
@@ -7419,8 +7729,8 @@ fn java_switch_selector_type(
         root,
         selector,
         selector.start_byte(),
-    ) {
-        return match java_raw_type_name(&type_text) {
+    )? {
+        return Ok(match java_raw_type_name(&type_text) {
             Some(raw) if JAVA_CONSTANT_VARIABLE_SELECTOR_TYPES.contains(&raw.as_str()) => {
                 JavaSwitchSelectorType::ConstantVariable
             }
@@ -7428,14 +7738,14 @@ fn java_switch_selector_type(
             // an enum whose constants live outside the workspace, so nothing
             // here proves the label is a constant variable.
             _ => JavaSwitchSelectorType::Unknown,
-        };
+        });
     }
     // No declaration names this selector's type, so the only remaining evidence
     // is the operator the selector applies. Java has no operator overloading:
     // an arithmetic, bitwise or shift result and a primitive cast are numeric
     // or `String`, never an enum. Every other shape -- an array access, a
     // conditional, an unresolved call -- can be enum-typed and stays unknown.
-    match selector.kind() {
+    Ok(match selector.kind() {
         "binary_expression" | "unary_expression" => JavaSwitchSelectorType::ConstantVariable,
         "cast_expression" => match selector.child_by_field_name("type") {
             Some(type_node)
@@ -7446,7 +7756,7 @@ fn java_switch_selector_type(
             _ => JavaSwitchSelectorType::Unknown,
         },
         _ => JavaSwitchSelectorType::Unknown,
-    }
+    })
 }
 
 /// Where a Java type spelling is written.
@@ -7469,6 +7779,11 @@ struct JavaTypeSpelling {
 /// reconciles a name/range against a new tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum JavaTypeArgument {
+    /// An unavailable slot, including an inferred diamond. Only a written
+    /// type without an argument list has an empty argument vector.
+    Unknown,
+    /// Temporary slot in a method return, consumed by projection.
+    Owner(usize),
     Active(JavaTypeSpelling),
     Captured {
         file: ProjectFile,
@@ -7491,6 +7806,7 @@ impl JavaTypeSpelling {
 /// interpreted as a written type by annotation-only consumers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum JavaLocalType {
+    Varargs,
     Declared(JavaTypeSpelling),
     Initializer(JavaTypeSpelling),
 }
@@ -7505,7 +7821,21 @@ enum JavaLocalType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct JavaReceiverType {
     unit: CodeUnit,
-    arguments: Vec<JavaTypeArgument>,
+    arguments: JavaReceiverTypeArguments,
+}
+
+/// What a receiver's spelling says about its type arguments. Only `Absent`
+/// proves a raw use (JLS 4.8), and only for a generic class.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JavaReceiverTypeArguments {
+    /// The type was written without an argument list.
+    Absent,
+    /// The type was written with an argument list. A diamond lists one
+    /// `Unknown`, so it is never raw.
+    Listed(Vec<JavaTypeArgument>),
+    /// The walk did not read the receiver's arguments, so the receiver may be
+    /// raw or parameterized.
+    Unread,
 }
 
 impl JavaReceiverType {
@@ -7513,7 +7843,20 @@ impl JavaReceiverType {
     fn plain(unit: CodeUnit) -> Self {
         Self {
             unit,
-            arguments: Vec::new(),
+            arguments: JavaReceiverTypeArguments::Unread,
+        }
+    }
+
+    fn forget_listed_arguments(&mut self) {
+        if matches!(self.arguments, JavaReceiverTypeArguments::Listed(_)) {
+            self.arguments = JavaReceiverTypeArguments::Unread;
+        }
+    }
+
+    fn listed_arguments_mut(&mut self) -> &mut [JavaTypeArgument] {
+        match &mut self.arguments {
+            JavaReceiverTypeArguments::Listed(arguments) => arguments,
+            JavaReceiverTypeArguments::Absent | JavaReceiverTypeArguments::Unread => &mut [],
         }
     }
 }
@@ -7597,17 +7940,22 @@ fn java_type_qualifier(
     let Some(first) = components.first().copied() else {
         return JavaTypeQualifier::Unbound;
     };
-    match java_qualifier_head_obscured_by_variable(
+    let obscured = java_qualifier_head_obscured_by_variable(
         analyzer, token, java, session, file, source, root, object, first,
-    ) {
-        Ok(true) => return JavaTypeQualifier::Unbound,
-        Ok(false) => {}
-        Err(blame) => return JavaTypeQualifier::Incomplete(blame),
+    );
+    if matches!(obscured, Ok(true)) {
+        return JavaTypeQualifier::Unbound;
     }
     let joined = components.join(".");
-    match java_contextual_type_at_site(
+    // Preserve contextual type diagnostics even when the field hierarchy
+    // independently prevents using that type as an expression qualifier.
+    let contextual = java_contextual_type_at_site(
         analyzer, token, java, session, file, source, &joined, object,
-    ) {
+    );
+    if let Err(blame) = obscured {
+        return JavaTypeQualifier::Incomplete(blame);
+    }
+    match contextual {
         JavaContextualTypeOutcome::Resolved { unit, .. } => JavaTypeQualifier::Resolved(unit),
         JavaContextualTypeOutcome::Incomplete(blame) => JavaTypeQualifier::Incomplete(blame),
         // In an expression a field obscures a type or package of the same
@@ -7656,7 +8004,14 @@ fn java_qualifier_head_obscured_by_variable(
     {
         return Ok(true);
     }
-    match java_enclosing_or_inherited_field(analyzer, session, file, first, object.start_byte())? {
+    match java_enclosing_or_inherited_field(
+        analyzer,
+        token,
+        session,
+        file,
+        first,
+        object.start_byte(),
+    )? {
         // An ambiguous inherited field reference still denotes a variable,
         // not the type; the member chain reports the ambiguity when the head
         // itself is resolved.
@@ -7730,9 +8085,15 @@ pub(crate) fn java_field_is_own(
     let Some(own) = owners.first() else {
         return false;
     };
-    let Ok(JavaEnclosingField::Unique(owner, field)) =
-        java_enclosing_or_inherited_field(analyzer, session, file, spelling, operand.start_byte())
-    else {
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let Ok(JavaEnclosingField::Unique(owner, field)) = java_enclosing_or_inherited_field(
+        analyzer,
+        scope.token(),
+        session,
+        file,
+        spelling,
+        operand.start_byte(),
+    ) else {
         return false;
     };
     if &owner != own || field.source() != file || session.is_stopped() {
@@ -7745,50 +8106,77 @@ pub(crate) fn java_field_is_own(
         && ranges[0].end_byte >= declarator.end_byte()
 }
 
-/// Whether `start` reaches `target` through direct workspace supertype edges.
-fn java_unit_inherits_from(
+/// A declaration hides more distant fields on that path (JLS 8.3).
+fn java_open_field_hierarchy(
     analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
-    provider: &dyn brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider,
-    start: &CodeUnit,
-    target: &CodeUnit,
-) -> Result<bool, CodeUnit> {
-    let mut seen = HashSet::default();
-    seen.insert(start.clone());
-    let mut queue = VecDeque::from(
-        session
-            .direct_ancestors(analyzer, provider, start)
-            .map_err(|_| start.clone())?,
+    owner: &CodeUnit,
+    member: &str,
+    external: impl Fn(&JavaAnalyzer, &ProjectFile, &str) -> bool,
+) -> Option<JavaHierarchyCoverage> {
+    let coverage = java_hierarchy_supertype_coverage(
+        analyzer,
+        token,
+        session,
+        owner,
+        |unit| {
+            !java_owned_member_candidates(
+                session.fqn(&format!("{}.{member}", unit.fq_name())),
+                JavaMemberLookupKind::Field,
+                unit,
+            )
+            .is_empty()
+        },
+        external,
     );
-    while let Some(current) = queue.pop_front() {
-        if !session.observe_cancellation() {
-            return Err(start.clone());
-        }
-        if current == *target {
-            return Ok(true);
-        }
-        if !seen.insert(current.clone()) {
-            continue;
-        }
-        let next = session
-            .direct_ancestors(analyzer, provider, &current)
-            .map_err(|_| current.clone())?;
-        queue.extend(next);
-    }
-    Ok(false)
+    matches!(
+        coverage.kind,
+        JavaHierarchySupertypeCoverage::Unindexed | JavaHierarchySupertypeCoverage::Unknown
+    )
+    .then_some(coverage)
 }
 
+/// Err identifies an open hierarchy. Only a proven miss permits fallback
+/// to an enclosing field, static import or type of the same name.
 fn java_enclosing_or_inherited_field(
     analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     field_name: &str,
     byte: usize,
 ) -> Result<JavaEnclosingField, CodeUnit> {
+    java_enclosing_or_inherited_field_until(
+        analyzer,
+        token,
+        session,
+        file,
+        field_name,
+        byte,
+        &mut |_| false,
+    )
+}
+
+/// [`java_enclosing_or_inherited_field`], stopping with no field before the
+/// first enclosing class for which `stop_before` holds: a local declared in
+/// that class's body hides its fields and every outer one.
+fn java_enclosing_or_inherited_field_until(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    field_name: &str,
+    byte: usize,
+    stop_before: &mut dyn FnMut(&CodeUnit) -> bool,
+) -> Result<JavaEnclosingField, CodeUnit> {
     use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
     let support: &dyn BoundedDefinitionLookup = session;
     for enclosing in session.enclosing_units(analyzer, file, byte) {
         if !session.charge_scope_step() {
+            return Err(enclosing);
+        }
+        if stop_before(&enclosing) {
             return Ok(JavaEnclosingField::None);
         }
         let own = java_owned_member_candidates(
@@ -7800,7 +8188,7 @@ fn java_enclosing_or_inherited_field(
             return Ok(JavaEnclosingField::Unique(enclosing, found));
         }
         let Some(provider) = analyzer.type_hierarchy_provider() else {
-            continue;
+            return Err(enclosing);
         };
         let mut seen = HashSet::default();
         seen.insert(enclosing.clone());
@@ -7812,7 +8200,7 @@ fn java_enclosing_or_inherited_field(
         let mut survivors: Vec<(CodeUnit, CodeUnit)> = Vec::new();
         while let Some(ancestor) = queue.pop_front() {
             if !session.observe_cancellation() {
-                return Ok(JavaEnclosingField::None);
+                return Err(enclosing);
             }
             if !seen.insert(ancestor.clone()) {
                 continue;
@@ -7848,29 +8236,37 @@ fn java_enclosing_or_inherited_field(
                 .map_err(|_| ancestor.clone())?;
             queue.extend(next);
         }
-        // JLS 8.3 and 6.4.2: a field declared in a more specific supertype
-        // hides a same-named field a less specific supertype path also
-        // carries; survivors from unrelated supertypes are an ambiguous
-        // reference, not a first-come win.
-        if survivors.len() > 1 {
-            let mut hidden = HashSet::default();
-            for (index, (owner, _)) in survivors.iter().enumerate() {
-                for (other_index, (other_owner, _)) in survivors.iter().enumerate() {
-                    if index == other_index || owner == other_owner {
-                        continue;
-                    }
-                    if java_unit_inherits_from(analyzer, session, provider, other_owner, owner)? {
-                        hidden.insert(index);
-                        break;
-                    }
-                }
-            }
-            survivors = survivors
-                .into_iter()
-                .enumerate()
-                .filter(|(index, _)| !hidden.contains(index))
-                .map(|(_, survivor)| survivor)
-                .collect();
+        if let Some(open) = java_open_field_hierarchy(
+            analyzer,
+            token,
+            session,
+            &enclosing,
+            field_name,
+            |java, file, raw| {
+                // The contextual ladder can leave imports and qualified names unbound.
+                // Only this walk accepts external proof. Bare fields must stay open
+                // because we do not read fields of external supertypes yet (#22262).
+                JavaTypeName::from_normalized_spelling(raw).is_some_and(|name| {
+                    matches!(
+                        java_resolve_type_with_selected_jdk(
+                            analyzer, token, java, file, &name, None, session
+                        ),
+                        TypeNameOutcome::Resolved(JavaTypeResolution::External(_))
+                    )
+                })
+            },
+        ) {
+            return Err(open.cause.map_or(enclosing, |cause| cause.owner));
+        }
+        // JLS 8.3 and 6.4.2: hiding applies along a path only. The walk stops
+        // each branch at the first supertype declaring the name, so every
+        // survivor is inherited along some path, and distinct survivors are
+        // an ambiguous reference even when one owner is a supertype of
+        // another (`class C implements I, J` with `J extends I`, both
+        // declaring the field). `seen` inherits a declaration reached by
+        // several paths once.
+        if session.is_stopped() {
+            return Err(enclosing);
         }
         match survivors.len() {
             0 => {}
@@ -8005,36 +8401,43 @@ fn java_receiver_types(
     source: &str,
     root: Node<'_>,
     object: Node<'_>,
-) -> Vec<JavaReceiverType> {
+) -> Result<Vec<JavaReceiverType>, Box<DefinitionLookupOutcome>> {
     let object = java_resource_receiver(object, source);
     let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     // Calls can depend on receiver calls and inferred locals can depend on
     // earlier inferred locals. Bound the combined walk, including malformed
     // cyclic initializers, before entering another Rust stack frame.
     let depth = session.receiver_depth.get();
     if depth >= JAVA_CHAINED_RECEIVER_LIMIT || !session.charge_scope_step() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     session.receiver_depth.set(depth + 1);
     let types =
         java_receiver_types_for_java(analyzer, token, java, session, file, source, root, object);
     session.receiver_depth.set(depth);
+    let types = types?;
     if !types.is_empty() {
-        return types;
+        return Ok(types);
     }
     if object.kind() == "this" {
-        return java_enclosing_receiver_type(analyzer, session, file, root, object.start_byte())
-            .into_iter()
-            .collect();
+        return Ok(java_enclosing_receiver_type(
+            analyzer,
+            session,
+            file,
+            root,
+            object.start_byte(),
+        )
+        .into_iter()
+        .collect());
     }
     if object.kind() == "super" {
-        return java_super_receiver_type(analyzer, session, file, object)
+        return Ok(java_super_receiver_type(analyzer, session, file, object)
             .into_iter()
-            .collect();
+            .collect());
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// The receiver type an unqualified member reference reads: the class that
@@ -8062,9 +8465,15 @@ fn java_enclosing_receiver_type(
                 .into_iter()
                 .filter_map(brokk_bifrost_jvm::java::graph_support::java_type_parameter_name_node)
                 .map(|name| JavaTypeArgument::Active(JavaTypeSpelling::new(file, name)))
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .map_or(JavaReceiverTypeArguments::Unread, |arguments| {
+            if arguments.is_empty() {
+                JavaReceiverTypeArguments::Absent
+            } else {
+                JavaReceiverTypeArguments::Listed(arguments)
+            }
+        });
     Some(JavaReceiverType { unit, arguments })
 }
 
@@ -8131,12 +8540,11 @@ fn java_super_receiver_type(
     };
     let arguments = match form {
         JavaSuperclassForm::Extends(type_node) | JavaSuperclassForm::Instantiated(type_node) => {
-            brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes(type_node)
-                .into_iter()
-                .map(|argument| JavaTypeArgument::Active(JavaTypeSpelling::new(file, argument)))
-                .collect()
+            java_written_arguments(file, type_node)
         }
-        JavaSuperclassForm::EnumConstant | JavaSuperclassForm::Implicit => Vec::new(),
+        JavaSuperclassForm::EnumConstant | JavaSuperclassForm::Implicit => {
+            JavaReceiverTypeArguments::Unread
+        }
     };
     Some(JavaReceiverType { unit, arguments })
 }
@@ -8210,9 +8618,9 @@ fn java_sole_receiver_type(
     source: &str,
     root: Node<'_>,
     object: Node<'_>,
-) -> Option<JavaReceiverType> {
-    let mut types = java_receiver_types(analyzer, token, session, file, source, root, object);
-    (types.len() == 1).then(|| types.remove(0))
+) -> Result<Option<JavaReceiverType>, Box<DefinitionLookupOutcome>> {
+    let mut types = java_receiver_types(analyzer, token, session, file, source, root, object)?;
+    Ok((types.len() == 1).then(|| types.remove(0)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8225,98 +8633,100 @@ fn java_receiver_types_for_java(
     source: &str,
     root: Node<'_>,
     object: Node<'_>,
-) -> Vec<JavaReceiverType> {
-    match object.kind() {
+) -> Result<Vec<JavaReceiverType>, Box<DefinitionLookupOutcome>> {
+    Ok(match object.kind() {
         "resource"
         | "object_creation_expression"
         | "type_identifier"
         | "scoped_type_identifier"
         | "generic_type"
-        | "annotated_type" => java_receiver_type_node(session, file, source, root, object)
-            .map(|type_node| {
-                java_receiver_types_in_tree(analyzer, token, java, session, file, source, type_node)
-            })
-            .unwrap_or_default(),
+        | "annotated_type" => {
+            java_receiver_type_node(analyzer, token, session, file, source, root, object)
+                .map(|type_node| {
+                    java_receiver_types_in_tree(
+                        analyzer, token, java, session, file, source, type_node,
+                    )
+                })
+                .unwrap_or_default()
+        }
         "identifier" => {
             let name = java_node_text(object, source);
-            // One scope-aware seeding pass answers both questions: which type
-            // the identifier is declared with on the active lexical path, and
-            // whether any binding on that path shadows the spelling. A binding
-            // in a sibling scope must not block resolving the name as a type
-            // (#1569).
-            let bindings =
-                java_bindings_before_scoped(session, file, source, root, object.start_byte());
-            if let Some(binding) = first_precise(&bindings, name) {
-                let types = match binding {
-                    JavaLocalType::Declared(declared) => {
-                        debug_assert_eq!(&declared.file, file);
-                        // Dimensions written after the name (`Item xs[]`) sit
-                        // outside the type node; the declarator decides.
-                        session
-                            .smallest_named_node_covering(
-                                root,
-                                declared.start_byte,
-                                declared.end_byte,
-                            )
-                            .filter(|ty| java_receiver_has_scalar_declarator(object, *ty, source))
-                            .map(|ty| {
-                                java_receiver_types_in_tree(
-                                    analyzer, token, java, session, file, source, ty,
-                                )
-                            })
-                            .unwrap_or_default()
-                    }
-                    JavaLocalType::Initializer(initializer) => {
-                        debug_assert_eq!(&initializer.file, file);
-                        session
-                            .smallest_named_node_covering(
-                                root,
-                                initializer.start_byte,
-                                initializer.end_byte,
-                            )
-                            .map(|node| {
-                                java_receiver_types(
-                                    analyzer, token, session, file, source, root, node,
-                                )
-                            })
-                            .unwrap_or_default()
-                    }
-                };
-                if !types.is_empty() {
-                    return types;
-                }
-            }
-            if bindings.is_shadowed(name)
-                || java_matching_lambda_parameter(session, root, source, name, object.start_byte())
-                    .is_some()
-            {
-                return Vec::new();
-            }
-            match java_enclosing_or_inherited_field(
+            match java_select_simple_name(
                 analyzer,
+                token,
                 session,
                 file,
+                source,
+                root,
                 name,
                 object.start_byte(),
             ) {
-                Ok(JavaEnclosingField::Unique(declaring_owner, field_unit)) => {
-                    return java_field_declared_type(
+                JavaSimpleName::Local(Some(JavaLocalType::Declared(declared))) => {
+                    debug_assert_eq!(&declared.file, file);
+                    // Dimensions written after the name (`Item xs[]`) sit
+                    // outside the type node; the declarator decides.
+                    return Ok(session
+                        .smallest_named_node_covering(root, declared.start_byte, declared.end_byte)
+                        .filter(|ty| java_receiver_has_scalar_declarator(object, *ty, source))
+                        .map(|ty| {
+                            java_receiver_types_in_tree(
+                                analyzer, token, java, session, file, source, ty,
+                            )
+                        })
+                        .unwrap_or_default());
+                }
+                JavaSimpleName::Local(Some(JavaLocalType::Initializer(initializer))) => {
+                    debug_assert_eq!(&initializer.file, file);
+                    return Ok(session
+                        .smallest_named_node_covering(
+                            root,
+                            initializer.start_byte,
+                            initializer.end_byte,
+                        )
+                        .map(|node| {
+                            java_receiver_types(analyzer, token, session, file, source, root, node)
+                        })
+                        .transpose()?
+                        .unwrap_or_default());
+                }
+                // A field written in the active tree is typed from its
+                // declaration, as a local is; another file's field from the
+                // type its declaration stored.
+                JavaSimpleName::Field { field, .. } if field.source() == file => {
+                    return Ok(java_field_type_node(analyzer, session, file, root, &field)
+                        .filter(|ty| java_receiver_has_scalar_declarator(object, *ty, source))
+                        .map(|ty| {
+                            java_receiver_types_in_tree(
+                                analyzer, token, java, session, file, source, ty,
+                            )
+                        })
+                        .unwrap_or_default());
+                }
+                JavaSimpleName::Field { owner, field } => {
+                    return Ok(java_field_declared_type(
                         analyzer,
                         token,
                         java,
                         session,
-                        Some(&declaring_owner),
-                        &field_unit,
+                        Some(&owner),
+                        &field,
                     )
                     .map(JavaReceiverType::plain)
                     .into_iter()
-                    .collect();
+                    .collect());
                 }
-                // Several inherited fields share the name: the reference is
-                // ambiguous, so no declared type may type this receiver.
-                Ok(JavaEnclosingField::Ambiguous) => return Vec::new(),
-                Ok(JavaEnclosingField::None) => {}
-                Err(_) => return Vec::new(),
+                // A variable without a usable type: no declared type may type
+                // this receiver.
+                JavaSimpleName::Local(None | Some(JavaLocalType::Varargs)) => return Ok(Vec::new()),
+                JavaSimpleName::Ambiguous => {
+                    return Err(Box::new(java_ambiguous_inherited_field(name)));
+                }
+                // A field the open hierarchy may declare must not fall back to
+                // a static import or a type of the same name.
+                JavaSimpleName::Blocked(owner) => {
+                    return Err(Box::new(java_hierarchy_unavailable(&owner)));
+                }
+                JavaSimpleName::Unbound => {}
             }
             // A variable beats a type of the same name as a qualifier (JLS
             // 6.5.2), and a static import brings a field into scope. Read the
@@ -8325,9 +8735,9 @@ fn java_receiver_types_for_java(
                 java_static_imported_workspace_field(analyzer, token, session, file, name)
             {
                 let Some(owner) = session.parent_of(analyzer, &field) else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
-                return java_field_declared_type(
+                return Ok(java_field_declared_type(
                     analyzer,
                     token,
                     java,
@@ -8337,7 +8747,7 @@ fn java_receiver_types_for_java(
                 )
                 .map(JavaReceiverType::plain)
                 .into_iter()
-                .collect();
+                .collect());
             }
             java_type_text_with_context(analyzer, token, java, session, file, source, name, object)
                 .map(JavaReceiverType::plain)
@@ -8351,14 +8761,24 @@ fn java_receiver_types_for_java(
             let binding = java_method_invocation_binding(
                 analyzer, token, session, file, source, root, object,
             );
+            if session.is_stopped() {
+                return Ok(Vec::new());
+            }
+            // A refused receiver must not be retried as an external call chain.
+            if binding.outcome.status == DefinitionLookupStatus::Unavailable {
+                debug_assert!(
+                    binding.outcome.definitions.is_empty()
+                        && binding.outcome.modeled_definitions.is_empty()
+                );
+                return Err(Box::new(binding.outcome));
+            }
             // Declaration selection supplies a return type, not runtime
             // dispatch proof. An ambiguous origin cannot donate its first
             // candidate's return type to a later exact member binding.
             if binding.outcome.status != DefinitionLookupStatus::Resolved
                 || binding.outcome.definitions.len() != 1
-                || session.is_stopped()
             {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let method_unit = &binding.outcome.definitions[0];
             let mut receiver = binding.receiver;
@@ -8383,6 +8803,7 @@ fn java_receiver_types_for_java(
                 root,
                 &receiver,
                 method_unit,
+                JavaCallInference::of_standalone_call(object),
             )
         }
         "parenthesized_expression" => {
@@ -8391,18 +8812,20 @@ fn java_receiver_types_for_java(
                 .named_children(&mut cursor)
                 .find(|child| !child.is_extra())
                 .map(|node| java_receiver_types(analyzer, token, session, file, source, root, node))
+                .transpose()?
                 .unwrap_or_default()
         }
         "field_access" => {
             let Some(field_node) = object.child_by_field_name("field") else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let field = java_node_text(field_node, source);
             let Some(receiver) = object.child_by_field_name("object") else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let mut types = Vec::new();
-            for owner in java_receiver_types(analyzer, token, session, file, source, root, receiver)
+            for owner in
+                java_receiver_types(analyzer, token, session, file, source, root, receiver)?
             {
                 if let Some(unit) = java_field_access_type(
                     analyzer,
@@ -8420,7 +8843,7 @@ fn java_receiver_types_for_java(
             types
         }
         _ => Vec::new(),
-    }
+    })
 }
 
 /// The class a field access denotes: the declared type of the field its owner
@@ -8545,6 +8968,8 @@ fn java_resource_receiver<'tree>(object: Node<'tree>, source: &str) -> Node<'tre
 /// the receiver names one. A call or a field read has no written type, so this
 /// answers nothing for those shapes.
 fn java_receiver_type_node<'tree>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
@@ -8557,14 +8982,19 @@ fn java_receiver_type_node<'tree>(
         "type_identifier" | "scoped_type_identifier" | "generic_type" | "annotated_type" => {
             Some(object)
         }
+        // Callers must also inspect dimensions on the declarator.
         "identifier" => java_identifier_declared_type_node(
+            analyzer,
+            token,
             session,
             file,
             source,
             root,
             java_node_text(object, source),
             object.start_byte(),
-        ),
+        )
+        .ok()
+        .flatten(),
         _ => None,
     }
 }
@@ -8612,13 +9042,26 @@ fn java_receiver_types_in_tree(
     )
     .map(|unit| JavaReceiverType {
         unit,
-        arguments: brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes(type_node)
-            .into_iter()
-            .map(|argument| JavaTypeArgument::Active(JavaTypeSpelling::new(file, argument)))
-            .collect(),
+        arguments: java_written_arguments(file, type_node),
     })
     .into_iter()
     .collect()
+}
+
+fn java_written_arguments(file: &ProjectFile, node: Node<'_>) -> JavaReceiverTypeArguments {
+    let args: Vec<_> = brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes(node)
+        .into_iter()
+        .filter(|arg| !arg.is_extra())
+        .map(|argument| JavaTypeArgument::Active(JavaTypeSpelling::new(file, argument)))
+        .collect();
+    if !args.is_empty() {
+        JavaReceiverTypeArguments::Listed(args)
+    } else if node.kind() == "generic_type" {
+        // A diamond: the arguments are inferred, never raw.
+        JavaReceiverTypeArguments::Listed(vec![JavaTypeArgument::Unknown])
+    } else {
+        JavaReceiverTypeArguments::Absent
+    }
 }
 
 /// What a type parameter denotes for member lookup: the classes its written
@@ -8679,6 +9122,50 @@ fn java_type_parameter_types(
             expanded
         },
     )
+}
+
+/// The class a type parameter declared in this file erases to: the erasure of
+/// its leftmost written bound (JLS 4.6), following a bound that is itself a
+/// type variable. No `extends` clause (`java.lang.Object`), a leftmost bound
+/// that names no indexed class, or a cycle of type variables answers nothing;
+/// a later bound of an intersection is never the erasure.
+fn java_type_parameter_erasure(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    source: &str,
+    mut parameter: Node<'_>,
+) -> Vec<JavaReceiverType> {
+    let mut visited = HashSet::default();
+    loop {
+        if !session.charge_scope_step() || !visited.insert(parameter.id()) {
+            return Vec::new();
+        }
+        let Some(bound) =
+            brokk_bifrost_jvm::java::graph_support::java_type_parameter_bounds(parameter)
+                .into_iter()
+                .next()
+        else {
+            return Vec::new();
+        };
+        let next =
+            brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(bound, source)
+                .and_then(|name| {
+                    brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
+                        bound,
+                        source,
+                        name.as_str(),
+                    )
+                });
+        let Some(next) = next else {
+            return java_receiver_types_in_tree(
+                analyzer, token, java, session, file, source, bound,
+            );
+        };
+        parameter = next;
+    }
 }
 
 enum CapturedTypeFrame {
@@ -8744,7 +9231,9 @@ fn java_receiver_types_from_source_type_facts(
                     return Vec::new();
                 };
                 match &fact.shape {
-                    JavaTypeSyntaxShape::Named { name, parameter } => {
+                    JavaTypeSyntaxShape::Named {
+                        name, parameter, ..
+                    } => {
                         if let Some(parameter) = parameter {
                             let Some(parameter_fact) = mounted
                                 .facts
@@ -8779,7 +9268,10 @@ fn java_receiver_types_from_source_type_facts(
                                     fact.occurrence,
                                     name,
                                 )
-                                .map(JavaReceiverType::plain)
+                                .map(|unit| JavaReceiverType {
+                                    unit,
+                                    arguments: JavaReceiverTypeArguments::Absent,
+                                })
                                 .into_iter()
                                 .collect(),
                             );
@@ -8809,14 +9301,18 @@ fn java_receiver_types_from_source_type_facts(
                     return Vec::new();
                 };
                 for candidate in &mut base_types {
-                    candidate.arguments = arguments
+                    let mut listed = arguments
                         .iter()
                         .copied()
                         .map(|type_id| JavaTypeArgument::Captured {
                             file: file.clone(),
                             type_id,
                         })
-                        .collect();
+                        .collect::<Vec<_>>();
+                    if listed.is_empty() {
+                        listed.push(JavaTypeArgument::Unknown);
+                    }
+                    candidate.arguments = JavaReceiverTypeArguments::Listed(listed);
                 }
                 values.push(base_types);
             }
@@ -9048,13 +9544,17 @@ fn java_receiver_types_of_spelling(
     root: Node<'_>,
     spelling: &JavaTypeArgument,
 ) -> Vec<JavaReceiverType> {
-    let JavaTypeArgument::Active(spelling) = spelling else {
-        let JavaTypeArgument::Captured { file, type_id } = spelling else {
-            unreachable!("Java type argument has one source representation")
-        };
-        return java_receiver_types_from_source_type(
-            analyzer, token, java, session, file, *type_id,
-        );
+    let spelling = match spelling {
+        JavaTypeArgument::Active(spelling) => spelling,
+        JavaTypeArgument::Captured { file, type_id } => {
+            return java_receiver_types_from_source_type(
+                analyzer, token, java, session, file, *type_id,
+            );
+        }
+        JavaTypeArgument::Unknown => return Vec::new(),
+        JavaTypeArgument::Owner(_) => {
+            unreachable!("return projection replaces every owner slot before lookup")
+        }
     };
     if &spelling.file != file {
         // Foreign receiver arguments are always captured source IDs. An
@@ -9069,14 +9569,42 @@ fn java_receiver_types_of_spelling(
 
 /// What a method's declared return type resolves to on its own.
 enum JavaReturnType {
+    /// The classes the spelling names, declared by a class that has
+    /// `owner_arity` type parameters. Instance returns on raw receivers lose
+    /// even constant arguments (JLS 4.8).
+    GenericOwnerTypes {
+        types: Vec<JavaReceiverType>,
+        owner_arity: usize,
+    },
     /// The classes the spelling names, already resolved in the method's file.
     Types(Vec<JavaReceiverType>),
     /// The spelling names the declaring class's own type parameter at this
-    /// position. The receiver's type argument fills it exactly; `bounds` is what
-    /// the parameter names without one, which is still a true upper bound.
+    /// position. The receiver's type argument fills it exactly; `erasure` is
+    /// what a written raw receiver supplies (JLS 4.6, 4.8).
     OwnerTypeParameter {
         index: usize,
+        erasure: Vec<JavaReceiverType>,
+        owner_arity: usize,
+    },
+    /// The spelling names the method's own type parameter. A raw instance
+    /// call reads `erasure` (JLS 4.6, 4.8). `proper_bounds` is true when the
+    /// parameter has at least one bound, every bound resolves to exactly one
+    /// class and no bound is itself a type variable: then a call that leaves
+    /// inference only the declared bounds resolves it to the intersection of
+    /// `bounds` (JLS 18.4).
+    MethodTypeParameter {
         bounds: Vec<JavaReceiverType>,
+        erasure: Vec<JavaReceiverType>,
+        proper_bounds: bool,
+        owner_arity: usize,
+    },
+    /// The spelling names a type variable the receiver cannot supply: an
+    /// enclosing class's or method's. Only a raw instance call decides it,
+    /// through `erasure` (JLS 4.8); otherwise it needs the enclosing
+    /// instance's type arguments.
+    OtherTypeVariable {
+        erasure: Vec<JavaReceiverType>,
+        owner_arity: usize,
     },
     /// Several canonical source declarations project to this CodeUnit. Keep
     /// each source result until the caller can combine it with receiver
@@ -9139,17 +9667,41 @@ fn java_return_type_from_source_type_fact(
     callable: brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId,
     type_id: JavaSourceTypeId,
 ) -> JavaReturnType {
-    let Some(type_fact) = mounted.facts.types.get(type_id.index()) else {
-        return JavaReturnType::Types(Vec::new());
-    };
-    let JavaTypeSyntaxShape::Named {
-        parameter: Some(parameter),
-        ..
-    } = &type_fact.shape
-    else {
-        return JavaReturnType::Types(java_receiver_types_from_source_type_facts(
-            analyzer, token, java, session, file, mounted, type_id,
-        ));
+    let class_owner = mounted
+        .facts
+        .declaration_owners
+        .iter()
+        .find_map(|(declaration, owner)| (*declaration == callable).then_some(*owner));
+    let owner_arity = mounted
+        .facts
+        .type_parameters
+        .iter()
+        .filter(|fact| Some(fact.owner) == class_owner)
+        .count();
+    let mut id = type_id;
+    let parameter = loop {
+        let Some(fact) = mounted.facts.types.get(id.index()) else {
+            return JavaReturnType::Types(Vec::new());
+        };
+        match &fact.shape {
+            JavaTypeSyntaxShape::Annotated(inner) => id = *inner,
+            JavaTypeSyntaxShape::Named {
+                parameter: Some(parameter),
+                ..
+            } => break parameter,
+            _ => {
+                let mut types = java_receiver_types_from_source_type_facts(
+                    analyzer, token, java, session, file, mounted, type_id,
+                );
+                if !java_classify_captured_arguments(session, mounted, class_owner, &mut types) {
+                    return JavaReturnType::Types(Vec::new());
+                }
+                if owner_arity > 0 {
+                    return JavaReturnType::GenericOwnerTypes { types, owner_arity };
+                }
+                return JavaReturnType::Types(types);
+            }
+        }
     };
     let Some(parameter_fact) = mounted
         .facts
@@ -9159,26 +9711,211 @@ fn java_return_type_from_source_type_fact(
     else {
         return JavaReturnType::Types(Vec::new());
     };
-    let mut bounds = Vec::new();
-    for bound in &parameter_fact.bounds {
-        for candidate in java_receiver_types_from_source_type_facts(
-            analyzer, token, java, session, file, mounted, *bound,
-        ) {
-            java_push_receiver_type(&mut bounds, candidate);
-        }
-    }
-    let class_owner = mounted
-        .facts
-        .declaration_owners
-        .iter()
-        .find_map(|(declaration, owner)| (*declaration == callable).then_some(*owner));
+    let erasure = java_source_type_parameter_erasure(
+        analyzer,
+        token,
+        java,
+        session,
+        file,
+        mounted,
+        parameter_fact,
+    );
     if class_owner == Some(parameter_fact.owner) {
         return JavaReturnType::OwnerTypeParameter {
             index: parameter_fact.ordinal as usize,
-            bounds,
+            erasure,
+            owner_arity,
         };
     }
-    JavaReturnType::Types(bounds)
+    if parameter_fact.owner == callable {
+        let mut bounds = Vec::new();
+        let mut proper_bounds = !parameter_fact.bounds.is_empty();
+        for bound in &parameter_fact.bounds {
+            let candidates = java_receiver_types_from_source_type_facts(
+                analyzer, token, java, session, file, mounted, *bound,
+            );
+            proper_bounds &=
+                candidates.len() == 1 && java_source_type_head_is_class(mounted, *bound);
+            for candidate in candidates {
+                java_push_receiver_type(&mut bounds, candidate);
+            }
+        }
+        if proper_bounds
+            && bounds.len() == 1
+            && !java_classify_captured_arguments(session, mounted, None, &mut bounds)
+        {
+            return JavaReturnType::Types(Vec::new());
+        }
+        return JavaReturnType::MethodTypeParameter {
+            bounds,
+            erasure,
+            proper_bounds,
+            owner_arity,
+        };
+    }
+    JavaReturnType::OtherTypeVariable {
+        erasure,
+        owner_arity,
+    }
+}
+
+/// Only a direct parameter of the supplied owner has a substitution slot.
+/// Inferred bounds have no such owner. Keep concrete siblings in either case.
+fn java_classify_captured_arguments(
+    session: &JavaResolutionSession<'_>,
+    mounted: &JavaFileSourceFacts,
+    class_owner: Option<brokk_bifrost_core::analyzer::source_facts::SourceDeclarationId>,
+    types: &mut [JavaReceiverType],
+) -> bool {
+    for argument in types
+        .iter_mut()
+        .flat_map(JavaReceiverType::listed_arguments_mut)
+    {
+        let JavaTypeArgument::Captured { type_id, .. } = *argument else {
+            continue;
+        };
+        let mut pending = vec![type_id];
+        while let Some(next) = pending.pop() {
+            if !session.charge_scope_step() {
+                return false;
+            }
+            let fact = &mounted.facts.types[next.index()];
+            match &fact.shape {
+                JavaTypeSyntaxShape::Named {
+                    parameter: Some(param),
+                    ..
+                } => {
+                    *argument = mounted
+                        .facts
+                        .type_parameters
+                        .iter()
+                        .find(|fact| {
+                            fact.declaration == *param
+                                && Some(fact.owner) == class_owner
+                                && next == type_id
+                        })
+                        .map_or(JavaTypeArgument::Unknown, |fact| {
+                            JavaTypeArgument::Owner(fact.ordinal as usize)
+                        });
+                    break;
+                }
+                JavaTypeSyntaxShape::Generic { base, arguments } => {
+                    pending.push(*base);
+                    pending.extend(arguments);
+                }
+                JavaTypeSyntaxShape::Annotated(inner) => pending.push(*inner),
+                JavaTypeSyntaxShape::Array { element, .. } => {
+                    // Primitive arrays are concrete reference types. Other
+                    // elements can still hide variables or wildcards.
+                    let mut leaf = *element;
+                    loop {
+                        if !session.charge_scope_step() {
+                            return false;
+                        }
+                        match &mounted.facts.types[leaf.index()].shape {
+                            JavaTypeSyntaxShape::Annotated(inner)
+                            | JavaTypeSyntaxShape::Array { element: inner, .. } => leaf = *inner,
+                            JavaTypeSyntaxShape::NonNominal => break,
+                            _ => {
+                                pending.push(leaf);
+                                break;
+                            }
+                        }
+                    }
+                }
+                JavaTypeSyntaxShape::Unknown | JavaTypeSyntaxShape::NonNominal => {
+                    *argument = JavaTypeArgument::Unknown;
+                    break;
+                }
+                JavaTypeSyntaxShape::Named {
+                    parameter: None,
+                    qualifier,
+                    ..
+                } => {
+                    // A generic prefix can mention a variable even though the
+                    // terminal class name has no arguments of its own.
+                    if let Some(qualifier) = qualifier {
+                        pending.push(*qualifier);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether a captured type names a class rather than a type variable at its
+/// head. `Box<T>` names a class even though an argument is a variable.
+fn java_source_type_head_is_class(
+    mounted: &JavaFileSourceFacts,
+    type_id: JavaSourceTypeId,
+) -> bool {
+    let mut id = type_id;
+    // Every child ID refers to an earlier entry, so this walk ends.
+    loop {
+        match mounted.facts.types.get(id.index()).map(|fact| &fact.shape) {
+            Some(JavaTypeSyntaxShape::Annotated(inner))
+            | Some(JavaTypeSyntaxShape::Generic { base: inner, .. }) => id = *inner,
+            Some(JavaTypeSyntaxShape::Named { parameter, .. }) => return parameter.is_none(),
+            _ => return false,
+        }
+    }
+}
+
+/// The class a captured type parameter erases to: the erasure of its leftmost
+/// written bound (JLS 4.6), following a bound that is itself a type variable.
+/// No bound (`java.lang.Object`), a leftmost bound that names no indexed class,
+/// or a cycle of type variables answers nothing; a later bound of an
+/// intersection is never the erasure.
+#[allow(clippy::too_many_arguments)]
+fn java_source_type_parameter_erasure<'facts>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    java: &JavaAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    mounted: &'facts JavaFileSourceFacts,
+    mut parameter_fact: &'facts brokk_bifrost_core::analyzer::java_facts::JavaTypeParameterFact,
+) -> Vec<JavaReceiverType> {
+    let mut visited = HashSet::default();
+    loop {
+        if !session.charge_scope_step() || !visited.insert(parameter_fact.declaration) {
+            return Vec::new();
+        }
+        let Some(mut bound) = parameter_fact.bounds.first().copied() else {
+            return Vec::new();
+        };
+        while let Some(JavaTypeSyntaxShape::Annotated(inner)) = mounted
+            .facts
+            .types
+            .get(bound.index())
+            .map(|fact| &fact.shape)
+        {
+            bound = *inner;
+        }
+        let Some(JavaTypeSyntaxShape::Named {
+            parameter: Some(next),
+            ..
+        }) = mounted
+            .facts
+            .types
+            .get(bound.index())
+            .map(|fact| &fact.shape)
+        else {
+            return java_receiver_types_from_source_type_facts(
+                analyzer, token, java, session, file, mounted, bound,
+            );
+        };
+        let Some(next_fact) = mounted
+            .facts
+            .type_parameters
+            .iter()
+            .find(|fact| fact.declaration == *next)
+        else {
+            return Vec::new();
+        };
+        parameter_fact = next_fact;
+    }
 }
 
 /// The classes a method's declared return type gives the next member lookup in
@@ -9204,6 +9941,7 @@ fn java_method_return_types(
     root: Node<'_>,
     receiver: &[JavaReceiverType],
     method_unit: &CodeUnit,
+    inference: JavaCallInference,
 ) -> Vec<JavaReceiverType> {
     let method_file = method_unit.source();
     let returned = if method_file == file {
@@ -9245,6 +9983,7 @@ fn java_method_return_types(
             receiver,
             method_unit,
             alternative,
+            inference,
         ) else {
             // A missing source alternative is not evidence that a known
             // alternative is authoritative. Preserve the old conservative
@@ -9268,6 +10007,41 @@ fn java_method_return_types(
     first.clone()
 }
 
+/// What one call site gives inference about the called method's own type
+/// parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JavaCallInference {
+    /// A standalone call (no target type, JLS 15.12) with no arguments and no
+    /// explicit type arguments. The bound set holds only the declared bounds
+    /// (JLS 18.5.1, 18.5.2.1), so each such parameter resolves from those
+    /// bounds alone (JLS 18.4).
+    DeclaredBoundsOnly,
+    /// Arguments or explicit type arguments may decide the method's own type
+    /// parameters.
+    Constrained,
+}
+
+impl JavaCallInference {
+    /// Reads a `method_invocation` that receiver typing reaches. Receiver
+    /// typing only types expressions in standalone positions: a member
+    /// access or method reference qualifier, a switch selector and a `var`
+    /// initializer (JLS 14.4.1).
+    fn of_standalone_call(call: Node<'_>) -> Self {
+        let no_arguments = call
+            .child_by_field_name("arguments")
+            .is_some_and(|arguments| {
+                arguments
+                    .named_children(&mut arguments.walk())
+                    .all(|child| child.is_extra())
+            });
+        if no_arguments && call.child_by_field_name("type_arguments").is_none() {
+            Self::DeclaredBoundsOnly
+        } else {
+            Self::Constrained
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn java_project_return_type_alternative(
     analyzer: &dyn IAnalyzer,
@@ -9280,41 +10054,168 @@ fn java_project_return_type_alternative(
     receiver: &[JavaReceiverType],
     method_unit: &CodeUnit,
     returned: JavaReturnType,
+    inference: JavaCallInference,
 ) -> Option<Vec<JavaReceiverType>> {
-    let (mut types, owner_parameters) = match returned {
-        JavaReturnType::Types(candidates) if !candidates.is_empty() => {
-            let mut types = Vec::new();
-            for candidate in candidates {
-                java_push_receiver_type(&mut types, candidate);
-            }
-            (types, Vec::new())
-        }
-        JavaReturnType::OwnerTypeParameter { index, bounds } => (Vec::new(), vec![(index, bounds)]),
-        JavaReturnType::Types(_) | JavaReturnType::Alternatives(_) => return None,
+    let owner_arity = match &returned {
+        JavaReturnType::GenericOwnerTypes { owner_arity, .. }
+        | JavaReturnType::OwnerTypeParameter { owner_arity, .. }
+        | JavaReturnType::MethodTypeParameter { owner_arity, .. }
+        | JavaReturnType::OtherTypeVariable { owner_arity, .. } => *owner_arity,
+        JavaReturnType::Types(_) => 0,
+        JavaReturnType::Alternatives(_) => return None,
     };
-    for (index, upper) in owner_parameters {
-        let owner = session.parent_of(analyzer, method_unit);
-        let before = types.len();
-        for candidate in receiver {
-            if owner.as_ref() != Some(&candidate.unit) {
-                continue;
+    // The one receiver whose class declares the method decides how the
+    // declared return type is viewed. Without one, or when its arguments were
+    // not read, the receiver may be raw or parameterized.
+    let owner = session.parent_of(analyzer, method_unit);
+    let mut matching = receiver
+        .iter()
+        .filter(|ty| Some(&ty.unit) == owner.as_ref());
+    let supplied = matching
+        .next()
+        .filter(|_| matching.next().is_none())
+        .map(|ty| &ty.arguments);
+    let view = match supplied {
+        _ if owner_arity == 0 => JavaReturnView::AsWritten,
+        Some(JavaReceiverTypeArguments::Listed(arguments)) => JavaReturnView::Listed {
+            // A list whose length differs from the declared arity (a diamond,
+            // a captured comment slot) cannot be read by position, but it is
+            // still not raw.
+            exact: arguments.len() == owner_arity,
+            arguments,
+        },
+        // Static members are not erased (JLS 4.8). Unknown staticness keeps
+        // both readings open.
+        _ => match java_member_is_static(
+            analyzer,
+            session,
+            method_unit,
+            JavaMemberLookupKind::Method,
+        ) {
+            Some(true) => JavaReturnView::AsWritten,
+            Some(false) if supplied == Some(&JavaReceiverTypeArguments::Absent) => {
+                JavaReturnView::Raw
             }
-            let Some(argument) = candidate.arguments.get(index) else {
-                continue;
+            _ => JavaReturnView::Unread,
+        },
+    };
+    let erased = |mut types: Vec<JavaReceiverType>| {
+        for ty in &mut types {
+            ty.arguments = JavaReceiverTypeArguments::Absent;
+        }
+        (!types.is_empty()).then_some(types)
+    };
+    match returned {
+        JavaReturnType::Types(mut types) | JavaReturnType::GenericOwnerTypes { mut types, .. } => {
+            match view {
+                // JLS 4.8: an instance member of a raw use has the erased type.
+                JavaReturnView::Raw => return erased(types),
+                // Only the head class is the same whether the receiver is raw
+                // or parameterized. `Unread` arguments keep the next hop from
+                // treating the result as either.
+                JavaReturnView::Unread => {
+                    for ty in &mut types {
+                        ty.forget_listed_arguments();
+                    }
+                }
+                JavaReturnView::Listed { arguments, exact } => {
+                    for argument in types
+                        .iter_mut()
+                        .flat_map(JavaReceiverType::listed_arguments_mut)
+                    {
+                        if let JavaTypeArgument::Owner(index) = *argument {
+                            *argument = arguments
+                                .get(index)
+                                .filter(|_| exact)
+                                .cloned()
+                                .unwrap_or(JavaTypeArgument::Unknown);
+                        }
+                    }
+                }
+                // A static method cannot name the class's type parameters;
+                // malformed source that does gets no substitution.
+                JavaReturnView::AsWritten => {
+                    for argument in types
+                        .iter_mut()
+                        .flat_map(JavaReceiverType::listed_arguments_mut)
+                    {
+                        if matches!(argument, JavaTypeArgument::Owner(_)) {
+                            *argument = JavaTypeArgument::Unknown;
+                        }
+                    }
+                }
+            }
+            (!types.is_empty()).then_some(types)
+        }
+        JavaReturnType::OwnerTypeParameter { erasure, .. }
+        | JavaReturnType::MethodTypeParameter { erasure, .. }
+        | JavaReturnType::OtherTypeVariable { erasure, .. }
+            if matches!(view, JavaReturnView::Raw) =>
+        {
+            erased(erasure)
+        }
+        // Inference picks the bound, or a fresh variable bounded by it when the
+        // bound mentions the parameter itself (JLS 18.4); either has the
+        // bound's members, and a raw receiver's leftmost-bound erasure (JLS
+        // 4.6) is the same class. An intersection stays closed: member lookup
+        // across several bounds drops one bound's incomplete hierarchy when
+        // another declares the member (#23648). The declaration reader has
+        // marked slots containing type variables unknown. Even constant slots
+        // are unavailable when the declaring receiver might be raw.
+        JavaReturnType::MethodTypeParameter {
+            mut bounds,
+            proper_bounds: true,
+            ..
+        } if inference == JavaCallInference::DeclaredBoundsOnly && bounds.len() == 1 => {
+            if matches!(view, JavaReturnView::Unread) {
+                for ty in &mut bounds {
+                    ty.forget_listed_arguments();
+                }
+            }
+            Some(bounds)
+        }
+        JavaReturnType::OwnerTypeParameter { index, .. } => {
+            let JavaReturnView::Listed {
+                arguments,
+                exact: true,
+            } = view
+            else {
+                return None;
             };
-            for resolved in java_receiver_types_of_spelling(
-                analyzer, token, java, session, file, source, root, argument,
-            ) {
-                java_push_receiver_type(&mut types, resolved);
-            }
+            let types = java_receiver_types_of_spelling(
+                analyzer,
+                token,
+                java,
+                session,
+                file,
+                source,
+                root,
+                arguments.get(index)?,
+            );
+            (!types.is_empty()).then_some(types)
         }
-        if types.len() == before {
-            for candidate in upper {
-                java_push_receiver_type(&mut types, candidate);
-            }
-        }
+        // The method's own variable needs inference from arguments or explicit
+        // type arguments; an enclosing declaration's needs the enclosing
+        // instance's arguments.
+        JavaReturnType::MethodTypeParameter { .. }
+        | JavaReturnType::OtherTypeVariable { .. }
+        | JavaReturnType::Alternatives(_) => None,
     }
-    (!types.is_empty()).then_some(types)
+}
+
+/// How a declared return type is read for one call.
+enum JavaReturnView<'a> {
+    /// The declaring class is not generic, or the method is static.
+    AsWritten,
+    /// A raw use of the generic declaring class.
+    Raw,
+    /// A parameterized use; `exact` when the list matches the declared arity.
+    Listed {
+        arguments: &'a [JavaTypeArgument],
+        exact: bool,
+    },
+    /// The receiver may be raw or parameterized.
+    Unread,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9334,27 +10235,169 @@ fn java_return_type_of(
     let Some(type_node) = java_scalar_method_return_type(declaration) else {
         return JavaReturnType::Types(Vec::new());
     };
-    let normalized = normalize_java_type_text(java_node_text(type_node, source));
-    if let Some(parameter) = brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
-        type_node, source, normalized,
-    ) && let Some(owner) = java_enclosing_type_declaration(session, declaration)
-        && let Some(index) =
-            brokk_bifrost_jvm::java::graph_support::java_declared_type_parameters(owner)
-                .into_iter()
-                .position(|declared| declared == parameter)
-    {
-        // A parameter the method itself writes is not in the owner's list, so
-        // it falls through to the ordinary bound expansion below.
-        return JavaReturnType::OwnerTypeParameter {
-            index,
-            bounds: java_type_parameter_types(
-                analyzer, token, java, session, file, source, parameter,
-            ),
+    use brokk_bifrost_jvm::java::graph_support::{
+        java_declared_type_parameters, java_type_parameter_in_scope,
+    };
+    let params = java_enclosing_type_declaration(session, declaration)
+        .map(java_declared_type_parameters)
+        .unwrap_or_default();
+    let Some(name) =
+        brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(type_node, source)
+    else {
+        return JavaReturnType::Types(Vec::new());
+    };
+    if let Some(parameter) = java_type_parameter_in_scope(type_node, source, name.as_str()) {
+        let erasure =
+            java_type_parameter_erasure(analyzer, token, java, session, file, source, parameter);
+        let owner_arity = params.len();
+        if let Some(index) = params.iter().position(|declared| *declared == parameter) {
+            return JavaReturnType::OwnerTypeParameter {
+                index,
+                erasure,
+                owner_arity,
+            };
+        }
+        if parameter.parent().and_then(|list| list.parent()) == Some(declaration) {
+            let mut bounds =
+                java_type_parameter_types(analyzer, token, java, session, file, source, parameter);
+            let written =
+                brokk_bifrost_jvm::java::graph_support::java_type_parameter_bounds(parameter)
+                    .into_iter()
+                    .filter(|bound| !bound.is_extra())
+                    .collect::<Vec<_>>();
+            let proper_bounds = !written.is_empty()
+                && written.iter().all(|bound| {
+                    brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(
+                        *bound, source,
+                    )
+                    .is_some_and(|head| {
+                        java_type_parameter_in_scope(*bound, source, &head).is_none()
+                    }) && java_receiver_types_in_tree(
+                        analyzer, token, java, session, file, source, *bound,
+                    )
+                    .len()
+                        == 1
+                });
+            if proper_bounds
+                && bounds.len() == 1
+                && !java_classify_active_arguments(session, root, source, &[], &mut bounds)
+            {
+                return JavaReturnType::Types(Vec::new());
+            }
+            return JavaReturnType::MethodTypeParameter {
+                bounds,
+                erasure,
+                proper_bounds,
+                owner_arity,
+            };
+        }
+        return JavaReturnType::OtherTypeVariable {
+            erasure,
+            owner_arity,
         };
     }
-    JavaReturnType::Types(java_receiver_types_in_tree(
-        analyzer, token, java, session, file, source, type_node,
-    ))
+    let mut types =
+        java_receiver_types_in_tree(analyzer, token, java, session, file, source, type_node);
+    if !java_classify_active_arguments(session, root, source, &params, &mut types) {
+        return JavaReturnType::Types(Vec::new());
+    }
+    if params.is_empty() {
+        JavaReturnType::Types(types)
+    } else {
+        JavaReturnType::GenericOwnerTypes {
+            types,
+            owner_arity: params.len(),
+        }
+    }
+}
+
+/// Active-tree counterpart of `java_classify_captured_arguments`.
+fn java_classify_active_arguments(
+    session: &JavaResolutionSession<'_>,
+    root: Node<'_>,
+    source: &str,
+    params: &[Node<'_>],
+    types: &mut [JavaReceiverType],
+) -> bool {
+    use brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope;
+    for argument in types
+        .iter_mut()
+        .flat_map(JavaReceiverType::listed_arguments_mut)
+    {
+        let JavaTypeArgument::Active(spelling) = argument else {
+            continue;
+        };
+        let Some(node) =
+            session.smallest_named_node_covering(root, spelling.start_byte, spelling.end_byte)
+        else {
+            return false;
+        };
+        let mut pending = vec![(node, false, false)];
+        while let Some((next, in_qualifier, array_element)) = pending.pop() {
+            if !session.charge_scope_step() {
+                return false;
+            }
+            // Match the source arena's Unknown and NonNominal leaves inside
+            // a generic qualifier, including a recovered empty application.
+            if in_qualifier {
+                let unsupported = match next.kind() {
+                    "annotation" | "marker_annotation" => continue,
+                    "ERROR" | "wildcard" | "void_type" => true,
+                    "array_type" => {
+                        if let Some(element) = next.child_by_field_name("element") {
+                            pending.push((element, true, true));
+                            continue;
+                        }
+                        true
+                    }
+                    "integral_type" | "floating_point_type" | "boolean_type" => !array_element,
+                    "type_arguments" => next
+                        .named_children(&mut next.walk())
+                        .all(|child| child.is_extra()),
+                    "type_identifier" => {
+                        java_node_text(next, source) == "var"
+                            && next
+                                .parent()
+                                .is_none_or(|parent| parent.kind() != "scoped_type_identifier")
+                    }
+                    _ => false,
+                };
+                if unsupported {
+                    *argument = JavaTypeArgument::Unknown;
+                    break;
+                }
+            }
+            // A type variable is never qualified and never qualifies a member
+            // type (JLS 4.4, 6.5.5.2), so a segment of a qualified name is not
+            // one. Type arguments inside a qualified type are still visited.
+            if next.kind() == "type_identifier"
+                && next
+                    .parent()
+                    .is_none_or(|parent| parent.kind() != "scoped_type_identifier")
+                && let Some(param) =
+                    java_type_parameter_in_scope(next, source, java_node_text(next, source))
+            {
+                *argument = params
+                    .iter()
+                    .position(|declared| *declared == param)
+                    .filter(|_| node == next)
+                    .map_or(JavaTypeArgument::Unknown, JavaTypeArgument::Owner);
+                break;
+            }
+            pending.extend(next.named_children(&mut next.walk()).map(|child| {
+                let prefix = next.kind() == "scoped_type_identifier"
+                    && matches!(child.kind(), "generic_type" | "annotated_type");
+                // Only annotations can wrap an array element without
+                // introducing a new type argument.
+                (
+                    child,
+                    in_qualifier || prefix,
+                    array_element && next.kind() == "annotated_type",
+                )
+            }));
+        }
+    }
+    true
 }
 
 /// The innermost `method_declaration` whose span covers `range`.
@@ -9976,67 +11019,9 @@ fn java_local_type_candidate_visible(
     };
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
-    let Some(mounted) = session.query_optional_row(|| java.declaration_source_facts(token, file))
-    else {
-        return false;
-    };
-    if !mounted.facts.valid_links(&mounted.source) {
-        return false;
-    }
-    for local in &mounted.facts.local_types {
-        let declaration_occurrence = mounted.source.declaration(local.declaration).occurrence;
-        let declaration_range = mounted.source.occurrence(declaration_occurrence).range;
-        let scope_range = mounted.source.occurrence(local.lexical_scope).range;
-        if declaration_range.start_byte < byte
-            && scope_range.start_byte <= byte
-            && byte < scope_range.end_byte
-            && !mounted.declaration_units.contains_key(&local.declaration)
-        {
-            // No declaration-name text is persisted, so a visible local with
-            // no bridge is an unresolved shadowing candidate for every name.
-            return false;
-        }
-    }
-    let mut visible = HashSet::default();
-    for (declaration, units) in &mounted.declaration_units {
-        if !units.iter().any(|unit| unit == candidate) {
-            continue;
-        }
-        let declaration_occurrence = mounted.source.declaration(*declaration).occurrence;
-        let declaration_range = mounted.source.occurrence(declaration_occurrence).range;
-        if declaration_range.start_byte >= byte {
-            continue;
-        }
-        for local in mounted
-            .facts
-            .local_types
-            .iter()
-            .filter(|fact| fact.declaration == *declaration)
-        {
-            let scope_range = mounted.source.occurrence(local.lexical_scope).range;
-            if scope_range.start_byte <= byte && byte < scope_range.end_byte {
-                visible.insert((local.declaration, local.lexical_scope));
-            }
-        }
-    }
-    let Some(nearest_scope_width) = visible
-        .iter()
-        .map(|(_, scope)| {
-            let range = mounted.source.occurrence(*scope).range;
-            range.end_byte.saturating_sub(range.start_byte)
-        })
-        .min()
-    else {
-        return false;
-    };
-    visible.retain(|(_, scope)| {
-        let range = mounted.source.occurrence(*scope).range;
-        range.end_byte.saturating_sub(range.start_byte) == nearest_scope_width
-    });
-    // Duplicate bridge rows for one source declaration are deduplicated by
-    // the identity set. Distinct source declarations at the same nearest
-    // scope are an unresolved lexical collision, so do not choose one.
-    visible.len() == 1
+    session
+        .query_optional_row(|| java.java_local_class_index(token, file))
+        .is_some_and(|index| index.candidate_visible(candidate, byte))
 }
 
 /// Find `normalized` as a nested type of `scope` or of one of its enclosing
@@ -10090,24 +11075,202 @@ fn java_type_of_identifier_before(
     name: &str,
     before_byte: usize,
 ) -> Option<CodeUnit> {
-    let type_node =
-        java_identifier_declared_type_node(session, file, source, root, name, before_byte)?;
+    let type_node = match java_identifier_declared_type_node(
+        analyzer,
+        token,
+        session,
+        file,
+        source,
+        root,
+        name,
+        before_byte,
+    ) {
+        Ok(type_node) => type_node?,
+        Err(_) => {
+            session.unavailable("Java field hierarchy is unavailable");
+            return None;
+        }
+    };
     java_type_from_node_with_context(analyzer, token, java, session, file, source, type_node)
 }
 
+/// The type node written for the variable or field an unqualified name selects
+/// at `before_byte`, when its declaration is in the active tree. `Err` names
+/// the enclosing class whose open field hierarchy prevents the selection.
+#[allow(clippy::too_many_arguments)]
 fn java_identifier_declared_type_node<'tree>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
     root: Node<'tree>,
     name: &str,
     before_byte: usize,
+) -> Result<Option<Node<'tree>>, CodeUnit> {
+    Ok(
+        match java_select_simple_name(
+            analyzer,
+            token,
+            session,
+            file,
+            source,
+            root,
+            name,
+            before_byte,
+        ) {
+            JavaSimpleName::Local(Some(JavaLocalType::Declared(declared))) => {
+                session.smallest_named_node_covering(root, declared.start_byte, declared.end_byte)
+            }
+            JavaSimpleName::Field { field, .. } => {
+                java_field_type_node(analyzer, session, file, root, &field)
+            }
+            JavaSimpleName::Blocked(owner) => return Err(owner),
+            JavaSimpleName::Local(_) | JavaSimpleName::Ambiguous | JavaSimpleName::Unbound => None,
+        },
+    )
+}
+
+/// What an unqualified Java name denotes at a use site (JLS 6.4.1, 15.11.1).
+enum JavaSimpleName {
+    /// A local variable, parameter or lambda parameter, with the type spelling
+    /// it is declared or initialized with when the walk recorded one.
+    Local(Option<JavaLocalType>),
+    /// The one field the enclosing classes select, with its declaring class.
+    Field {
+        owner: CodeUnit,
+        field: CodeUnit,
+    },
+    /// Several inherited fields that no hiding rule separates.
+    Ambiguous,
+    /// The selection could not be completed at this enclosing class: its
+    /// field hierarchy is open or unavailable, or the tree and the indexed
+    /// classes disagree. Only a proven miss permits a fallback.
+    Blocked(CodeUnit),
+    Unbound,
+}
+
+/// The outcome when several inherited fields share a receiver's simple name
+/// (JLS 8.3.3).
+fn java_ambiguous_inherited_field(name: &str) -> DefinitionLookupOutcome {
+    // no candidates: the competing fields declare the receiver, not the member
+    // this lookup asks about, so they are not candidate definitions of it.
+    ambiguous_without_candidates(format!(
+        "receiver `{name}` is ambiguous across inherited Java fields"
+    ))
+}
+
+/// Select what an unqualified name denotes at `byte`.
+///
+/// Scopes nest innermost first. A local declared inside a class body shadows
+/// that class's own and inherited fields, and those fields in turn shadow the
+/// locals of an enclosing method and the fields of every enclosing class. A
+/// field's scope is its whole class body, so a field declared after the use
+/// is selected, and a field of a sibling or nested class is not.
+#[allow(clippy::too_many_arguments)]
+fn java_select_simple_name(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    source: &str,
+    root: Node<'_>,
+    name: &str,
+    byte: usize,
+) -> JavaSimpleName {
+    let locals = java_visible_locals(session, file, source, root, byte);
+    let lambda = java_matching_lambda_parameter(session, root, source, name, byte);
+    let local = || {
+        if locals.bindings.is_shadowed(name) {
+            JavaSimpleName::Local(first_precise(&locals.bindings, name))
+        } else {
+            JavaSimpleName::Local(None)
+        }
+    };
+    let any_local = locals.bindings.is_shadowed(name) || lambda.is_some();
+    let mut stopped = None;
+    let found = java_enclosing_or_inherited_field_until(
+        analyzer,
+        token,
+        session,
+        file,
+        name,
+        byte,
+        &mut |enclosing| {
+            if !any_local {
+                return false;
+            }
+            let ranges = session.ranges(analyzer, enclosing);
+            // Bodies run outermost first, so the first body inside the
+            // class's declaration is the class's own body.
+            let Some(body) = locals.class_bodies.iter().find(|body| {
+                ranges
+                    .iter()
+                    .any(|range| range.start_byte <= body.start && body.end <= range.end_byte)
+            }) else {
+                stopped = Some(JavaSimpleName::Blocked(enclosing.clone()));
+                return true;
+            };
+            let declared_inside = locals
+                .bindings
+                .is_shadowed_at_or_below_scope(body.depth, name)
+                || lambda.is_some_and(|lambda| lambda.start_byte() >= body.start);
+            if declared_inside {
+                stopped = Some(local());
+            }
+            declared_inside
+        },
+    );
+    if let Some(stopped) = stopped {
+        return stopped;
+    }
+    match found {
+        Ok(JavaEnclosingField::Unique(owner, field)) => JavaSimpleName::Field { owner, field },
+        Ok(JavaEnclosingField::Ambiguous) => JavaSimpleName::Ambiguous,
+        Err(owner) => JavaSimpleName::Blocked(owner),
+        // No enclosing class is indexed at this site: only the locals answer.
+        Ok(JavaEnclosingField::None) if any_local => local(),
+        Ok(JavaEnclosingField::None) => JavaSimpleName::Unbound,
+    }
+}
+
+/// The type node a field written in the active tree declares.
+fn java_field_type_node<'tree>(
+    analyzer: &dyn IAnalyzer,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    root: Node<'tree>,
+    field: &CodeUnit,
 ) -> Option<Node<'tree>> {
-    let bindings = java_bindings_before_scoped(session, file, source, root, before_byte);
-    let JavaLocalType::Declared(declared) = first_precise(&bindings, name)? else {
+    if field.source() != file {
+        return None;
+    }
+    let ranges = session.ranges(analyzer, field);
+    let [range] = ranges.as_slice() else {
         return None;
     };
-    session.smallest_named_node_covering(root, declared.start_byte, declared.end_byte)
+    let mut node = session.smallest_named_node_covering(root, range.start_byte, range.end_byte)?;
+    loop {
+        match node.kind() {
+            "field_declaration" | "constant_declaration" => {
+                return node.child_by_field_name("type");
+            }
+            "formal_parameter" if java_is_record_component(node) => {
+                return node.child_by_field_name("type");
+            }
+            "class_body" | "interface_body" | "enum_body" | "program" => return None,
+            _ => node = node.parent()?,
+        }
+    }
+}
+
+/// Whether a formal parameter declares a record component, which is a field
+/// of the record rather than a local binding.
+fn java_is_record_component(parameter: Node<'_>) -> bool {
+    parameter
+        .parent()
+        .and_then(|parameters| parameters.parent())
+        .is_some_and(|owner| owner.kind() == "record_declaration")
 }
 
 /// Every local binding visible at `cutoff_start`, recorded as the type spelling
@@ -10118,6 +11281,9 @@ fn java_identifier_declared_type_node<'tree>(
 /// itself, while a receiver of that type reads the parameter's bound (#2048).
 /// Deferring resolution to the read also keeps the walk from resolving a type
 /// for every binding it passes when one of them is asked about.
+///
+/// Fields are not bindings here: their scope is a whole class body and
+/// includes inherited members, so [`java_select_simple_name`] selects them.
 fn java_bindings_before_scoped(
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
@@ -10125,7 +11291,7 @@ fn java_bindings_before_scoped(
     root: Node<'_>,
     cutoff_start: usize,
 ) -> LocalInferenceEngine<JavaLocalType> {
-    java_bindings_before_scoped_inner(session, file, source, root, cutoff_start, true)
+    java_visible_locals(session, file, source, root, cutoff_start).bindings
 }
 
 fn java_local_binding_before(
@@ -10136,40 +11302,46 @@ fn java_local_binding_before(
     name: &str,
     cutoff_start: usize,
 ) -> bool {
-    java_bindings_before_scoped_inner(session, file, source, root, cutoff_start, false)
-        .is_shadowed(name)
+    java_bindings_before_scoped(session, file, source, root, cutoff_start).is_shadowed(name)
 }
 
-fn java_bindings_before_scoped_inner(
+/// The local bindings visible at a cutoff, and the class bodies on the path
+/// to it, outermost first.
+struct JavaVisibleLocals {
+    bindings: LocalInferenceEngine<JavaLocalType>,
+    class_bodies: Vec<JavaClassBodyScope>,
+}
+
+/// A class body that contains the cutoff. Locals bound at `depth` or deeper
+/// are declared inside it.
+struct JavaClassBodyScope {
+    depth: usize,
+    start: usize,
+    end: usize,
+}
+
+fn java_visible_locals(
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
     root: Node<'_>,
     cutoff_start: usize,
-    include_fields: bool,
-) -> LocalInferenceEngine<JavaLocalType> {
-    let mut bindings = LocalInferenceEngine::new(LocalInferenceConfig::default());
-    java_seed_active_path(
-        session,
-        file,
-        source,
-        root,
-        cutoff_start,
-        include_fields,
-        &mut bindings,
-    );
-    bindings
+) -> JavaVisibleLocals {
+    let mut locals = JavaVisibleLocals {
+        bindings: LocalInferenceEngine::new(LocalInferenceConfig::default()),
+        class_bodies: Vec::new(),
+    };
+    java_seed_active_path(session, file, source, root, cutoff_start, &mut locals);
+    locals
 }
 
-#[allow(clippy::too_many_arguments)]
 fn java_seed_active_path(
     session: &JavaResolutionSession<'_>,
     file: &ProjectFile,
     source: &str,
     node: Node<'_>,
     cutoff_start: usize,
-    include_fields: bool,
-    bindings: &mut LocalInferenceEngine<JavaLocalType>,
+    locals: &mut JavaVisibleLocals,
 ) {
     let root = node;
     let mut next = Some(root);
@@ -10181,23 +11353,29 @@ fn java_seed_active_path(
             next = java_next_named_preorder(root, node, false);
             continue;
         }
-        let enters_scope = is_java_local_type_scope_node(node.kind());
-        if enters_scope && !(node.start_byte() <= cutoff_start && cutoff_start < node.end_byte()) {
+        let contains_cutoff = node.start_byte() <= cutoff_start && cutoff_start < node.end_byte();
+        let class_body = matches!(
+            node.kind(),
+            "class_body" | "interface_body" | "enum_body" | "annotation_type_body"
+        );
+        let enters_scope = class_body || is_java_local_type_scope_node(node.kind());
+        if enters_scope && !contains_cutoff {
             next = java_next_named_preorder(root, node, false);
             continue;
         }
-        if enters_scope {
+        let bindings = &mut locals.bindings;
+        if class_body {
+            bindings.enter_scope();
+            locals.class_bodies.push(JavaClassBodyScope {
+                depth: bindings.scope_depth(),
+                start: node.start_byte(),
+                end: node.end_byte(),
+            });
+        } else if enters_scope {
             bindings.enter_scope();
             java_seed_scope_declarations(session, file, source, node, cutoff_start, bindings);
         } else {
-            java_seed_inline_typed_binding_inner(
-                session,
-                file,
-                source,
-                node,
-                include_fields,
-                bindings,
-            );
+            java_seed_inline_typed_binding(session, file, source, node, cutoff_start, bindings);
         }
 
         next = java_next_named_preorder(root, node, true);
@@ -10219,11 +11397,18 @@ fn java_seed_scope_declarations(
                     return;
                 }
                 if parameter.kind() == "formal_parameter" {
-                    java_seed_inline_typed_binding(session, file, source, parameter, bindings);
+                    java_seed_inline_typed_binding(
+                        session,
+                        file,
+                        source,
+                        parameter,
+                        cutoff_start,
+                        bindings,
+                    );
                 }
             }
             JavaScopeDeclaration::CatchParameter(parameter) => {
-                java_seed_inline_typed_binding(session, file, source, parameter, bindings);
+                java_seed_typed_name_binding(file, source, parameter, bindings);
             }
             JavaScopeDeclaration::EnhancedForName(name) => {
                 bindings.declare_shadow(java_node_text(name, source));
@@ -10261,23 +11446,11 @@ fn java_seed_inline_typed_binding(
     file: &ProjectFile,
     source: &str,
     node: Node<'_>,
-    bindings: &mut LocalInferenceEngine<JavaLocalType>,
-) {
-    java_seed_inline_typed_binding_inner(session, file, source, node, true, bindings);
-}
-
-fn java_seed_inline_typed_binding_inner(
-    session: &JavaResolutionSession<'_>,
-    file: &ProjectFile,
-    source: &str,
-    node: Node<'_>,
-    include_fields: bool,
+    cutoff_start: usize,
     bindings: &mut LocalInferenceEngine<JavaLocalType>,
 ) {
     match node.kind() {
-        "local_variable_declaration" | "field_declaration"
-            if include_fields || node.kind() == "local_variable_declaration" =>
-        {
+        "local_variable_declaration" => {
             let declared = node
                 .child_by_field_name("type")
                 .map(|type_node| JavaTypeSpelling::new(file, type_node));
@@ -10292,11 +11465,15 @@ fn java_seed_inline_typed_binding_inner(
                 let Some(name) = child.child_by_field_name("name") else {
                     continue;
                 };
+                // A local's scope starts at its own declarator (JLS 6.3), so a
+                // later declarator does not bind inside an earlier initializer.
+                if name.start_byte() >= cutoff_start {
+                    break;
+                }
                 let binding_name = java_node_text(name, source);
-                let inferred = node.kind() == "local_variable_declaration"
-                    && node.child_by_field_name("type").is_some_and(|ty| {
-                        ty.kind() == "type_identifier" && java_node_text(ty, source) == "var"
-                    });
+                let inferred = node.child_by_field_name("type").is_some_and(|ty| {
+                    ty.kind() == "type_identifier" && java_node_text(ty, source) == "var"
+                });
                 let binding = if inferred {
                     child
                         .child_by_field_name("value")
@@ -10310,8 +11487,54 @@ fn java_seed_inline_typed_binding_inner(
                 }
             }
         }
-        "formal_parameter" => java_seed_typed_name_binding(file, source, node, bindings),
-        _ => {}
+        "formal_parameter" if !java_is_record_component(node) => {
+            java_seed_typed_name_binding(file, source, node, bindings)
+        }
+        // A spread parameter is always an array. Its element type must
+        // never reach consumers expecting a scalar type spelling.
+        "variable_declarator"
+            if node.parent().is_some_and(|parent| {
+                parent.kind() == "spread_parameter" && !java_is_record_component(parent)
+            }) =>
+        {
+            if let Some(name) = node.child_by_field_name("name") {
+                bindings.seed_symbol(java_node_text(name, source), JavaLocalType::Varargs);
+            }
+        }
+        _ => {
+            let Some(name) = brokk_bifrost_jvm::java::structural::java_pattern_binding_name(node)
+            else {
+                return;
+            };
+            if node.end_byte() > cutoff_start {
+                return;
+            }
+            let binding_name = java_node_text(name, source);
+            let regions = brokk_bifrost_jvm::java::structural::java_pattern_binding_regions(node);
+            let covers = |range: &std::ops::Range<usize>| {
+                range.start <= cutoff_start && cutoff_start < range.end
+            };
+            // A pattern name definitely in scope has its written type. One
+            // malformed or only possibly in scope still blocks the field, so
+            // the lookup fails closed instead of reading it.
+            if !node.has_error() && regions.proven.iter().any(covers) {
+                let written = node
+                    .child_by_field_name("right")
+                    .or_else(|| name.prev_named_sibling())
+                    .filter(|ty| {
+                        !(ty.kind() == "type_identifier" && java_node_text(*ty, source) == "var")
+                    });
+                match written {
+                    Some(ty) => bindings.seed_symbol(
+                        binding_name,
+                        JavaLocalType::Declared(JavaTypeSpelling::new(file, ty)),
+                    ),
+                    None => bindings.declare_shadow(binding_name),
+                }
+            } else if node.has_error() || regions.unknown.iter().any(covers) {
+                bindings.declare_shadow(binding_name);
+            }
+        }
     }
 }
 
@@ -10325,7 +11548,7 @@ fn java_seed_typed_name_binding(
         return;
     };
     let binding_name = java_node_text(name, source);
-    match node.child_by_field_name("type") {
+    match java_declared_binding_type(node) {
         Some(type_node) => bindings.seed_symbol(
             binding_name,
             JavaLocalType::Declared(JavaTypeSpelling::new(file, type_node)),
@@ -10409,11 +11632,13 @@ fn java_expression_type_text(
     root: Node<'_>,
     expression: Node<'_>,
     before_byte: usize,
-) -> Option<String> {
-    match expression.kind() {
+) -> Result<Option<String>, Box<DefinitionLookupOutcome>> {
+    Ok(match expression.kind() {
         "assignment_expression" => {
-            let left = expression.child_by_field_name("left")?;
-            java_expression_type_text(
+            let Some(left) = expression.child_by_field_name("left") else {
+                return Ok(None);
+            };
+            return java_expression_type_text(
                 analyzer,
                 token,
                 java,
@@ -10423,11 +11648,11 @@ fn java_expression_type_text(
                 root,
                 left,
                 before_byte,
-            )
+            );
         }
         "identifier" => {
             let name = java_node_text(expression, source);
-            java_identifier_type_text_before(
+            return java_identifier_type_text_before(
                 analyzer,
                 session,
                 token,
@@ -10437,18 +11662,28 @@ fn java_expression_type_text(
                 root,
                 name,
                 before_byte,
-            )
+            );
         }
         "field_access" => {
-            let field_node = expression.child_by_field_name("field")?;
+            let Some(field_node) = expression.child_by_field_name("field") else {
+                return Ok(None);
+            };
             let field = java_node_text(field_node, source);
-            let object = expression.child_by_field_name("object")?;
-            let owner =
-                java_sole_receiver_type(analyzer, token, session, file, source, root, object)?.unit;
-            let unit = session
-                .fqn(&format!("{}.{}", owner.fq_name(), field))
+            let Some(object) = expression.child_by_field_name("object") else {
+                return Ok(None);
+            };
+            let Some(owner) =
+                java_sole_receiver_type(analyzer, token, session, file, source, root, object)?
+            else {
+                return Ok(None);
+            };
+            let Some(unit) = session
+                .fqn(&format!("{}.{}", owner.unit.fq_name(), field))
                 .into_iter()
-                .next()?;
+                .next()
+            else {
+                return Ok(None);
+            };
             let metadata = session.signature_metadata(analyzer, &unit);
             java_field_type_text_from_metadata(&metadata)
         }
@@ -10458,7 +11693,7 @@ fn java_expression_type_text(
                 .is_some_and(|node| java_node_text(node, source) == "values")
                 && let Some(object) = expression.child_by_field_name("object")
             {
-                let type_text = java_expression_type_text(
+                let Some(type_text) = java_expression_type_text(
                     analyzer,
                     token,
                     java,
@@ -10468,16 +11703,19 @@ fn java_expression_type_text(
                     root,
                     object,
                     before_byte,
-                )?;
+                )?
+                else {
+                    return Ok(None);
+                };
                 if !java_is_map_type(&type_text) {
-                    return None;
+                    return Ok(None);
                 }
-                return java_generic_arg(&type_text, 1);
+                return Ok(java_generic_arg(&type_text, 1));
             }
             None
         }
         _ => None,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10491,59 +11729,43 @@ fn java_identifier_type_text_before(
     root: Node<'_>,
     name: &str,
     before_byte: usize,
-) -> Option<String> {
-    let mut found = None;
-    let mut next = Some(root);
-    while let Some(node) = next {
-        if !session.charge_scope_step() {
-            return found;
-        }
-        if node.start_byte() >= before_byte {
-            next = java_next_named_preorder(root, node, false);
-            continue;
-        }
-        match node.kind() {
-            "local_variable_declaration" | "field_declaration" => {
-                if let Some(type_node) = node.child_by_field_name("type") {
-                    let type_text = normalize_java_type_text(java_node_text(type_node, source));
-                    let mut cursor = node.walk();
-                    for child in node.named_children(&mut cursor) {
-                        if !session.charge_scope_step() {
-                            return found;
-                        }
-                        if child.kind() == "variable_declarator"
-                            && let Some(name_node) = child.child_by_field_name("name")
-                            && name_node.start_byte() < before_byte
-                            && java_node_text(name_node, source) == name
-                        {
-                            found = Some(type_text.to_string());
-                        }
-                    }
-                }
+) -> Result<Option<String>, Box<DefinitionLookupOutcome>> {
+    let written = |type_node: Node<'_>| {
+        Some(normalize_java_type_text(java_node_text(type_node, source)).to_string())
+    };
+    Ok(
+        match java_select_simple_name(
+            analyzer,
+            token,
+            session,
+            file,
+            source,
+            root,
+            name,
+            before_byte,
+        ) {
+            JavaSimpleName::Local(Some(JavaLocalType::Declared(declared))) => session
+                .smallest_named_node_covering(root, declared.start_byte, declared.end_byte)
+                .and_then(written),
+            // An inferred local writes no type.
+            JavaSimpleName::Local(_) => None,
+            JavaSimpleName::Ambiguous => {
+                return Err(Box::new(java_ambiguous_inherited_field(name)));
             }
-            "formal_parameter" | "resource" => {
-                if let Some(name_node) = node.child_by_field_name("name")
-                    && name_node.start_byte() < before_byte
-                    && java_node_text(name_node, source) == name
-                    && let Some(type_node) = node.child_by_field_name("type")
-                {
-                    found = Some(
-                        normalize_java_type_text(java_node_text(type_node, source)).to_string(),
-                    );
-                }
+            JavaSimpleName::Field { field, .. } if field.source() == file => {
+                java_field_type_node(analyzer, session, file, root, &field).and_then(written)
             }
-            _ => {}
-        }
-        next = java_next_named_preorder(root, node, true);
-    }
-    if found.is_none()
-        && session
-            .resolve_type_name_in_file(analyzer, token, java, file, name)
-            .is_some()
-    {
-        found = Some(name.to_string());
-    }
-    found
+            JavaSimpleName::Field { field, .. } => {
+                java_field_type_text_from_metadata(&session.signature_metadata(analyzer, &field))
+            }
+            JavaSimpleName::Blocked(owner) => {
+                return Err(Box::new(java_hierarchy_unavailable(&owner)));
+            }
+            JavaSimpleName::Unbound => session
+                .resolve_type_name_in_file(analyzer, token, java, file, name)
+                .map(|_| name.to_string()),
+        },
+    )
 }
 
 fn java_generic_arg(type_text: &str, index: usize) -> Option<String> {
@@ -10799,47 +12021,33 @@ fn java_member_candidates_in_enclosing_chain(
                 &owner,
             )
             .is_empty()
+            && let Some(coverage) =
+                java_open_field_hierarchy(analyzer, token, session, &owner, member, |_, _, _| false)
         {
-            let coverage =
-                java_hierarchy_supertype_coverage(analyzer, token, session, &owner, |unit| {
-                    !java_owned_member_candidates(
-                        session.fqn(&format!("{}.{member}", unit.fq_name())),
-                        JavaMemberLookupKind::Field,
-                        unit,
-                    )
-                    .is_empty()
-                });
-            // Resolved external fields are not consulted on this bare route
-            // (#22262); preserve its behavior and report unresolved edges here.
-            if matches!(
-                coverage.kind,
-                JavaHierarchySupertypeCoverage::Unindexed | JavaHierarchySupertypeCoverage::Unknown
-            ) {
-                outcome.status = DefinitionLookupStatus::Incomplete;
-                outcome
-                    .diagnostics
-                    .retain(|diagnostic| diagnostic.kind != "no_indexed_definition");
-                let message = match coverage.cause {
-                    Some(cause) => format!(
-                        "supertype `{}` of `{}` is not fully indexed and may declare field `{member}`",
-                        cause.spelling,
-                        cause.owner.fq_name()
-                    ),
-                    None => format!(
-                        "hierarchy metadata for `{}` is incomplete and may declare field `{member}`",
-                        owner.fq_name()
-                    ),
-                };
-                outcome.diagnostics.push(DefinitionLookupDiagnostic {
-                    kind: "unavailable_java_hierarchy_facts".into(),
-                    message,
-                    claim: None,
-                });
-                return JavaEnclosingMemberResolution {
-                    outcome,
-                    static_import_fallback_allowed: false,
-                };
-            }
+            outcome.status = DefinitionLookupStatus::Incomplete;
+            outcome
+                .diagnostics
+                .retain(|diagnostic| diagnostic.kind != "no_indexed_definition");
+            let message = match coverage.cause {
+                Some(cause) => format!(
+                    "supertype `{}` of `{}` is not fully indexed and may declare field `{member}`",
+                    cause.spelling,
+                    cause.owner.fq_name()
+                ),
+                None => format!(
+                    "hierarchy metadata for `{}` is incomplete and may declare field `{member}`",
+                    owner.fq_name()
+                ),
+            };
+            outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                kind: "unavailable_java_hierarchy_facts".into(),
+                message,
+                claim: None,
+            });
+            return JavaEnclosingMemberResolution {
+                outcome,
+                static_import_fallback_allowed: false,
+            };
         }
         // A scope whose own hierarchy leaves the indexed workspace has not
         // answered the lookup: an anonymous body written against `Runnable`,
@@ -11463,7 +12671,8 @@ fn java_hierarchy_crosses_unindexed_supertype(
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
 ) -> bool {
-    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false).kind
+    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false, |_, _, _| false)
+        .kind
         == JavaHierarchySupertypeCoverage::Unindexed
 }
 
@@ -11475,7 +12684,8 @@ fn java_hierarchy_crosses_external_or_unindexed_supertype(
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
 ) -> bool {
-    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false).kind
+    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false, |_, _, _| false)
+        .kind
         != JavaHierarchySupertypeCoverage::Workspace
 }
 
@@ -11485,6 +12695,7 @@ fn java_hierarchy_supertype_coverage(
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
     stop: impl Fn(&CodeUnit) -> bool,
+    external: impl Fn(&JavaAnalyzer, &ProjectFile, &str) -> bool,
 ) -> JavaHierarchyCoverage {
     let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) else {
         return JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Unknown);
@@ -11506,13 +12717,27 @@ fn java_hierarchy_supertype_coverage(
         session.observe_peer_supertypes(analyzer, token, java, &unit);
         for raw in java.raw_supertypes_of(&unit) {
             let normalized = raw.as_str();
+            use brokk_bifrost_jvm::java::graph::return_type::LexicalTypeResolution;
+            match brokk_bifrost_jvm::java::graph_support::resolve_java_header_type_name(
+                java, token, &unit, normalized,
+            ) {
+                LexicalTypeResolution::Resolved(_) => continue,
+                LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => {
+                    return JavaHierarchyCoverage::written(
+                        JavaHierarchySupertypeCoverage::Unindexed,
+                        &unit,
+                        raw,
+                    );
+                }
+                LexicalTypeResolution::NotFound => {}
+            }
             let parent_seed = session.parent_of(analyzer, &unit);
             if java_nested_type_in_scope(analyzer, session, Some(unit.clone()), normalized)
                 .is_some()
             {
                 continue;
             }
-            match java_contextual_type_from_seed(
+            let contextual = java_contextual_type_from_seed(
                 analyzer,
                 token,
                 java,
@@ -11520,7 +12745,8 @@ fn java_hierarchy_supertype_coverage(
                 unit.source(),
                 normalized,
                 parent_seed,
-            ) {
+            );
+            match contextual {
                 JavaContextualTypeOutcome::Resolved { .. } => continue,
                 JavaContextualTypeOutcome::ResolvedExternal { .. } => {
                     coverage = JavaHierarchyCoverage::written(
@@ -11547,6 +12773,16 @@ fn java_hierarchy_supertype_coverage(
                         .resolve_type_name_in_file(analyzer, token, java, unit.source(), normalized)
                         .is_none()
                     {
+                        if matches!(contextual, JavaContextualTypeOutcome::Unbound)
+                            && external(java, unit.source(), normalized)
+                        {
+                            coverage = JavaHierarchyCoverage::written(
+                                JavaHierarchySupertypeCoverage::External,
+                                &unit,
+                                raw,
+                            );
+                            continue;
+                        }
                         return JavaHierarchyCoverage::written(
                             JavaHierarchySupertypeCoverage::Unindexed,
                             &unit,
@@ -12797,8 +14033,15 @@ mod canonical_constructor_tests {
         let session = JavaResolutionSession::unbounded(&support);
         let scope = AnalyzerQueryScope::new(analyzer);
         assert!(
-            java_hierarchy_supertype_coverage(analyzer, scope.token(), &session, &child, |_| false)
-                .kind
+            java_hierarchy_supertype_coverage(
+                analyzer,
+                scope.token(),
+                &session,
+                &child,
+                |_| false,
+                |_, _, _| false
+            )
+            .kind
                 == JavaHierarchySupertypeCoverage::External
         );
     }
@@ -13033,6 +14276,185 @@ mod canonical_constructor_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23722: foreign returns rejected dotted trivia and missed type variables in qualifiers"
+    )]
+    fn java_qualified_argument_projection_after_reopen() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::persistent_store_context_without_automatic_gc;
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+
+        let source = r#"package p;
+class FooB {}
+class List<E> {}
+@interface Ann {}
+class BoxB<E> { E take() { return null; } }
+class Outer<U> {
+    class Nested { U outer() { return null; } }
+    class Mid<V> { class Leaf {} }
+}
+class Derived<T> extends BoxB<Outer<T>.Nested> {
+    BoxB<Outer<T>.Nested> variable() { return this; }
+    BoxB<Outer<T>.Mid<String>.Leaf> multi() { return null; }
+    BoxB<Outer<List<T>>.Nested> deep() { return null; }
+    BoxB<Outer<?>.Nested> wild() { return null; }
+    BoxB<Outer<List<?>>.Nested> nestedWild() { return null; }
+    BoxB<Outer<>.Nested> malformed() { return null; }
+    BoxB<Outer<int[]>.Nested> primArray() { return null; }
+    BoxB<Outer<@Ann int[][]>.Nested> annotatedArray() { return null; }
+    BoxB<Outer<p.var.FooB>.Nested> varPkg() { return null; }
+    BoxB<Outer<T[]>.Nested> variableArray() { return null; }
+    BoxB<Outer<List<?>[]>.Nested> wildArray() { return null; }
+    BoxB<Outer<var>.Nested> inferred() { return null; }
+    BoxB<T> direct() { return null; }
+}
+class Factory {
+    <V extends BoxB<p /* comment */ . FooB>> V spaced() { return null; }
+    <V extends BoxB<Outer.@Ann Nested>> V annotated() { return null; }
+    <V extends BoxB<Outer<FooB>.Nested>> V concrete() { return null; }
+}"#;
+        let caller = "package p; class Use { Factory factory; }";
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("p/Factory.java", source)
+            .file("p/Use.java", caller)
+            .file("p/var/FooB.java", "package p.var; public class FooB {}")
+            .build();
+        let open = || {
+            let project = fixture.project_dyn();
+            let context = persistent_store_context_without_automatic_gc(project.as_ref()).unwrap();
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            JavaAnalyzer::new_with_config_store_context(project, config, context, None).unwrap()
+        };
+        let library = fixture.file("p/Factory.java");
+        let project_returns = |java: &JavaAnalyzer, file: ProjectFile, text: &str| {
+            let tree = brokk_bifrost_jvm::java::declarations::parse_tree(text).unwrap();
+            let support = AnalyzerDefinitionLookup::new(java, Language::Java);
+            let session = JavaResolutionSession::unbounded(&support);
+            let scope = AnalyzerQueryScope::new(java);
+            let declarations = java.all_declarations().collect::<Vec<_>>();
+            let returned = |name: &str| {
+                let method = declarations
+                    .iter()
+                    .find(|unit| unit.is_function() && unit.identifier() == name)
+                    .unwrap_or_else(|| panic!("missing {name} in {declarations:?}"));
+                if method.source() == &file {
+                    java_return_type_of(
+                        java,
+                        scope.token(),
+                        java,
+                        &session,
+                        &file,
+                        text,
+                        tree.root_node(),
+                        &session.ranges(java, method)[0],
+                    )
+                } else {
+                    java_return_type_from_source_facts(
+                        java,
+                        scope.token(),
+                        java,
+                        &session,
+                        &library,
+                        method,
+                    )
+                }
+            };
+            assert!(matches!(
+                returned("outer"),
+                JavaReturnType::OtherTypeVariable { .. }
+            ));
+            let mut results = Vec::new();
+            for name in [
+                "spaced",
+                "concrete",
+                "annotated",
+                "direct",
+                "variable",
+                "multi",
+                "deep",
+                "wild",
+                "nestedWild",
+                "malformed",
+                "primArray",
+                "annotatedArray",
+                "varPkg",
+                "variableArray",
+                "wildArray",
+                "inferred",
+            ] {
+                let boxes = match returned(name) {
+                    JavaReturnType::GenericOwnerTypes { types, .. } => types,
+                    JavaReturnType::MethodTypeParameter {
+                        bounds,
+                        proper_bounds: true,
+                        ..
+                    } => bounds,
+                    _ => panic!("{name}: expected an owner return or a proper bound"),
+                };
+                let [boxed] = boxes.as_slice() else {
+                    panic!("{name}: {boxes:?}")
+                };
+                assert_eq!(boxed.unit.identifier(), "BoxB");
+                let JavaReceiverTypeArguments::Listed(slots) = &boxed.arguments else {
+                    panic!("{name}: expected a written argument")
+                };
+                if name == "direct" {
+                    assert_eq!(slots.as_slice(), [JavaTypeArgument::Owner(0)]);
+                    continue;
+                }
+                let [slot] = slots.as_slice() else {
+                    panic!("{name}: {slots:?}")
+                };
+                let values = java_receiver_types_of_spelling(
+                    java,
+                    scope.token(),
+                    java,
+                    &session,
+                    &file,
+                    text,
+                    tree.root_node(),
+                    slot,
+                );
+                let resolved = match values.as_slice() {
+                    [ty] => Some(ty.unit.identifier().to_owned()),
+                    [] if *slot == JavaTypeArgument::Unknown => None,
+                    _ => panic!("{name}: {slot:?} produced {values:?}"),
+                };
+                results.push((name, resolved));
+            }
+            scope.read_completion().unwrap();
+            results
+        };
+        let active = project_returns(&open(), library.clone(), source);
+        let reopened = open();
+        // Package lookup independently reads the file. Warm only that memo,
+        // then force the declaration reader through the persisted facts.
+        assert_eq!(reopened.cached_package_name(&library).as_deref(), Some("p"));
+        reopened.inner().clear_transient_file_states_for_test();
+        std::fs::remove_file(library.abs_path()).unwrap();
+        assert!(
+            reopened
+                .inner()
+                .canonical_source_read(&library, "java")
+                .unwrap()
+                .retained_primary()
+                .is_none()
+        );
+        let foreign = project_returns(&reopened, fixture.file("p/Use.java"), caller);
+        assert_eq!(foreign, active);
+        for (name, result) in foreign {
+            let expected = match name {
+                "spaced" => Some("FooB"),
+                "concrete" | "annotated" | "primArray" | "annotatedArray" | "varPkg" => {
+                    Some("Nested")
+                }
+                _ => None,
+            };
+            assert_eq!(result.as_deref(), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn foreign_source_facts_resolve_local_anonymous_return_nominal() {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file(
@@ -13134,6 +14556,7 @@ mod canonical_constructor_tests {
             tree.root_node(),
             &[JavaReceiverType::plain(owner)],
             &method,
+            JavaCallInference::Constrained,
         );
         assert!(
             projected.is_empty(),

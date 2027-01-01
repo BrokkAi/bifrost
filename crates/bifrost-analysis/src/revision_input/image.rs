@@ -718,9 +718,6 @@ fn directory_index(
     inventory: Option<&RevisionPathInventory>,
     omissions: &[WorkspaceFileOmission],
 ) -> HashMap<PathBuf, HashMap<PathBuf, DirectoryEntryKind>> {
-    use WorkspaceFileOmissionReason::{
-        DanglingSymlink, Symlink, SymlinkToDirectory, UnreadableSymlink,
-    };
     use brokk_bifrost_core::git_file::RevisionEntryMode as Mode;
 
     /// List every ancestor of `path` as a directory of its own parent. An
@@ -780,10 +777,7 @@ fn directory_index(
     // tree nodes. A readable file link is also supplied as a file; it stays a
     // link here, as a live listing reports it.
     for omission in omissions {
-        if !matches!(
-            omission.reason,
-            Symlink | SymlinkToDirectory | DanglingSymlink | UnreadableSymlink
-        ) {
+        if !omission.reason.is_symlink_entry() {
             continue;
         }
         if let Some(parent) = omission.path.parent() {
@@ -2147,6 +2141,27 @@ impl Project for RevisionImageProject {
         let entries = self.indexed_directory(parent)?;
         Ok(file.root() == self.root()
             && entries.is_some_and(|entries| entries.contains_key(file.rel_path())))
+    }
+
+    fn proves_opaque_gitlink(&self, rel_path: &Path) -> bool {
+        if rel_path.as_os_str().is_empty()
+            || !rel_path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        let parent = rel_path
+            .parent()
+            .expect("non-empty relative path has a parent");
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.directory(self.as_project(), parent));
+        self.indexed_directory(parent)
+            .ok()
+            .flatten()
+            .and_then(|entries| entries.get(rel_path))
+            .is_some_and(|kind| *kind == DirectoryEntryKind::Gitlink)
     }
 
     fn all_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
@@ -6808,6 +6823,92 @@ mod tree_project_tests {
     #[cfg(unix)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#22577: non-Git listings lost symlinks to special files in directory projections"
+    )]
+    fn directory_entries_keep_links_to_special_files_outside_git() {
+        use crate::revision_input::tree_builder::SavedDiskCapture;
+        use brokk_bifrost_core::analyzer::project::{
+            FilesystemProject, collect_workspace_files_with_omissions,
+        };
+        use brokk_bifrost_core::contained_read::ContainedRoot;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        // A socket makes an accidental read fail immediately instead of waiting for a FIFO writer.
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+        std::os::unix::fs::symlink("socket", root.join("link")).unwrap();
+
+        let live = FilesystemProject::new(&root).unwrap();
+        let held_root = Arc::new(ContainedRoot::open(&root).unwrap());
+        let held = FilesystemProject::new_with_contained_root(held_root).unwrap();
+        let listing = collect_workspace_files_with_omissions(&root).unwrap();
+        let files = FileSetProject::from_listing(
+            &root,
+            listing
+                .files
+                .iter()
+                .map(|file| file.rel_path().to_path_buf()),
+            listing.omissions,
+        );
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let capture = SavedDiskCapture::capture(&root, &db, u64::MAX).unwrap();
+        let image = RevisionImageProject::from_tree(
+            db,
+            capture.tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            capture.omissions,
+            None,
+        )
+        .unwrap();
+
+        let projects: [(&str, &dyn Project); 4] = [
+            ("live", &live),
+            ("held", &held),
+            ("files", &files),
+            ("image", &image),
+        ];
+        let link = ProjectFile::new(&root, "link");
+        let socket = ProjectFile::new(&root, "socket");
+        let links = projects.map(|(label, project)| {
+            let entries = project.directory_entries(Path::new("")).unwrap();
+            assert_ne!(
+                entries.get(&socket),
+                Some(&DirectoryEntryKind::Symlink),
+                "{label}"
+            );
+            (label, entries.get(&link).copied())
+        });
+        assert_eq!(
+            links,
+            projects.map(|(label, _)| (label, Some(DirectoryEntryKind::Symlink))),
+        );
+        for (label, project) in [("live", &live), ("held", &held)] {
+            let listing = project.all_files_with_omissions().unwrap();
+            assert!(listing.files().is_empty(), "{label}: {:?}", listing.files());
+            let reasons = listing
+                .omissions()
+                .iter()
+                .map(|row| (row.path.as_path(), row.reason))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                reasons,
+                BTreeMap::from([
+                    (socket.rel_path(), WorkspaceFileOmissionReason::NonRegular),
+                    (
+                        link.rel_path(),
+                        WorkspaceFileOmissionReason::SymlinkToNonRegular
+                    ),
+                ]),
+                "{label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#22544: ignored untracked links were listed, so live and revision entries disagreed"
     )]
     fn directory_entries_apply_git_ignore_rules_to_links_alike() {
@@ -8638,15 +8739,7 @@ mod tree_project_tests {
         // one walk, so neither can prove absence the other cannot.
         let links: BTreeSet<_> = omissions
             .iter()
-            .filter(|o| {
-                matches!(
-                    o.reason,
-                    WorkspaceFileOmissionReason::Symlink
-                        | WorkspaceFileOmissionReason::SymlinkToDirectory
-                        | WorkspaceFileOmissionReason::DanglingSymlink
-                        | WorkspaceFileOmissionReason::UnreadableSymlink
-                )
-            })
+            .filter(|o| o.reason.is_symlink_entry())
             .map(|o| (o.path.clone(), o.reason))
             .collect();
         assert_eq!(

@@ -17,6 +17,7 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::{
     BoundedResolution, ResolutionSession,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
+use brokk_bifrost_go::declarations::go_callable_syntax_arity;
 use brokk_bifrost_go::syntax::go_is_statement;
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -1359,7 +1360,7 @@ fn go_application_result_identities(
     Vec<Option<StructuredTypeIdentity>>,
 )> {
     let mut step = || go_application_proof_step(analyzer, cancellation) && support.scope_step();
-    let arity = go_callable_syntax_arity(support, function_type);
+    let arity = go_callable_syntax_arity(function_type, || support.scope_step());
     let result_types = go_result_type_nodes_with_scope(function_type, &mut step)?;
     let mut identities = Vec::with_capacity(result_types.len());
     for result_type in result_types {
@@ -4837,6 +4838,8 @@ fn go_expression_list_binding<'tree>(
     }
 }
 
+/// The first named child that is not an extra such as a comment. Every
+/// visited child is charged, so skipped comments stay inside the budget.
 fn go_first_named_child<'tree>(
     support: &dyn GoDefinitionProvider,
     node: Node<'tree>,
@@ -4844,8 +4847,16 @@ fn go_first_named_child<'tree>(
     if !support.scope_step() {
         return None;
     }
-    let child = brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child(node)?;
-    support.scope_step().then_some(child)
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if !support.scope_step() {
+            return None;
+        }
+        if !child.is_extra() {
+            return Some(child);
+        }
+    }
+    None
 }
 
 fn go_last_named_child<'tree>(
@@ -4887,6 +4898,10 @@ fn go_call_arguments<'tree>(
     for argument in arguments.named_children(&mut cursor) {
         if !support.scope_step() {
             return None;
+        }
+        // Comments are named extras, not actual arguments.
+        if argument.is_extra() {
+            continue;
         }
         count += 1;
         has_spread |= argument.kind() == "variadic_argument";
@@ -4994,7 +5009,7 @@ pub(crate) fn go_selected_receiver_argument_shape_for_call(
     let count = match arguments.possible_multi_result_call {
         Some(inner) if !arguments.has_spread => {
             match go_call_result_count(support, token, go, file, source, inner) {
-                Some(0) => return None,
+                Some(0) => return go_nested_arity_miss(support, go),
                 count => count?,
             }
         }
@@ -5110,7 +5125,7 @@ fn go_call_result_count<'tree>(
     result.or_else(|| go_nested_arity_miss(support, go))
 }
 
-fn go_nested_arity_miss(support: &dyn GoDefinitionProvider, go: &GoAnalyzer) -> Option<usize> {
+fn go_nested_arity_miss<T>(support: &dyn GoDefinitionProvider, go: &GoAnalyzer) -> Option<T> {
     // Session and cancellation stops already report through their request.
     if !support.result_shape_execution_stopped()
         && !go_request_cancellation(support, go).is_cancelled()
@@ -5136,6 +5151,13 @@ fn go_resolved_call_result_count<'tree>(
 ) -> Option<usize> {
     let function = call.child_by_field_name("function")?;
     let count = argument_count(function)?;
+    let mut callee = function;
+    while callee.kind() == "parenthesized_expression" {
+        callee = go_first_named_child(support, callee)?;
+    }
+    if callee.kind() == "func_literal" {
+        return go_func_literal_call_result_count(support, callee, count);
+    }
     let package = go_package_name(go, support, file, source, Some(root))?;
     let mut inferred_callable = false;
     let candidates = match function.kind() {
@@ -5169,13 +5191,7 @@ fn go_resolved_call_result_count<'tree>(
                     match binding {
                         GoLocalBinding::OpaqueType if count == 1 => return Some(1),
                         GoLocalBinding::Value(value) if value.kind() == "func_literal" => {
-                            if !go_callable_syntax_arity(support, value)?.accepts(count) {
-                                return None;
-                            }
-                            return go_result_type_nodes_with_scope(value, &mut || {
-                                support.scope_step()
-                            })
-                            .map(|results| results.len());
+                            return go_func_literal_call_result_count(support, value, count);
                         }
                         _ => {}
                     }
@@ -5355,73 +5371,32 @@ fn go_resolved_call_result_count<'tree>(
     if !support.scope_step() {
         return None;
     }
-    if !go_source_callable_arity(go, support, candidate, signature)?.accepts(count) {
+    if !signature.callable_arity()?.accepts(count) {
         return None;
     }
-    Some(if signature.result_type_identities().is_empty() {
-        if signature.return_type_identity().is_none() && signature.return_type_text().is_some() {
-            return None;
-        }
-        usize::from(signature.return_type_identity().is_some())
-    } else {
-        signature.result_type_identities().len()
-    })
+    Some(
+        signature
+            .result_type_identities()
+            .len()
+            .max(usize::from(signature.return_type_text().is_some())),
+    )
 }
 
-/// Source declarations may omit callable_arity, but their exact parameter AST
-/// still proves grouped, unnamed and variadic formal counts. The receiver is
-/// stored in a separate field and never consumes a bound method's actual.
-fn go_source_callable_arity(
-    analyzer: &dyn IAnalyzer,
+/// A function literal, whether bound to a local name or called where it is
+/// written, proves its formal and result counts from its own syntax. A literal
+/// with no results yields no count: it is never a valid sole argument, and the
+/// caller records the missing count as incomplete rather than abstaining.
+fn go_func_literal_call_result_count(
     support: &dyn GoDefinitionProvider,
-    target: &CodeUnit,
-    signature: &SignatureMetadata,
-) -> Option<brokk_bifrost_core::analyzer::model::CallableArity> {
-    if let Some(arity) = signature.callable_arity() {
-        return Some(arity);
-    }
-    let source = analyzer.indexed_source(target.source())?;
-    let tree = parse_go_tree(&source)?;
-    let ranges = analyzer.ranges_of(target);
-    let [range] = ranges.as_slice() else {
-        return None;
-    };
-    let callable = tree
-        .root_node()
-        .named_descendant_for_byte_range(range.start_byte, range.end_byte)?;
-    if !matches!(
-        callable.kind(),
-        "function_declaration" | "method_declaration" | "method_elem" | "func_literal"
-    ) || callable.has_error()
-    {
+    literal: Node<'_>,
+    count: usize,
+) -> Option<usize> {
+    if !go_callable_syntax_arity(literal, || support.scope_step())?.accepts(count) {
         return None;
     }
-    go_callable_syntax_arity(support, callable)
-}
-
-fn go_callable_syntax_arity(
-    support: &dyn GoDefinitionProvider,
-    callable: Node<'_>,
-) -> Option<brokk_bifrost_core::analyzer::model::CallableArity> {
-    use brokk_bifrost_core::analyzer::model::CallableArity;
-    if callable.has_error() || callable.is_missing() {
-        return None;
-    }
-    let parameters = callable.child_by_field_name("parameters")?;
-    let mut total = 0;
-    let mut repeated = false;
-    for parameter in brokk_bifrost_go::declarations::go_parameter_syntax(parameters) {
-        if !support.scope_step() || repeated {
-            return None;
-        }
-        total += parameter.name_nodes.len().max(1);
-        repeated = parameter.variadic;
-    }
-    Some(CallableArity::new(
-        total - usize::from(repeated),
-        total,
-        repeated,
-    ))
+    go_result_type_nodes_with_scope(literal, &mut || support.scope_step())
+        .map(|results| results.len())
+        .filter(|results| *results != 0)
 }
 
 /// A resolved source name is not an applicable callee when its proven actual
@@ -5475,7 +5450,7 @@ pub(crate) fn go_source_call_arity_rejection(
     let [signature] = signatures.as_slice() else {
         return None;
     };
-    let arity = go_source_callable_arity(query.analyzer, &support, target, signature)?;
+    let arity = signature.callable_arity()?;
     if arity.accepts(count) {
         return None;
     }
@@ -6364,6 +6339,9 @@ mod bounded_tests {
                         std::sync::Arc::default(),
                     ),
                 )
+            }
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                true
             }
             fn analyzable_files(
                 &self,
@@ -12469,10 +12447,10 @@ func NewWorker() Worker { return Worker{} }
         #[test]
         fn nested_generic_miss_records_one_gap_but_budget_miss_does_not() {
             let source = "package main\nimport external \"example.com/external\"\nfunc use() { outer(external.Generic()) }\n";
-            let fixture = AnalyzerFixture::new_for_language(
-                Language::Go,
-                &[("go.mod", "module example.com/app\n"), ("main.go", source)],
-            );
+            let fixture = AnalyzerFixture::new(&[
+                ("go.mod", "module example.com/app\n"),
+                ("main.go", source),
+            ]);
             activate_native_authority(&fixture);
             prepare_fixture(&fixture);
             let file = ProjectFile::new(fixture.project_root(), "main.go");

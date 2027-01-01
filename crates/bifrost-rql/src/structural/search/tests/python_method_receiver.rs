@@ -131,6 +131,56 @@ fn callable_signature_prepares_python_resolution_on_cold_workspace() {
     ));
 }
 
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#23259: each method derived its class's hierarchy and body callees again, so 38 small files outlasted a 60 s rule deadline"
+)]
+fn methods_of_a_class_share_its_receiver_evidence() {
+    use crate::analyzer::usages::get_definition::{
+        reset_value_context_test_counts, value_context_test_counts,
+    };
+    use std::fmt::Write as _;
+
+    let mut source = String::from("class Factory:\n    def helper(value):\n        return value\n");
+    for index in 0..12 {
+        writeln!(
+            source,
+            "    @helper\n    def method_{index}(self):\n        return self"
+        )
+        .expect("write to a String");
+    }
+    let (_project, workspace) = inline_project::python_workspace(&[("main.py", &source)]);
+    let query =
+        CodeQuery::from_source("(callable-signature (enclosing-decl (language python (method))))")
+            .expect("callable-signature query");
+    reset_value_context_test_counts();
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+    );
+    let used = result
+        .results
+        .iter()
+        .filter_map(|item| match &item.value {
+            CodeQueryResultValue::CallableSignature { value } => value.python_used_in_class_body,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(used.len(), 13, "{}", result.render_text());
+    assert_eq!(
+        used.iter().filter(|used| **used).count(),
+        1,
+        "only the helper is called by the class body: {}",
+        result.render_text()
+    );
+    assert_eq!(
+        value_context_test_counts().1,
+        12,
+        "each decorator is resolved once for the class, not once per method"
+    );
+}
+
 fn assert_python_receiver_evidence(workspace: &WorkspaceAnalyzer) {
     let source = PYTHON_RECEIVER_SOURCE;
     let query =

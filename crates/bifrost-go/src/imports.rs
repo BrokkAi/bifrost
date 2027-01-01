@@ -1424,7 +1424,7 @@ mod tests {
         );
 
         let current =
-            brokk_bifrost_core::analyzer::project::TestProject::new(repo.path(), Language::Go);
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(repo.path()).unwrap();
         let current_index = TestIndex {
             project: &current,
             files: vec![source.clone(), target.clone()],

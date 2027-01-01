@@ -6164,6 +6164,76 @@ fn rust_supertrait_callable_trace_records_each_owner_hop() {
 }
 
 #[test]
+#[hardwon(
+    "#21177: the same generated-surface cause was emitted twice as GeneratedItemSurface records per lookup"
+)]
+fn generated_surface_keeps_only_uncovered_short_messages() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod other { pub fn target() {} } mod caller { use crate::other::*; use ext::generate_items; #[generate_items] pub struct Marker; pub fn run() { target(); } }",
+        ),
+    ];
+    let lookup = definition_in_workspace(&files, "src/lib.rs", "target();", "target");
+    assert_eq!(
+        lookup.diagnostics[0].kind, "incomplete_binding",
+        "{lookup:#?}"
+    );
+    let generated = lookup
+        .diagnostics
+        .iter()
+        .filter(|item| item.kind == "GeneratedItemSurface")
+        .collect::<Vec<_>>();
+    assert_eq!(generated.len(), 1, "{lookup:#?}");
+    assert!(
+        generated[0]
+            .message
+            .contains("\"gap_kind\":\"GeneratedItemSurface\""),
+        "{lookup:#?}"
+    );
+
+    let covered = SemanticId::local(1, 1);
+    let uncovered = SemanticId::local(1, 2);
+    let collision = SemanticId::local(1, 3);
+    let gaps = [covered, uncovered, collision].into();
+    let emitted = [covered, collision].into();
+    let record = |kind: &str, message: &str| DefinitionLookupDiagnostic {
+        claim: None,
+        kind: kind.into(),
+        message: message.into(),
+    };
+    let surface = |message: &str| record("GeneratedItemSurface", message);
+    let mut diagnostics = vec![
+        record("incomplete_binding", "summary"),
+        surface(&generated_surface_message("covered")),
+        surface(&generated_surface_message("shared")),
+        record("UnresolvedConsultedImport", "unresolved"),
+        surface("first frontier"),
+        surface("second frontier"),
+    ];
+    remove_covered_surface_messages(&mut diagnostics, &gaps, &emitted, |id| {
+        if *id == covered { "covered" } else { "shared" }.into()
+    });
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|item| item.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "summary",
+            &generated_surface_message("shared"),
+            "unresolved",
+            "first frontier",
+            "second frontier"
+        ]
+    );
+}
+
+#[test]
 #[hardwon("#5205: unexpanded attribute macros made existing bindings incomplete")]
 fn generated_surfaces_preserve_existing_names_and_keep_absence_and_members_open() {
     // An enum variant is an authored binding even though its owner row calls
@@ -8101,6 +8171,196 @@ fn unprojected_definition_records_foreign_selected_files() {
             ledger.keys()
         );
     }
+}
+
+/// The extern-prelude premise covers every selected build of the crate, warm and
+/// fresh: another workspace's `--extern` refuses the primitive certificate and
+/// the standard derives only when that workspace may build the crate.
+#[test]
+#[hardwon("#14969: a dependent workspace's --extern left its path dependency's premise closed")]
+fn primitive_universe_refuses_a_dependent_workspace_extern() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::analyzer::model::ProjectFile;
+    use std::collections::BTreeSet;
+    const SOURCE: &str = "fn sink(_: &str) {}\npub fn query(sql: &str) { sink(sql); }\n";
+    const EXTERN: &str = "[build]\nrustflags = ['--extern', 'str=missing.rlib']\n";
+    const MALFORMED: &str = "[build\nrustflags = 1\n";
+    fn verdict(
+        workspace: &WorkspaceAnalyzer,
+        project: &BuiltInlineTestProject,
+    ) -> (&'static str, bool, bool) {
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
+            workspace.analyzer(),
+        )
+        .unwrap();
+        let cancellation = CancellationToken::default();
+        let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
+            operation,
+        ) = factory.open_for_test(&cancellation).unwrap()
+        else {
+            panic!("selected operation")
+        };
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let file = project.file("b/src/lib.rs");
+        let tree = rust_tree(SOURCE);
+        let site = reference_site(SOURCE, "str");
+        let query = crate::analyzer::rust::test_support::bounded_receiver_query(
+            analyzer,
+            &file,
+            SOURCE,
+            Some(&tree),
+            &site,
+            ReceiverAnalysisBudget::default(),
+            None,
+        );
+        let primitive = match primitive_universe_reason(&query, &*operation, &cancellation) {
+            Ok(_) => "certified",
+            Err(PrimitiveUniverseRefusal::ExternPrelude) => "ExternPrelude",
+            Err(PrimitiveUniverseRefusal::Membership) => "Membership",
+            Err(other) => panic!("unexpected refusal {other:?}"),
+        };
+        let feature = brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Atom(
+            "feature=\"extra\"".into(),
+        );
+        let imports = crate::analyzer::rust::std_types::selected_cfg_activations(
+            analyzer,
+            &file,
+            &[feature],
+            &cancellation,
+        );
+        let oid = operation
+            .mount_table()
+            .blob_oid_for_path("rust", "b/src/lib.rs")
+            .unwrap()
+            .unwrap();
+        let derives = crate::analyzer::rust::external_calls::builtin_derive_context(
+            analyzer,
+            &*operation,
+            &file,
+            oid,
+            Some(&cancellation),
+        );
+        (primitive, imports.extern_prelude_open, derives)
+    }
+    // Larger than the configuration read limit, so its dependencies are unknown.
+    let unread = format!("b = {{ path = '../b' }}\n#{}", "x".repeat(4 << 20));
+    let mut observed = Vec::new();
+    // Escaping workspace dependencies fail reaching roots, so
+    // `builtin_derive_context` refuses even before `.cargo/config.toml` is
+    // written (#23058).
+    for (label, manifests, config, contents, before_expected, expected) in [
+        (
+            "direct dependent",
+            &[("a", "b = { path = '../b' }")][..],
+            "a",
+            EXTERN,
+            ("certified", false, true),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "transitive dependent",
+            &[
+                ("a", "m = { path = '../m' }"),
+                ("m", "b = { path = '../b' }"),
+            ][..],
+            "a",
+            EXTERN,
+            ("certified", false, true),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "dependent with an escaping dependency",
+            &[("a", "b = { path = '../b' }\nz = { path = '../../z' }")][..],
+            "a",
+            EXTERN,
+            ("certified", false, false),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "unrelated failing workspace beside the dependent",
+            &[
+                ("a", "b = { path = '../b' }"),
+                ("d", "z = { path = '../../z' }"),
+            ][..],
+            "a",
+            EXTERN,
+            ("certified", false, false),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "malformed dependent",
+            &[("a", "b = { path = '../b' }")][..],
+            "a",
+            MALFORMED,
+            ("certified", false, true),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "unrelated",
+            &[("d", "")][..],
+            "d",
+            EXTERN,
+            ("certified", false, true),
+            ("certified", false, true),
+        ),
+        (
+            "malformed unrelated",
+            &[("d", "")][..],
+            "d",
+            MALFORMED,
+            ("certified", false, true),
+            ("ExternPrelude", true, false),
+        ),
+        (
+            "dependent with an unread manifest",
+            &[("a", unread.as_str())][..],
+            "a",
+            EXTERN,
+            ("Membership", true, false),
+            ("Membership", true, false),
+        ),
+    ] {
+        let mut project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("b/src/lib.rs", SOURCE);
+        for (name, dependencies) in manifests {
+            project = project
+                .file(
+                    format!("{name}/Cargo.toml"),
+                    format!(
+                        "[package]\nname='{name}'\nversion='0.1.0'\n[dependencies]\n{dependencies}\n"
+                    ),
+                )
+                .file(format!("{name}/src/lib.rs"), "");
+        }
+        let project = project.build();
+        let warm = project.certified_workspace_analyzer(Default::default());
+        let before = verdict(&warm, &project);
+        let file = ProjectFile::new(
+            project.root().to_path_buf(),
+            format!("{config}/.cargo/config.toml"),
+        );
+        file.write(contents).unwrap();
+        let warm = warm.update(&BTreeSet::from([file]));
+        let fresh = project.certified_workspace_analyzer(Default::default());
+        observed.push((
+            label,
+            (before, verdict(&warm, &project), verdict(&fresh, &project)),
+            (before_expected, expected, expected),
+        ));
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, actual, expected)| actual == expected),
+        "(label, (before, warm, fresh), expected): {observed:#?}"
+    );
 }
 
 #[test]

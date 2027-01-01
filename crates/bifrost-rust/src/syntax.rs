@@ -152,6 +152,30 @@ pub(crate) fn attribute_payload(node: Node<'_>) -> Option<Node<'_>> {
         .or_else(|| node.child_by_field_name("expression"))
 }
 
+/// Read an expression through inert attributes only. Each wrapper layer is
+/// checked on its own; the first wrapper whose configuration or expansion could
+/// change the expression is kept as an unknown operand.
+pub fn inert_expression_payload<'tree>(node: Node<'tree>, source: &str) -> Node<'tree> {
+    let mut current = node;
+    while current.kind() == "expression_with_attribute" {
+        let inert = !current.has_error()
+            && !crate::rust_attributes_have_cfg(outer_attributes(current), source)
+            && crate::rust_effective_attributes(outer_attributes(current), source).is_some_and(
+                |attrs| {
+                    !attrs.is_empty()
+                        && attrs
+                            .iter()
+                            .all(|attr| crate::rust_effective_attribute_is_inert(attr, source))
+                },
+            );
+        let Some(payload) = attribute_payload(current).filter(|_| inert) else {
+            return current;
+        };
+        current = payload;
+    }
+    current
+}
+
 /// A const value has no identity when its declared type is built only from
 /// primitive scalars and shared `str` references, through arrays and tuples:
 /// such a value holds no reference to a place, no function and no interior

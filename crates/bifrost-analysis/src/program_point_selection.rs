@@ -839,6 +839,46 @@ fn materialize_point_artifact(
     Ok(artifact)
 }
 
+// A field access can name a load or a store. Check the executable point
+// before deciding uniqueness, both for selection and for retry suggestions.
+fn point_admits_role(
+    point: &ProgramPointHandle,
+    role: &SiteRole,
+    cancellation: &CancellationToken,
+) -> Result<bool, PointSelectionRefusal> {
+    if !matches!(
+        role,
+        SiteRole::FieldRead { .. } | SiteRole::FieldWrite { .. }
+    ) {
+        return Ok(true);
+    }
+    let point = point
+        .procedure()
+        .semantics()
+        .point(point.id())
+        .expect("an attested source point exists");
+    for event in &point.events {
+        if cancellation.is_cancelled() {
+            return Err(PointSelectionRefusal::ProcedureUnavailable(
+                NotAnalyzedCause::Cancelled,
+            ));
+        }
+        if matches!(
+            (role, &event.effect),
+            (
+                SiteRole::FieldRead { .. },
+                SemanticEffect::MemoryLoad { .. }
+            ) | (
+                SiteRole::FieldWrite { .. },
+                SemanticEffect::MemoryStore { .. }
+            )
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn resolve_candidates_to_points(
     facts: &FileFacts,
     bodies: &mut ExecutableBodies<'_>,
@@ -867,7 +907,9 @@ fn resolve_candidates_to_points(
                     let point = procedure
                         .point_handle(id)
                         .expect("a procedure owns its points");
-                    mapped.push((node_id, point));
+                    if point_admits_role(&point, role, cancellation)? {
+                        mapped.push((node_id, point));
+                    }
                 }
             }
         }
@@ -1117,16 +1159,14 @@ fn point_candidates_from_facts(
             let (idx, _) = chars.next().expect("peeked char");
             column = idx + 2;
         }
-        let mut mapped: Vec<(u32, &ProgramPointHandle)> = ids
-            .iter()
-            .flat_map(|id| {
-                mapped_by_node
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .map(move |point| (*id, point))
-            })
-            .collect();
+        let mut mapped = Vec::new();
+        for id in &ids {
+            for point in mapped_by_node.get(id).into_iter().flatten() {
+                if point_admits_role(point, role, cancellation)? {
+                    mapped.push((*id, point));
+                }
+            }
+        }
         if mapped.is_empty()
             && let [only] = ids.as_slice()
             && let Some(call) = method_call_of_callee_expression(facts, *only)

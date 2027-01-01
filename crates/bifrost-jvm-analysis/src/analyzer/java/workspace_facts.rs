@@ -267,11 +267,14 @@ mod tests {
                 None,
                 false,
             ),
+            // #23673: the record header is in the record's member scope (JLS
+            // 6.3), so the implicit `java.lang.Record`, like the enum's
+            // `java.lang.Enum`, may declare `Helper`.
             (
                 "record_header/Use.java",
                 "package record_header; import source.Helper; record Use(Helper value) {}",
                 Some("source:source.Helper"),
-                false,
+                true,
             ),
             (
                 "source/Use.java",

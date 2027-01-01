@@ -8,6 +8,7 @@ use brokk_bifrost_analysis::analyzer::correspondence::declarations::DeclarationC
 use brokk_bifrost_analysis::analyzer::correspondence::declarations::selected_indexed_source;
 
 use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+use brokk_bifrost_analysis::analyzer::multi_analyzer::{MultiAnalyzer, resolve_analyzer};
 
 use brokk_bifrost_analysis::analyzer::correspondence::CorrespondenceLimits;
 
@@ -117,6 +118,7 @@ pub use brokk_bifrost_analysis::revision_input::{
     RevisionExport, RevisionSubtree, RevisionWorkspace, changed_buffer_ranges, export_revision,
     resolve_revision_subtree, worktree_paths_match_head, worktree_tracked_content_is_tree,
 };
+use brokk_bifrost_core::analyzer::store_error::StoreError;
 use git2::{
     Delta, DiffFormat, DiffOptions, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult,
 };
@@ -1474,6 +1476,52 @@ pub(crate) fn analyze_prepared_symbol_changes(
     prepared: &PreparedDiff,
     include_tests: bool,
 ) -> Result<PreparedSymbolChanges, String> {
+    let (base_image, target_image, changed_paths) = materialize_symbol_images(prepared)?;
+    analyze_prepared_symbol_changes_from_images(
+        prepared,
+        include_tests,
+        base_image,
+        target_image,
+        changed_paths,
+    )
+}
+
+/// Worktree graph tools still need the patch inventory after cancellation.
+/// If the shared build stopped, pair the same bounded images privately under
+/// the original token. Never retry a whole revision or wait for the lock again.
+pub(crate) fn analyze_graph_symbol_changes(
+    prepared: &PreparedDiff,
+    include_tests: bool,
+) -> Result<PreparedSymbolChanges, String> {
+    if prepared.target != Snapshot::Worktree {
+        return analyze_prepared_symbol_changes(prepared, include_tests);
+    }
+    let (base_image, target_image, changed_paths) = materialize_symbol_images(prepared)?;
+    let base_analyzer = build_symbol_base(prepared, &base_image, prepared.shared_cache())
+        .or_else(|error| {
+            if error.is_cancelled()
+                && prepared.cancellation.is_cancelled()
+                && prepared.shared_cache().is_some()
+            {
+                build_symbol_base(prepared, &base_image, None)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    pair_with_symbol_base(
+        prepared,
+        include_tests,
+        base_image,
+        target_image,
+        changed_paths,
+        base_analyzer,
+    )
+}
+
+fn materialize_symbol_images(
+    prepared: &PreparedDiff,
+) -> Result<(RevisionImage, RevisionImage, Vec<String>), String> {
     let (changed_paths, base_paths, target_paths) = symbol_change_paths(prepared);
     let base_repository = prepared.repository_for(prepared.base);
     let target_repository = prepared.repository_for(prepared.target);
@@ -1495,13 +1543,7 @@ pub(crate) fn analyze_prepared_symbol_changes(
             &target_repository.alternate_object_dirs,
         )?
     };
-    analyze_prepared_symbol_changes_from_images(
-        prepared,
-        include_tests,
-        base_image,
-        target_image,
-        changed_paths,
-    )
+    Ok((base_image, target_image, changed_paths))
 }
 
 /// What the persisted Rust listing certificate and the resolver say about the
@@ -1895,21 +1937,44 @@ fn analyze_prepared_symbol_changes_from_images(
     target_image: RevisionImage,
     changed_paths: Vec<String>,
 ) -> Result<PreparedSymbolChanges, String> {
-    // Each build publishes its side as the request's phase: the cross-process
-    // build-lock wait happens beneath it, and a budget that expires there
-    // should say which endpoint it was on (issue #3170).
-    let base_analyzer = {
-        let _scope = profiling::scope("diff_symbols.build_base_analyzer");
-        let _phase = prepared
-            .cancellation
-            .enter_phase("building the base revision analyzer");
-        build_symbol_revision_analyzer_with_budget(
-            &base_image,
-            prepared.shared_cache(),
-            &prepared.retention_budget,
-            &prepared.cancellation,
-        )?
-    };
+    let base_analyzer = build_symbol_base(prepared, &base_image, prepared.shared_cache())
+        .map_err(|error| error.to_string())?;
+    pair_with_symbol_base(
+        prepared,
+        include_tests,
+        base_image,
+        target_image,
+        changed_paths,
+        base_analyzer,
+    )
+}
+
+fn build_symbol_base(
+    prepared: &PreparedDiff,
+    image: &RevisionImage,
+    cache: Option<&SharedAnalyzerCache>,
+) -> Result<RevisionAnalyzer, StoreError> {
+    // Name the endpoint above the lock wait for budget diagnostics (#3170).
+    let _scope = profiling::scope("diff_symbols.build_base_analyzer");
+    let _phase = prepared
+        .cancellation
+        .enter_phase("building the base revision analyzer");
+    build_symbol_revision_analyzer_with_budget(
+        image,
+        cache,
+        &prepared.retention_budget,
+        &prepared.cancellation,
+    )
+}
+
+fn pair_with_symbol_base(
+    prepared: &PreparedDiff,
+    include_tests: bool,
+    base_image: RevisionImage,
+    target_image: RevisionImage,
+    changed_paths: Vec<String>,
+    base_analyzer: RevisionAnalyzer,
+) -> Result<PreparedSymbolChanges, String> {
     let target_analyzer = {
         let _scope = profiling::scope("diff_symbols.build_target_analyzer");
         let _phase = prepared
@@ -1920,7 +1985,8 @@ fn analyze_prepared_symbol_changes_from_images(
             prepared.shared_cache(),
             &prepared.retention_budget,
             &prepared.cancellation,
-        )?
+        )
+        .map_err(|error| error.to_string())?
     };
 
     // Keep each endpoint's request frame independent of the other's failures.
@@ -3302,7 +3368,7 @@ pub(crate) enum RevisionImage {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RevisionImageBuildError {
     SymbolOnlyWorktreeCannotResolve,
-    Analyzer(String),
+    Analyzer(StoreError),
 }
 
 impl std::fmt::Display for RevisionImageBuildError {
@@ -3310,7 +3376,7 @@ impl std::fmt::Display for RevisionImageBuildError {
         match self {
             Self::SymbolOnlyWorktreeCannotResolve => formatter
                 .write_str("symbol-only worktree images cannot resolve calls or file dependencies"),
-            Self::Analyzer(error) => formatter.write_str(error),
+            Self::Analyzer(error) => error.fmt(formatter),
         }
     }
 }
@@ -4108,7 +4174,10 @@ fn worktree_symbol_files_in_root(
             };
             // Filter by manifest name before probing metadata so directories
             // with tens of thousands of unrelated siblings do not stat them.
-            if !symbol_identity_file(Path::new(name)) {
+            if !(symbol_identity_file(Path::new(name))
+                || name == "modules.txt"
+                    && brokk_bifrost_go::packages::go_vendor_root(&current.join(name)).is_some())
+            {
                 continue;
             }
             let relative = current.join(name);
@@ -5063,9 +5132,7 @@ fn build_revision_analyzer_with_budget(
 ) -> Result<RevisionAnalyzer, RevisionImageBuildError> {
     image.require_dependency_resolution()?;
     RevisionAnalyzer::build_with_budget(image, cache, None, budget, cancellation).map_err(|error| {
-        RevisionImageBuildError::Analyzer(format!(
-            "Failed to build diff endpoint analyzer: {error}"
-        ))
+        RevisionImageBuildError::Analyzer(error.context("Failed to build diff endpoint analyzer"))
     })
 }
 
@@ -5074,9 +5141,9 @@ fn build_symbol_revision_analyzer_with_budget(
     cache: Option<&SharedAnalyzerCache>,
     budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     cancellation: &CancellationToken,
-) -> Result<RevisionAnalyzer, String> {
+) -> Result<RevisionAnalyzer, StoreError> {
     RevisionAnalyzer::build_with_budget(image, cache, None, budget, cancellation)
-        .map_err(|error| format!("Failed to build diff symbol analyzer: {error}"))
+        .map_err(|error| error.context("Failed to build diff symbol analyzer"))
 }
 
 /// Build the file-dependency view of one revision image, restricted to the
@@ -5094,9 +5161,9 @@ pub(crate) fn build_file_dependency_analyzer(
     image.require_dependency_resolution()?;
     RevisionAnalyzer::build_with_budget(image, cache, Some(languages), budget, cancellation)
         .map_err(|error| {
-            RevisionImageBuildError::Analyzer(format!(
-                "Failed to build file-dependency analyzer: {error}"
-            ))
+            RevisionImageBuildError::Analyzer(
+                error.context("Failed to build file-dependency analyzer"),
+            )
         })
 }
 
@@ -5112,6 +5179,8 @@ fn light_symbol_language(language: Language) -> bool {
 }
 
 struct OmitEndpoint {
+    denied_packages: BTreeSet<String>,
+    shadowed: Vec<SymbolSnapshot>,
     incomplete: Vec<crate::result_incomplete::ToolResultIncomplete>,
     symbols: BTreeMap<SymbolKey, SymbolSnapshot>,
     imports: BTreeMap<String, BTreeSet<String>>,
@@ -5141,6 +5210,29 @@ fn omit_endpoint(
     let mut pending_symbols: Vec<(CodeUnit, SymbolSnapshot)> = Vec::new();
     let mut imports = BTreeMap::new();
     let mut fallback = BTreeSet::new();
+    let mut denied_packages = BTreeSet::new();
+    let mut go_modules = brokk_bifrost_go::packages::GoModuleObservationBatch::default();
+    let worktree = std::cell::OnceCell::new();
+    // The symbol-only worktree lists regular files only. A filtered link,
+    // directory or failed listing cannot prove the absence of a nearer module.
+    // Check only the metadata paths reached by the Go module walk.
+    let admits_go_metadata = |path: &Path| {
+        use brokk_bifrost_core::contained_read::ChildComponentProbe;
+        let Ok(held) = worktree.get_or_init(|| ContainedRoot::open(image.root())) else {
+            return false;
+        };
+        let Ok(parent) = held.open_sub_dir(path.parent().expect("Go metadata path")) else {
+            return false;
+        };
+        match parent.probe_child_component(path.file_name().expect("Go metadata name")) {
+            ChildComponentProbe::Absent => project.path_kind(path) == WorkspacePathKind::Absent,
+            ChildComponentProbe::NonDirectory {
+                is_symlink: false,
+                is_regular: true,
+            } => project.path_kind(path) == WorkspacePathKind::File,
+            _ => false,
+        }
+    };
     for path in image.files() {
         ensure_omit_not_cancelled(cancellation)?;
         let language = path_language(path);
@@ -5197,7 +5289,22 @@ fn omit_endpoint(
                 continue;
             },
         };
-        if !adapter.package_identity_available(&file) {
+        let placement = match (image, language) {
+            (RevisionImage::SymbolOnlyWorktree { .. }, Language::Go) => {
+                Some(go_modules.capture_with_policy(
+                    project.as_ref(),
+                    &file,
+                    |_| None,
+                    admits_go_metadata,
+                ))
+            }
+            _ => None,
+        };
+        if !placement.as_ref().map_or_else(
+            || adapter.package_identity_available(&file),
+            |observed| observed.identity_available(),
+        ) {
+            denied_packages.insert(brokk_bifrost_core::path_utils::rel_path_string(&file));
             incomplete.push(unavailable("source package identity unavailable"));
             continue;
         }
@@ -5214,7 +5321,21 @@ fn omit_endpoint(
                 "diff_omit.projection_source_bytes",
                 source.len() as u64
             );
-            adapter.parse_declaration_projection(&file, &source, &tree)
+            if let Some(observed) = placement {
+                // Reuse the admitted answer. A second walk could observe a
+                // different worktree between admission and projection.
+                use brokk_bifrost_go::declarations::{
+                    determine_go_package_name, parse_go_file_with_package_name,
+                };
+                let declared = determine_go_package_name(tree.root_node(), &source);
+                let name = observed
+                    .package_name(&file, &declared)
+                    .expect("admitted identity");
+                parse_go_file_with_package_name(&file, &source, &tree, declared, name)
+                    .into_declaration_projection()
+            } else {
+                adapter.parse_declaration_projection(&file, &source, &tree)
+            }
         };
         for unit in parsed.declarations() {
             if unit.is_synthetic() {
@@ -5303,8 +5424,11 @@ fn omit_endpoint(
     // overloaded declarations can share one snapshot key; the final unit in
     // that order must win just as it does in `symbol_snapshot_map`.
     pending_symbols.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut shadowed = Vec::new();
     for (_, snapshot) in pending_symbols {
-        symbols.insert(snapshot.key.clone(), snapshot);
+        if let Some(previous) = symbols.insert(snapshot.key.clone(), snapshot) {
+            shadowed.push(previous);
+        }
     }
     if !fallback.is_empty() {
         // The ephemeral store avoids a background workspace build lock while
@@ -5338,6 +5462,8 @@ fn omit_endpoint(
     }
     ensure_omit_not_cancelled(cancellation)?;
     Ok(OmitEndpoint {
+        denied_packages,
+        shadowed,
         symbols,
         imports,
         incomplete,
@@ -5370,7 +5496,7 @@ fn analyze_prepared_omit(
         &target_paths,
         &target_repository.alternate_object_dirs,
     )?;
-    let before = {
+    let mut before = {
         let _phase = prepared.cancellation.enter_phase(format!(
             "parsing declarations for the base endpoint {}",
             prepared.base.label()
@@ -5382,7 +5508,7 @@ fn analyze_prepared_omit(
             &prepared.retention_budget,
         )?
     };
-    let after = {
+    let mut after = {
         let _phase = prepared.cancellation.enter_phase(format!(
             "parsing declarations for the target endpoint {}",
             prepared.target.label()
@@ -5395,9 +5521,38 @@ fn analyze_prepared_omit(
         )?
     };
     ensure_omit_not_cancelled(&prepared.cancellation)?;
+    // A denied package is not a deletion or addition. Withhold both sides
+    // of the affected file change, including its import delta.
+    let mut denied = before.denied_packages;
+    denied.extend(after.denied_packages);
+    if !denied.is_empty() {
+        for change in &prepared.file_changes {
+            if change.status == "renamed"
+                && let (Some(old), Some(new)) = (&change.old_path, &change.path)
+                && (denied.contains(old) || denied.contains(new))
+            {
+                denied.insert(old.clone());
+                denied.insert(new.clone());
+            }
+        }
+        for (symbols, shadowed) in [
+            (&mut before.symbols, before.shadowed),
+            (&mut after.symbols, after.shadowed),
+        ] {
+            symbols.retain(|_, snapshot| !denied.contains(&snapshot.symbol.path));
+            // Platform-specific Go files may declare the same name. If the
+            // winner is denied, keep the last eligible unit in CodeUnit order.
+            for snapshot in shadowed.into_iter().rev() {
+                if !denied.contains(&snapshot.symbol.path) {
+                    symbols.entry(snapshot.key.clone()).or_insert(snapshot);
+                }
+            }
+        }
+    }
     let symbols = pair_symbol_snapshots(prepared, &before.symbols, &after.symbols);
     let imports = changed_paths
         .into_iter()
+        .filter(|path| !denied.contains(path))
         .filter_map(|path| {
             let old = before.imports.get(&path).cloned().unwrap_or_default();
             let new = after.imports.get(&path).cloned().unwrap_or_default();
@@ -5450,6 +5605,57 @@ fn symbol_snapshot_map_with_cancellation(
     )
 }
 
+/// The declarations of every source file in the endpoint's image.
+///
+/// A diff endpoint can hold only the files its diff needs. Asking for exactly
+/// those files keeps the sources the image left out on purpose from making the
+/// answer incomplete, while a listed file that cannot be read is still reported
+/// by path (#23815).
+fn image_declarations(analyzer: &dyn IAnalyzer) -> Vec<CodeUnit> {
+    let project = analyzer.project();
+    let files: Vec<ProjectFile> = match project.all_files() {
+        Ok(files) => files
+            .into_iter()
+            .filter(|file| project.admits_source_path(file.rel_path()))
+            .collect(),
+        Err(error) => {
+            analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                format!("the diff endpoint's files could not be listed: {error}").into(),
+            ));
+            return Vec::new();
+        }
+    };
+    // A read of the combined analyzer fails as a whole when one language's
+    // configuration cannot be read. Each language is asked on its own, and reads
+    // only the files it owns, so the others keep their declarations.
+    let languages: Vec<&dyn IAnalyzer> = match resolve_analyzer::<MultiAnalyzer>(analyzer) {
+        Some(multi) => multi
+            .delegates()
+            .values()
+            .map(|delegate| delegate.analyzer())
+            .collect(),
+        None => vec![analyzer],
+    };
+    let mut units = Vec::new();
+    for language in languages {
+        match language
+            .declarations_for_files_answer(&files)
+            .into_inventory_result()
+        {
+            Ok(inventory) => {
+                for file in &inventory.refused {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        format!("source admission refused for `{}`", file.path().display()).into(),
+                    ));
+                }
+                units.extend(inventory.units);
+            }
+            Err(reason) => analyzer.record_query_incomplete(reason),
+        }
+    }
+    units
+}
+
 fn symbol_snapshot_map_once(
     analyzer: &dyn IAnalyzer,
     include_tests: bool,
@@ -5463,7 +5669,7 @@ fn symbol_snapshot_map_once(
     // indexed from; an unavailable file is cached as such, so every declaration
     // in it lacks a signature and the cause is recorded once per file.
     let mut file_text: HashMap<ProjectFile, Option<Arc<str>>> = HashMap::new();
-    for unit in analyzer.all_declarations() {
+    for unit in image_declarations(analyzer) {
         if unit.is_synthetic() {
             continue;
         }
@@ -6205,16 +6411,17 @@ fn ensure_unambiguous_attribution_among(
             ids.insert(unit.declaration_id());
         }
     }
-    if let Some(error) = query.store_error() {
+    let failure = if let Some(error) = query.store_error() {
+        Some(graph_reason("query_failed", error.to_string()))
+    } else {
+        query
+            .read_completion()
+            .err()
+            .map(|gap| graph_reason("read_incomplete", format!("{gap:?}")))
+    };
+    if let Some(reason) = failure {
         graph.complete = false;
-        graph.incomplete_reasons.push(UsageGraphIncompleteReason {
-            refused_ecosystem: None,
-            discovery_error: None,
-            path: None,
-            module_path: None,
-            code: "query_failed".into(),
-            message: error.to_string(),
-        });
+        graph.incomplete_reasons.push(reason);
         // The declarations read may not hold every group's members, so no
         // edge's attribution is known to be unique.
         graph.edges.clear();
@@ -8026,6 +8233,193 @@ mod tests {
             .err()
             .expect("a cancelled diff must not return a partial result");
         assert!(error.contains("cancelled"), "{error}");
+    }
+
+    fn go_omit_worktree(root: &Path) -> DiffAnalysisResult {
+        analyze_diff_at_root(
+            root,
+            AnalyzeDiffParams {
+                base: Some("HEAD".into()),
+                target: None,
+                include_tests: true,
+                call_edges: crate::diff_analysis::DiffCallEdges::Omit,
+            },
+            &DiffAnalysisOptions::default(),
+            &CancellationToken::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap()
+    }
+
+    fn assert_go_identity_denied(diff: &DiffAnalysisResult, file_name: &str) {
+        assert!(
+            diff.incomplete.iter().any(|gap| {
+                gap.reason
+                    == crate::result_incomplete::ToolResultIncompleteReason::StructureUnavailable
+                    && gap.detail.as_deref().is_some_and(|detail| {
+                        detail.contains(file_name)
+                            && detail.contains("source package identity unavailable")
+                    })
+            }),
+            "{diff:#?}"
+        );
+        let symbols = &diff.patch_symbols;
+        assert!(symbols.introduced.is_empty(), "{diff:#?}");
+        assert!(symbols.deleted.is_empty(), "{diff:#?}");
+        assert!(symbols.moved.is_empty(), "{diff:#?}");
+        assert!(symbols.signature_changes.is_empty(), "{diff:#?}");
+        assert!(diff.import_changes.is_empty(), "{diff:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17983: an unobservable nearer go.mod let an outer module qualify worktree declarations"
+    )]
+    fn go_omit_worktree_requires_proven_manifest_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::write(root.join("go.mod"), "module example.test/outer\n").unwrap();
+        fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        fs::create_dir_all(root.join("vendor/foo/pkg")).unwrap();
+        fs::write(root.join("vendor/modules.txt"), "# foo v1.0.0\nfoo/pkg\n").unwrap();
+        let write_sources = |value| {
+            fs::write(
+                root.join("pkg/sub/edit.go"),
+                format!("package sub\nimport \"fmt\"\nfunc Edited() string {{ return fmt.Sprint({value}) }}\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join("vendor/foo/pkg/api.go"),
+                format!("package pkg\nfunc Healthy() int {{ return {value} }}\n"),
+            )
+            .unwrap();
+        };
+        write_sources(1);
+        test_repo::commit_all(&repo, "outer module with vendored sibling");
+        write_sources(2);
+        fs::write(
+            root.join("pkg/sub/api.go"),
+            "package sub\nfunc Added() {}\n",
+        )
+        .unwrap();
+        let check_denied = || {
+            let diff = go_omit_worktree(root);
+            assert_go_identity_denied(&diff, "api.go");
+            assert_go_identity_denied(&diff, "edit.go");
+            let [healthy] = diff.patch_symbols.edited.as_slice() else {
+                panic!("expected only the vendored edit: {diff:#?}");
+            };
+            assert_eq!(healthy.before.fqn, "foo/pkg.Healthy");
+            assert_eq!(healthy.after.fqn, healthy.before.fqn);
+        };
+        let manifest = root.join("pkg/go.mod");
+        fs::create_dir(&manifest).unwrap();
+        check_denied();
+        fs::remove_dir(&manifest).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &manifest).unwrap();
+            check_denied();
+            fs::remove_file(&manifest).unwrap();
+        }
+
+        let absent = go_omit_worktree(root);
+        assert!(absent.incomplete.is_empty(), "{absent:#?}");
+        assert!(
+            absent
+                .patch_symbols
+                .edited
+                .iter()
+                .any(|s| s.after.fqn == "example.test/outer/pkg/sub.Edited")
+        );
+        assert!(
+            absent
+                .patch_symbols
+                .introduced
+                .iter()
+                .any(|s| s.after.fqn == "example.test/outer/pkg/sub.Added")
+        );
+
+        fs::write(manifest, "module example.test/inner\n").unwrap();
+        let inner = go_omit_worktree(root);
+        assert!(inner.incomplete.is_empty(), "{inner:#?}");
+        assert!(
+            inner
+                .patch_symbols
+                .introduced
+                .iter()
+                .any(|s| s.after.fqn == "example.test/inner/sub.Added")
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17983: denied worktree package identity must withhold both sides of a rename"
+    )]
+    fn go_omit_denied_rename_withholds_symbols_and_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::write(root.join("go.mod"), "module example.test/outer\n").unwrap();
+        fs::write(
+            root.join("z_windows.go"),
+            "package pkg\nimport \"fmt\"\nfunc Moved() { fmt.Println(1) }\n",
+        )
+        .unwrap();
+        // Both platform variants share a symbol key before the rename.
+        let write_linux = |value| {
+            fs::write(
+                root.join("a_linux.go"),
+                format!("package pkg\nfunc Moved() {{ println({value}) }}\n"),
+            )
+            .unwrap();
+        };
+        write_linux(1);
+        test_repo::commit_all(&repo, "before rename");
+        write_linux(2);
+        fs::create_dir_all(root.join("pkg/go.mod")).unwrap();
+        fs::rename(root.join("z_windows.go"), root.join("pkg/z_windows.go")).unwrap();
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("z_windows.go")).unwrap();
+        index.add_path(Path::new("pkg/z_windows.go")).unwrap();
+        index.write().unwrap();
+
+        let diff = go_omit_worktree(root);
+        assert!(
+            diff.file_changes.iter().any(|change| {
+                change.status == "renamed"
+                    && change.old_path.as_deref() == Some("z_windows.go")
+                    && change.path.as_deref() == Some("pkg/z_windows.go")
+            }),
+            "{diff:#?}"
+        );
+        assert_go_identity_denied(&diff, "z_windows.go");
+        let [linux] = diff.patch_symbols.edited.as_slice() else {
+            panic!("expected only the Linux edit: {diff:#?}");
+        };
+        assert_eq!(linux.before.path, "a_linux.go");
+        assert_eq!(linux.after.path, "a_linux.go");
+        assert_eq!(linux.before.fqn, "example.test/outer.Moved");
+        assert_eq!(linux.after.fqn, linux.before.fqn);
+    }
+
+    #[test]
+    fn go_omit_worktree_without_module_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::write(root.join("api.go"), "package pkg\n").unwrap();
+        test_repo::commit_all(&repo, "without module");
+        fs::write(root.join("api.go"), "package pkg\nfunc Added() {}\n").unwrap();
+        let diff = go_omit_worktree(root);
+        assert!(diff.incomplete.is_empty(), "{diff:#?}");
+        assert!(
+            diff.patch_symbols
+                .introduced
+                .iter()
+                .any(|s| s.after.fqn == "pkg.Added")
+        );
     }
 
     #[test]
@@ -13044,6 +13438,75 @@ mod changed_lines_proof_tests {
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
+
+    #[test]
+    #[hardwon("#20583: a partial declaration read left edges attributed as unique")]
+    fn read_gap_during_attribution_removes_edges() {
+        let (_dir, workspace, mut graph, _) = proven_call();
+        let analyzer = workspace.analyzer();
+        let declarations = analyzer.all_declarations().inspect(|_| {
+            analyzer.record_query_incomplete(super::QueryReadIncomplete::SemanticEvidenceGap(
+                "missing declaration".into(),
+            ));
+        });
+        super::ensure_unambiguous_attribution_among(analyzer, declarations, &mut graph);
+        assert!(!graph.complete, "{graph:?}");
+        assert!(
+            graph
+                .incomplete_reasons
+                .iter()
+                .any(|r| r.code == "read_incomplete")
+        );
+        assert!(graph.edges.is_empty());
+    }
+
+    #[test]
+    #[hardwon("#20583: selected lines reported complete despite a Rust placement gap")]
+    fn read_gap_in_selected_lines_reaches_call_analysis() {
+        let project =
+            crate::inline_project::InlineTestProject::with_language(super::Language::Rust)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                )
+                .file("src/lib.rs", "pub mod harness;\n")
+                .file("src/harness.rs", "pub struct Marker;\n")
+                .file("src/harness/mod.rs", "pub struct Marker;\n")
+                .build();
+        let files = [
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/harness.rs",
+            "src/harness/mod.rs",
+        ];
+        let workspace = build_analyzer(
+            project.root(),
+            &files.map(PathBuf::from),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let graph = |file: &str| {
+            usage_graph_at_lines(
+                workspace.analyzer(),
+                &BTreeMap::from([(file.to_string(), BTreeSet::from([1]))]),
+                &CancellationToken::default(),
+            )
+        };
+        let placed = graph("src/lib.rs");
+        assert!(placed.complete, "{placed:?}");
+        let gap = graph("src/harness.rs");
+        assert!(!gap.complete, "{gap:?}");
+        assert!(
+            gap.incomplete_reasons
+                .iter()
+                .any(|r| r.code == "read_incomplete"),
+            "{gap:?}"
+        );
+        let analysis =
+            super::DiffCallAnalysis::from_graphs(DiffCallEdges::ChangedLines, &placed, &gap);
+        assert!(matches!(analysis.status, super::DiffCallStatus::Incomplete));
+        assert!(!analysis.target.unwrap().complete);
+    }
 
     /// A workspace whose third line holds one proven call, with the graph of
     /// that line and the empty, complete graph of no lines at all.

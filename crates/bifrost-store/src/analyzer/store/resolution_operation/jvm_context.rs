@@ -190,15 +190,37 @@ struct JvmPackageImportContext<'a> {
     prepared: &'a JvmContextPreparation,
 }
 
+// Workspace package rows also list a Java file under the parent package of
+// its module unit, so a row alone does not make a direct host (#22150). Java
+// and Kotlin have one package per file; only complete metadata naming another
+// package excludes a persisted host. Scala can declare several packages in
+// one file and needs member-level ownership instead (#23441).
+macro_rules! direct_package_hosts {
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            r#"
+  AND (mounted.storage_language NOT IN ('java','kotlin') OR NOT EXISTS (
+    SELECT 1 FROM main.blob_meta AS owner
+    WHERE owner.blob_id=mounted.blob_id AND owner.is_complete=1
+      AND owner.content_package<>package.package_name
+  ))"#,
+            $after
+        )
+    };
+}
+
 // The mount language remains part of every candidate row. Package equality
 // narrows the selected inventory; it does not erase language identity.
 #[doc(hidden)]
-pub const JVM_IMPORT_TARGET_MOUNTS: &str = r#"
+pub const JVM_IMPORT_TARGET_MOUNTS: &str = direct_package_hosts!(
+    r#"
 SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM main.workspace_file_package_rows AS package INDEXED BY idx_workspace_file_package_rows_name
 CROSS JOIN temp.selected_resolution_mounts AS mounted
   ON mounted.file_version_id=package.file_version_id
-WHERE package.package_name=?1 AND mounted.storage_language IN ('java','kotlin','scala')
+WHERE package.package_name=?1 AND mounted.storage_language IN ('java','kotlin','scala')"#,
+    r#"
 UNION ALL
 SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM temp.selected_resolution_mounts AS mounted
@@ -206,16 +228,19 @@ CROSS JOIN main.blob_meta AS meta ON meta.blob_id=mounted.blob_id
 WHERE mounted.file_version_id IS NULL
   AND mounted.storage_language IN ('java','kotlin','scala')
   AND meta.content_package=?1 AND meta.is_complete=1
-"#;
+"#
+);
 
 // Alias readers supply their exact semantic-language eligibility before any
 // full mount records are read. Keep the persisted and transient package arms.
-pub(in crate::analyzer::store) const JVM_ELIGIBLE_IMPORT_TARGET_MOUNTS: &str = r#"
+pub(in crate::analyzer::store) const JVM_ELIGIBLE_IMPORT_TARGET_MOUNTS: &str = direct_package_hosts!(
+    r#"
 SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM main.workspace_file_package_rows AS package INDEXED BY idx_workspace_file_package_rows_name
 CROSS JOIN temp.selected_resolution_mounts AS mounted
   ON mounted.file_version_id=package.file_version_id
-WHERE package.package_name=?1 AND mounted.storage_language IN ('java','kotlin','scala')
+WHERE package.package_name=?1 AND mounted.storage_language IN ('java','kotlin','scala')"#,
+    r#"
   AND mounted.semantic_language IN (?2,?3,?4)
 UNION ALL
 SELECT mounted.mount_ordinal, mounted.file_version_id
@@ -225,23 +250,28 @@ WHERE mounted.file_version_id IS NULL
   AND mounted.storage_language IN ('java','kotlin','scala')
   AND mounted.semantic_language IN (?2,?3,?4)
   AND meta.content_package=?1 AND meta.is_complete=1
-"#;
+"#
+);
 
 // Package membership is checked only for name/uncertainty hits, never by
 // enumerating all closed files in a package. Both branches are primary-key seeks.
-const JVM_IMPORT_TARGET_PACKAGE_FILTER: &str = r#"
+const JVM_IMPORT_TARGET_PACKAGE_FILTER: &str = direct_package_hosts!(
+    r#"
 AND (EXISTS (
   SELECT 1 FROM main.workspace_file_package_rows AS package
-  WHERE package.file_version_id=mounted.file_version_id AND package.package_name=?1
+  WHERE package.file_version_id=mounted.file_version_id AND package.package_name=?1"#,
+    r#"
 ) OR (mounted.file_version_id IS NULL AND EXISTS (
   SELECT 1 FROM main.blob_meta AS meta
   WHERE meta.blob_id=mounted.blob_id AND meta.content_package=?1 AND meta.is_complete=1
 )))
-"#;
+"#
+);
 
 // Start with the selected package, then inspect its blob-local members. The
 // catalog-first plan probes every occurrence of common names in the workspace.
-const JVM_NAMED_PACKAGE_MEMBER_ROWS: &str = r#"
+const JVM_NAMED_PACKAGE_MEMBER_ROWS: &str = direct_package_hosts!(
+    r#"
 SELECT mount_ordinal, file_version_id FROM (
   SELECT mounted.mount_ordinal, mounted.file_version_id
   FROM main.workspace_file_package_rows AS package
@@ -256,7 +286,8 @@ SELECT mount_ordinal, file_version_id FROM (
   CROSS JOIN main.resolution_package_members AS member
     INDEXED BY resolution_package_members_lookup
     ON member.blob_id=lookup.blob_id AND member.lookup_key=lookup.local_key
-  WHERE package.package_name=?1 AND mounted.semantic_language IN (?3,?4,?5)
+  WHERE package.package_name=?1 AND mounted.semantic_language IN (?3,?4,?5)"#,
+    r#"
   UNION ALL
   SELECT mounted.mount_ordinal, mounted.file_version_id
   FROM temp.selected_resolution_mounts AS mounted
@@ -272,7 +303,8 @@ SELECT mount_ordinal, file_version_id FROM (
   WHERE mounted.file_version_id IS NULL AND meta.content_package=?1 AND meta.is_complete=1
     AND mounted.semantic_language IN (?3,?4,?5)
 )
-"#;
+"#
+);
 
 const JVM_STAGE_PACKAGE_MEMBER_HOSTS: &str = r#"SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM temp.selected_resolution_mounts AS mounted
@@ -436,19 +468,22 @@ WHERE alias.blob_id=?1
 
 // Package rows are source-derived and indexed by the exact canonical package.
 // Only mounted versions selected by this operation can supply candidates.
-pub(in crate::analyzer::store) const JAVA_IMPORT_TARGET_MOUNTS: &str = r#"
+pub(in crate::analyzer::store) const JAVA_IMPORT_TARGET_MOUNTS: &str = direct_package_hosts!(
+    r#"
 SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM main.workspace_file_package_rows AS package INDEXED BY idx_workspace_file_package_rows_name
 CROSS JOIN temp.selected_resolution_mounts AS mounted
   ON mounted.file_version_id=package.file_version_id
-WHERE package.package_name=?1 AND mounted.storage_language='java'
+WHERE package.package_name=?1 AND mounted.storage_language='java'"#,
+    r#"
 UNION ALL
 SELECT mounted.mount_ordinal, mounted.file_version_id
 FROM temp.selected_resolution_mounts AS mounted
 CROSS JOIN main.blob_meta AS meta ON meta.blob_id=mounted.blob_id
 WHERE mounted.file_version_id IS NULL AND mounted.storage_language='java'
   AND meta.content_package=?1 AND meta.is_complete=1
-"#;
+"#
+);
 
 // Exact root evidence supports same-project main/test access and positive
 // direct reactor dependencies. Unknown models never establish exclusion.
@@ -1805,7 +1840,36 @@ pub(super) struct JvmPackageMemberKey {
     stage_epoch: (u64, u64),
 }
 
-type JvmPackageMemberSet = HashMap<SemanticId, Arc<[LoweredPackageMember]>>;
+pub(super) struct JvmPackageMemberSet {
+    by_lookup: HashMap<SemanticId, Arc<[LoweredPackageMember]>>,
+    declaration_packages: HashMap<u32, String>,
+    staged: HashSet<(SemanticId, ResolutionNamespace)>,
+}
+
+impl JvmPackageMemberSet {
+    fn in_package(
+        &self,
+        mount: SelectedResolutionMountOrdinal,
+        package: &str,
+        rows: &Arc<[LoweredPackageMember]>,
+    ) -> Arc<[LoweredPackageMember]> {
+        // Staged rows can shadow ordinary definitions. Only exclude an
+        // ordinary declaration whose own lexical package proves a mismatch.
+        let belongs = |member: &LoweredPackageMember| {
+            self.staged.contains(&(member.definition, member.namespace))
+                || member
+                    .definition
+                    .local_key()
+                    .filter(|_| member.definition.ordinal() == Some(mount.get()))
+                    .and_then(|key| self.declaration_packages.get(&key))
+                    .is_none_or(|owner| owner == package)
+        };
+        if self.declaration_packages.is_empty() || rows.iter().all(belongs) {
+            return Arc::clone(rows);
+        }
+        rows.iter().copied().filter(belongs).collect()
+    }
+}
 pub(super) type JvmPackageMemberMemo =
     RequestContextMemo<JvmPackageMemberKey, Arc<JvmPackageMemberSet>>;
 
@@ -3603,6 +3667,7 @@ impl SelectedResolutionOperation<'_, '_> {
         };
         for reference in &package_references {
             let members = local_package_members
+                .by_lookup
                 .get(&reference.lookup)
                 .into_iter()
                 .flat_map(|members| members.iter())
@@ -4457,8 +4522,9 @@ impl SelectedResolutionOperation<'_, '_> {
                                 let target_semantic =
                                     target_demand.semantic(&self.ready.shared_names());
                                 let SelectedPackageRows::Ready(members) = self
-                                    .jvm_package_members_for_lookup(
+                                    .jvm_package_members_in(
                                         target_ordinal,
+                                        &package,
                                         target_semantic,
                                         cancellation,
                                     )?
@@ -8279,24 +8345,55 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(SelectedPackageRows::Cancelled);
         }
-        let members = self.jvm_package_member_memo.read(key, |key| {
-            self.profile_jvm_read("derive_package_members", key);
-            let SelectedPackageRows::Ready(members) = self
-                .ready
-                .selected_package_members_by_lookup(mount, cancellation)?
-            else {
-                return Ok(None);
-            };
-            if cancellation.is_cancelled() {
-                return Ok(None);
-            }
-            Ok(Some(Arc::new(
-                members
-                    .into_iter()
-                    .map(|(key, rows)| (key, rows.into()))
-                    .collect(),
-            )))
-        })?;
+        let members = self
+            .jvm_package_member_memo
+            .prepare(key, cancellation, || {
+                self.profile_jvm_read("derive_package_members", key);
+                let mut staged = HashSet::default();
+                let SelectedPackageRows::Ready(members) = self
+                    .ready
+                    .package_members_with_staged_keys(mount, cancellation, |key| {
+                        staged.insert(key);
+                    })?
+                else {
+                    return Ok(None);
+                };
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let declaration_packages = if self.ready.includes_scala_language {
+                    use super::super::selected_read::queries::jvm::scala_package_member_owners;
+                    let read = self
+                        .ready
+                        .recorded_read()
+                        .with_cancellation(cancellation.clone());
+                    let owners = match scala_package_member_owners(&read, mount.get()) {
+                        Ok(owners) => owners,
+                        Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    #[cfg(test)]
+                    if tests::CANCEL_AFTER_PACKAGE_OWNERS.replace(false) {
+                        cancellation.cancel();
+                    }
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                    owners
+                } else {
+                    HashMap::default()
+                };
+                Ok(Some(Arc::new(JvmPackageMemberSet {
+                    by_lookup: members
+                        .into_iter()
+                        .map(|(key, rows)| (key, rows.into()))
+                        .collect(),
+                    declaration_packages,
+                    staged,
+                })))
+            })?;
         Ok(match members {
             Some(members) => SelectedPackageRows::Ready(members),
             None => SelectedPackageRows::Cancelled,
@@ -8510,6 +8607,29 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 
     #[doc(hidden)]
+    /// A Scala mount can host declarations in several distinct packages.
+    pub(super) fn jvm_package_members_in(
+        &self,
+        mount: SelectedResolutionMountOrdinal,
+        package: &str,
+        lookup: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedPackageRows<Arc<[LoweredPackageMember]>>> {
+        let SelectedPackageRows::Ready(members) =
+            self.jvm_package_member_set(mount, cancellation)?
+        else {
+            return Ok(SelectedPackageRows::Cancelled);
+        };
+        Ok(SelectedPackageRows::Ready(
+            members
+                .by_lookup
+                .get(&lookup)
+                .map(|rows| members.in_package(mount, package, rows))
+                .unwrap_or_default(),
+        ))
+    }
+
+    #[doc(hidden)]
     pub fn jvm_package_members_for_lookup(
         &self,
         mount: SelectedResolutionMountOrdinal,
@@ -8526,7 +8646,7 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(SelectedPackageRows::Cancelled);
         };
         Ok(SelectedPackageRows::Ready(
-            members.get(&lookup).cloned().unwrap_or_default(),
+            members.by_lookup.get(&lookup).cloned().unwrap_or_default(),
         ))
     }
 
@@ -8555,7 +8675,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let Some(targets) = self.jvm_package_member_targets(&key, cancellation)? else {
                 return Ok(None);
             };
-            let Some(by_lookup) = self.source_mount_package_candidates(&targets, cancellation)?
+            let Some(by_lookup) =
+                self.source_mount_package_candidates(package, &targets, cancellation)?
             else {
                 return Ok(None);
             };
@@ -8588,6 +8709,7 @@ impl SelectedResolutionOperation<'_, '_> {
 
     fn source_mount_package_candidates(
         &self,
+        package: &str,
         targets: &JvmImportTargetRows,
         cancellation: &CancellationToken,
     ) -> Result<Option<HashMap<SemanticId, Vec<JvmPackageCandidate>>>> {
@@ -8599,7 +8721,11 @@ impl SelectedResolutionOperation<'_, '_> {
             else {
                 return Ok(None);
             };
-            for (&lookup, rows) in members.iter() {
+            for (&lookup, rows) in &members.by_lookup {
+                let rows = members.in_package(mount, package, rows);
+                if rows.is_empty() {
+                    continue;
+                }
                 by_lookup
                     .entry(lookup)
                     .or_default()
@@ -8607,7 +8733,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         mount,
                         version,
                         order,
-                        members: Arc::clone(rows),
+                        members: rows,
                     });
             }
         }
@@ -9401,7 +9527,7 @@ impl SelectedResolutionOperation<'_, '_> {
             let target_mount = self.mount_table().mount_by_ordinal(target_ordinal)?;
             let target_language = target_mount.semantic_language();
             let SelectedPackageRows::Ready(predef_members) =
-                self.jvm_package_members_for_lookup(target_ordinal, predef_lookup, cancellation)?
+                self.jvm_package_members_in(target_ordinal, "scala", predef_lookup, cancellation)?
             else {
                 return Ok(None);
             };
@@ -16445,8 +16571,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 .recipe
                 .clone();
             let target_lookup_semantic = target_lookup.semantic(&names);
-            let SelectedPackageRows::Ready(package_members) = self.jvm_package_members_for_lookup(
+            let SelectedPackageRows::Ready(package_members) = self.jvm_package_members_in(
                 target_ordinal,
+                &package,
                 target_lookup_semantic,
                 cancellation,
             )?
@@ -17103,9 +17230,8 @@ pub(super) struct JvmPackageClassificationEvidence {
     pub(super) jdk_extraction_selected: bool,
 }
 
-/// Only `java.*` is reserved to the platform: the JVM refuses to define a
-/// class there from any loader but the boot loader, so no library, Kotlin
-/// facade or Scala package object can add to these packages.
+/// The platform reserves these packages for runtime classes. This does not
+/// exclude Kotlin type aliases, which consumers read without loading a facade.
 fn reserved_jdk_package(package: &str) -> bool {
     package == "java" || package.starts_with("java.")
 }
@@ -17188,12 +17314,13 @@ impl SelectedResolutionOperation<'_, '_> {
     pub(super) fn jvm_pure_package_exports(
         &self,
         source: &super::demand_closure::SourceHalf,
-        requested: &ResolutionLookupSemanticRecipe,
+        segment: Option<&ResolutionLookupSemanticRecipe>,
         package: &str,
         reader: &JvmSourceReaderContext,
         completion: &ResolutionCompletion,
         cancellation: &CancellationToken,
     ) -> Result<Option<JvmPurePackageRows>> {
+        let requested = segment.unwrap_or(&source.demand);
         // Root Type obscuring is a source-unit rule, including terminal reads
         // of a positioned first segment. Imports have their own visibility rules.
         if !source.is_import
@@ -17294,7 +17421,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 .clone();
             let lookup_semantic = lookup.semantic(&names);
             let members = if let Some(read) = provider.members {
-                let Some(members) = read(self, ordinal, lookup_semantic, cancellation)? else {
+                let Some(members) = read(self, ordinal, package, lookup_semantic, cancellation)?
+                else {
                     return Ok(None);
                 };
                 Some(members)
@@ -17545,13 +17673,99 @@ impl SelectedResolutionOperation<'_, '_> {
         let jdk_extraction_selected = needs_absence_classification
             && !intrinsic
             && self.jdk_declaration_extraction_selected();
+        // Kotlin can read an erased type alias in java.* even when a Java
+        // subpackage has that name. In a qualified type, only the terminal
+        // name can be such an alias: the compiler resolves nested classifiers
+        // by their literal class ID before expanding aliases. Do not extend
+        // that argument to imports or expression receivers.
+        let type_prefix = segment.is_some()
+            && !source.is_import
+            && source.demand.namespace() == ResolutionNamespace::Type;
+        let alias_possible = source_language == Language::Kotlin
+            && requested.namespace() == ResolutionNamespace::Type
+            && !type_prefix;
+        let reserved_jdk = reserved_jdk_package(package) && !alias_possible;
+        // The lookup would be classified Unacquired: nothing else answers it.
+        let unacquired = needs_absence_classification
+            && !intrinsic
+            && !(reserved_jdk && jdk_extraction_selected);
+        // A package cannot also hold a type named like one of its subpackages
+        // (JLS 7.1), and a Java package holds no values (JLS 6.5.2), so a
+        // subpackage the caller can access refines an unacquired Java lookup
+        // of that name. Kotlin can use a Java witness only for a reserved
+        // type prefix. Scala packages are terms whose package objects may
+        // hold types and values, so Scala keeps the provider outcome.
+        let witness_rule = match (
+            rules.import_owner_namespace(),
+            rules.has_package_member_inventory(),
+            requested.namespace(),
+        ) {
+            (
+                ResolutionNamespace::Type,
+                false,
+                ResolutionNamespace::Type
+                | ResolutionNamespace::Value
+                | ResolutionNamespace::TypeOrValue,
+            ) => Some(false),
+            (ResolutionNamespace::Type, true, ResolutionNamespace::Type) if reserved_jdk => {
+                Some(true)
+            }
+            _ => None,
+        };
+        let mut selected_subpackage = false;
+        if unacquired
+            && !package.is_empty()
+            && completion == &ResolutionCompletion::Complete
+            && let Some(java_witness_only) = witness_rule
+        {
+            use super::super::selected_read::queries::jvm::{
+                JvmSubpackageProbe, JvmSubpackageWitnesses,
+            };
+            let witnesses = match self
+                .ready
+                .recorded_read()
+                .with_cancellation(cancellation.clone())
+                .selection::<JvmSubpackageWitnesses>(&JvmSubpackageProbe {
+                    package: format!("{package}.{}", requested.spelling()),
+                }) {
+                Ok(witnesses) => witnesses,
+                Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            for (ordinal, version) in witnesses {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let mount = self
+                    .mount_table()
+                    .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+                let witness_language = mount.semantic_language();
+                if (!java_witness_only || witness_language == Language::Java)
+                    && family.admits(witness_language)
+                    && self.jvm_qualified_source_access_completion(
+                        source_language,
+                        context,
+                        reader.version,
+                        &reader.path,
+                        version,
+                        mount.persisted_relative_path(),
+                        completion,
+                    )? == Some(ResolutionCompletion::Complete)
+                {
+                    selected_subpackage = true;
+                    break;
+                }
+            }
+        }
         let outcome = classify_jvm_package(JvmPackageClassificationEvidence {
             external_owner,
             has_exports: !result.is_empty(),
-            selected_package: Some(!targets.ordered.is_empty()),
+            selected_package: Some(!targets.ordered.is_empty() || selected_subpackage),
             partial,
             intrinsic,
-            reserved_jdk_package: reserved_jdk_package(package),
+            reserved_jdk_package: reserved_jdk,
             jdk_extraction_selected,
         });
         Ok(
@@ -18059,6 +18273,105 @@ mod tests {
             })
             .collect();
         assert_ne!(boundaries[0], boundaries[1]);
+    }
+
+    #[test]
+    #[hardwon(
+        "#23441: default-package ownership was indistinguishable from a missing Scala declaration bridge"
+    )]
+    fn scala_default_package_does_not_absorb_unbridged_or_staged_members() {
+        // Anonymous givens can have a package member but no declaration
+        // bridge. The graph withholds those references even when offered.
+        let mount = SelectedResolutionMountOrdinal::new(0);
+        let member = |key| LoweredPackageMember {
+            token: SemanticId::local(0, key + 10),
+            definition: SemanticId::local(0, key),
+            source_site: ResolutionSiteId::new(key),
+            domain: SemanticId::for_test("domain"),
+            lookup: SemanticId::for_test("lookup"),
+            root_scope: BindingNodeId::local(0, 0),
+            namespace: ResolutionNamespace::Callable,
+        };
+        let root = member(1);
+        let given = member(2);
+        let overlay = member(3);
+        let rows: Arc<[_]> = Arc::from([root, given, overlay]);
+        let members = JvmPackageMemberSet {
+            by_lookup: HashMap::default(),
+            declaration_packages: [(1, String::new()), (3, String::new())]
+                .into_iter()
+                .collect(),
+            staged: [(overlay.definition, overlay.namespace)]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(members.in_package(mount, "", &rows), rows);
+        assert_eq!(
+            members.in_package(mount, "a", &rows).as_ref(),
+            &[given, overlay]
+        );
+    }
+
+    thread_local! {
+        pub(super) static CANCEL_AFTER_PACKAGE_OWNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    #[hardwon(
+        "#23441: cancellation during Scala owner selection could publish a ready package member memo"
+    )]
+    fn scala_package_owner_cancellation_does_not_publish_members() {
+        use crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture_in_language(
+            AnalyzerStore::open_ephemeral().unwrap(),
+            Language::Scala,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Scala);
+        let languages = [SelectedResolutionLanguage::new("scala", Language::Scala)];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        else {
+            panic!("fixture selects a Scala operation")
+        };
+        let mount = SelectedResolutionMountOrdinal::new(0);
+        let request = CancellationToken::new();
+        CANCEL_AFTER_PACKAGE_OWNERS.set(true);
+        assert!(matches!(
+            operation.jvm_package_member_set(mount, &request).unwrap(),
+            SelectedPackageRows::Cancelled
+        ));
+        assert!(request.is_cancelled());
+        assert!(operation.jvm_package_member_memo.is_empty());
+
+        let live = CancellationToken::new();
+        assert!(matches!(
+            operation.jvm_package_member_set(mount, &live).unwrap(),
+            SelectedPackageRows::Ready(_)
+        ));
+        assert!(!operation.jvm_package_member_memo.is_empty());
+        operation.jvm_package_member_memo.clear();
+
+        operation
+            .ready
+            .inventory
+            .selected_read_cancellation()
+            .cancel();
+        assert!(
+            matches!(operation.jvm_package_member_set(mount, &live), Err(error) if error.is_cancelled())
+        );
+        assert!(!live.is_cancelled());
+        assert!(operation.jvm_package_member_memo.is_empty());
     }
 
     #[test]

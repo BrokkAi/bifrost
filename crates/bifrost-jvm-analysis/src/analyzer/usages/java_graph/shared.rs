@@ -544,27 +544,34 @@ impl<'a> JavaEdgeResolver<'a> {
         kinds: &DeclarationKinds,
         units: &[&CodeUnit],
         keep_file: F,
-    ) -> UsageEdges
+    ) -> Result<UsageEdges, super::Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_closed_domain_edges(analyzer, nodes, kinds, units, keep_file)
+        self.build_closed_domain_edges(
+            analyzer,
+            EdgeNodeDomain::Closed(nodes),
+            kinds,
+            units,
+            keep_file,
+        )
     }
 
     fn build_closed_domain_edges<Output, F>(
         &self,
         analyzer: &dyn IAnalyzer,
-        nodes: &HashSet<String>,
+        domain: EdgeNodeDomain<'_>,
         kinds: &DeclarationKinds,
         units: &[&CodeUnit],
         keep_file: F,
-    ) -> Output
+    ) -> Result<Output, super::Cancelled>
     where
         Output:
             brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        let annotation_owners = LazyAnnotationOwners::new(nodes, kinds, units);
+        let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
+        let annotation_owners = LazyAnnotationOwners::new(domain.callers(), kinds, units);
         let selected_files =
             brokk_bifrost_analysis::analyzer::usages::common::select_usage_graph_files(
                 &self.files,
@@ -575,10 +582,11 @@ impl<'a> JavaEdgeResolver<'a> {
             .bulk_file_states(selected_files, BulkFileStateSource::Omit);
         build_java_edges(
             analyzer,
+            &cancellation,
             self.java,
             &self.files,
             &file_states,
-            EdgeNodeDomain::Closed(nodes),
+            domain,
             Some(&annotation_owners),
             keep_file,
         )
@@ -587,9 +595,10 @@ impl<'a> JavaEdgeResolver<'a> {
     pub(crate) fn build_rooted_edges<F>(
         &self,
         analyzer: &dyn IAnalyzer,
+        cancellation: &super::CancellationToken,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> RootedUsageEdges
+    ) -> Result<RootedUsageEdges, super::Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -603,6 +612,7 @@ impl<'a> JavaEdgeResolver<'a> {
             .bulk_file_states(selected_files, BulkFileStateSource::Omit);
         build_java_edges(
             analyzer,
+            cancellation,
             self.java,
             &self.files,
             &file_states,
@@ -619,10 +629,16 @@ impl<'a> JavaEdgeResolver<'a> {
         kinds: &DeclarationKinds,
         units: &[&CodeUnit],
         keep_file: F,
-    ) -> UsageEdgeWeights
+    ) -> Result<UsageEdgeWeights, super::Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_closed_domain_edges(analyzer, nodes, kinds, units, keep_file)
+        self.build_closed_domain_edges(
+            analyzer,
+            EdgeNodeDomain::Graph(nodes),
+            kinds,
+            units,
+            keep_file,
+        )
     }
 }

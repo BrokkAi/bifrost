@@ -1,9 +1,11 @@
 //! Imported module objects, settled through the shared reference prerequisite pump.
 use super::*;
 use crate::analyzer::resolution::{CloseProgress, CloseResume, HierarchyProvenanceView};
+use crate::analyzer::store::cache_budget::PythonBindingRowsKey;
 use crate::analyzer::store::python_member_rows::{
     PythonImportReference, admitted_python_import_member,
 };
+use brokk_bifrost_core::retention_budget::BudgetedValue;
 
 #[derive(Clone)]
 pub(super) struct ImportRoot {
@@ -47,7 +49,21 @@ pub(super) struct Registry {
     children: RefCell<HashMap<(String, String), Vec<String>>>,
 }
 
-pub(super) struct Initialization {
+/// The initialization order of one module: which references can run while the
+/// module initializes, and from which point.
+///
+/// The walk visits every reference of the module, and each definition lookup
+/// needs it, so a file's lookups cost O(lookups x file) unless they share it.
+/// Lookups run in separate selected operations (#23259), so a complete walk is
+/// an entry of the store's retention budget, keyed like the binding rows it is
+/// computed from: by the blob's content and producer identity. It reads only
+/// facts of that blob (its binding rows; its resolution observation, site,
+/// semantic site, lookup identity, identity, call obligation, member scope,
+/// node catalog and member decorator rows) and the static builtin table; no
+/// environment, profile, overlay or version input. A walk in which a lexical
+/// selection stopped on budget or cancellation depends on the session that
+/// ran it, and is never kept.
+pub(in crate::analyzer::store) struct Initialization {
     references: HashMap<u32, Option<usize>>,
     latest: HashMap<u32, HashMap<String, usize>>,
     /// The session scope steps the walk was admitted; a reuse charges them
@@ -92,6 +108,16 @@ struct Preparation {
     expanded: HashSet<(String, String)>,
     batch: Vec<String>,
     references: Option<super::super::member_access::QualifiedReferenceInputs>,
+}
+
+/// The identity a complete walk over `rows` is kept under. Rows without a
+/// content identity have none to share a walk under.
+fn shared_initialization_key(rows: &PythonBindingRows) -> Option<PythonBindingRowsKey> {
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::analyzer::store::python_binding_rows::shares_initialization_walks() {
+        return None;
+    }
+    rows.content.clone()
 }
 
 impl PythonRules<'_, '_, '_> {
@@ -344,8 +370,7 @@ impl PythonRules<'_, '_, '_> {
     }
 
     /// Earliest module reference that can lead to this function running during
-    /// initialization. The full blob result belongs to this operation's rules,
-    /// never to a retained selection. A cancelled walk memoizes nothing.
+    /// initialization. A cancelled walk memoizes nothing.
     pub(super) fn function_initialization_start(
         &self,
         blob: i64,
@@ -358,10 +383,12 @@ impl PythonRules<'_, '_, '_> {
             .borrow()
             .contains_key(&blob)
         {
-            // A complete walk built by an earlier forward operation of this
-            // selected operation is the same walk; see PythonInitializationMemo.
-            let shared = self.initializations.get(blob);
-            let result = match shared {
+            let cache = &self.ready.store.cache_budget;
+            let key = shared_initialization_key(rows);
+            let kept = key
+                .as_ref()
+                .and_then(|key| cache.python_initialization(key));
+            let result = match kept {
                 Some(result) => {
                     // Charge the walk's steps in one charge that leaves the
                     // state the walk's own steps would; a session the replay
@@ -369,35 +396,22 @@ impl PythonRules<'_, '_, '_> {
                     if !self.session.scope_steps_in_bulk(result.steps) {
                         return Ok(InitializationStart::Cancelled);
                     }
-                    result
+                    BudgetedValue::Retained(result)
                 }
                 None => {
                     let Some((result, complete)) = self.build_initialization(blob, rows)? else {
                         return Ok(InitializationStart::Cancelled);
                     };
-                    // The passes after the last poll do not check the token;
-                    // a walk the deadline overtook publishes nothing. Only a
-                    // complete walk is offered to the memo, the second time
-                    // this operation needs the blob's walk, and only once.
-                    let walked_before = self.initializations.record_walk(blob);
-                    let offer = complete
-                        && walked_before
-                        && !self.cancellation.is_cancelled()
-                        && self.initializations.take_offer(blob);
-                    if offer {
-                        let result = self.initializations.insert(
-                            blob,
-                            result,
-                            self.ready.store.retention_budget(),
-                        );
-                        // Admission censuses a large module and can outlast
-                        // the deadline; a walk admitted after it is dropped.
-                        if self.cancellation.is_cancelled() {
-                            self.initializations.invalidate(blob);
+                    let refused = self.refused_initializations.borrow().contains(&blob);
+                    match key.filter(|_| complete && !refused) {
+                        Some(key) => {
+                            let result = cache.insert_python_initialization(key, result);
+                            if matches!(result, BudgetedValue::RequestOwned { .. }) {
+                                self.refused_initializations.borrow_mut().insert(blob);
+                            }
+                            result
                         }
-                        result
-                    } else {
-                        brokk_bifrost_core::retention_budget::BudgetedValue::request_only(result)
+                        None => BudgetedValue::request_only(result),
                     }
                 }
             };

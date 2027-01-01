@@ -26,8 +26,14 @@ use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageAnalyzer;
 
 use brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic;
 
-use brokk_bifrost_core::analyzer::model::{CodeUnit, DispatchExtensibility};
+use crate::analyzer::go::selected_reverse::go_selected_inverse_for_usage;
+use brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeDerivationResult;
+use brokk_bifrost_analysis::analyzer::usages::traits::PreparedUsageQuery;
+use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_core::path_utils::rel_path_string;
+use std::sync::Mutex;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
@@ -50,6 +56,51 @@ impl GoNativeUsageStrategy {
 impl GraphUsageAnalyzer for GoNativeUsageStrategy {
     fn proof_authority(&self) -> brokk_bifrost_core::analyzer::usages::model::UsageProofAuthority {
         brokk_bifrost_core::analyzer::usages::model::UsageProofAuthority::Native
+    }
+
+    fn prepare_usage_query(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        overloads: &[CodeUnit],
+        _candidate_files: &HashSet<ProjectFile>,
+        include_tests: bool,
+        cancellation: &CancellationToken,
+    ) -> Option<Box<dyn PreparedUsageQuery>> {
+        overloads.first()?;
+        let go = resolve_analyzer::<GoAnalyzer>(analyzer)?;
+        let generation = go.inner.project().analysis_generation();
+        let targets = unique_targets(overloads);
+        // Preparation and projection share the enclosing read attribution.
+        // Record inverse reads directly once, without capturing and replaying them.
+        let mut memo = GoReverseConfirmationMemo::default();
+        let answers = targets
+            .iter()
+            .map(|target| {
+                go_selected_inverse_for_usage(
+                    go,
+                    target,
+                    include_tests,
+                    None,
+                    cancellation,
+                    &mut memo,
+                )
+            })
+            .collect::<Vec<_>>();
+        let files = answers
+            .iter()
+            .filter_map(|answer| match answer {
+                GoSelectedReverseOutcome::Ready(result) => Some(&result.references.edges),
+                _ => None,
+            })
+            .flatten()
+            .map(|edge| edge.site.file.clone())
+            .collect();
+        Some(Box::new(PreparedGoUsageQuery {
+            generation,
+            targets,
+            files,
+            answers: Mutex::new(Some(answers)),
+        }))
     }
 
     /// Resolve independent targets with one request-local confirmation memo.
@@ -140,89 +191,192 @@ impl GoNativeUsageStrategy {
         };
         let cancellation = scan_scope.cancellation().cloned().unwrap_or_default();
         let targets = unique_targets(overloads);
-        let mut pending = NativeUsagePending::new(&targets);
-        let mut projection = GoUsageProjection { go, primary };
-        for (target_index, target) in targets.iter().enumerate() {
-            if cancellation.is_cancelled() {
-                return DIAGNOSTICS.cancelled(primary);
-            }
-            let answer = match go_selected_inverse_for_usage_scope(
-                go,
-                target,
-                scan_scope,
-                &cancellation,
-                memo,
-            ) {
-                GoSelectedReverseOutcome::Ready(answer) => answer,
-                GoSelectedReverseOutcome::Unavailable(reason)
-                | GoSelectedReverseOutcome::TargetUncovered(reason) => {
-                    let mut unavailable = GraphFailureReason::UnavailableCanonicalFacts(
-                        "Go graph indexed source was unavailable",
-                    )
-                    .diagnostic(primary.fq_name(), "go_native");
-                    unavailable.reason = format!("{}; {reason}", unavailable.reason);
-                    return GraphUsageOutcome::TerminalFailure(unavailable);
+        let answers = targets.iter().map(|target| {
+            let answer =
+                go_selected_inverse_for_usage_scope(go, target, scan_scope, &cancellation, memo);
+            // Internal discovery (e.g. dead code) can miss indirect imports.
+            // Explicit searches only ask about the files the caller named.
+            let gap = match &answer {
+                GoSelectedReverseOutcome::Ready(result)
+                    if scan_scope.explicit_candidate_files().is_none() =>
+                {
+                    result.references
+                        .edges
+                        .iter()
+                        .map(|edge| &edge.site)
+                        .filter(|site| !scan_scope.allows(&site.file))
+                        .min_by_key(|site| (&site.file, site.range.start_byte))
+                        .map(|site| DIAGNOSTICS.diagnostic(
+                            target,
+                            "native_reference_inventory_incomplete",
+                            format!(
+                                "a use at {}:{} may reference this declaration, but this search does not list that file",
+                                rel_path_string(&site.file),
+                                site.range.start_line
+                            ),
+                        ))
                 }
-                GoSelectedReverseOutcome::Stale(reason) => {
-                    return DIAGNOSTICS.failure(primary, "stale_selected_source", reason);
-                }
-                GoSelectedReverseOutcome::Cancelled => return DIAGNOSTICS.cancelled(primary),
-                GoSelectedReverseOutcome::StoreError(reason) => {
-                    return DIAGNOSTICS.failure(primary, "native_store_error", reason);
-                }
+                _ => None,
             };
-            if let EdgeCompleteness::Incomplete { reasons } = &answer.completeness {
-                pending.diagnostics.push(DIAGNOSTICS.diagnostic(
-                    target,
-                    "native_reference_inventory_incomplete",
-                    format!("selected Go reference inventory is incomplete: {reasons:?}"),
-                ));
-            }
-            let edges = answer.edges;
-            // Candidate files come from imports, but a file can use the target
-            // through an interface without importing the target's package. The
-            // answer cannot list that site, so it must not look complete. A
-            // caller that named its files asked about those files only.
-            if scan_scope.explicit_candidate_files().is_none()
-                && let Some(site) = edges
-                    .iter()
-                    .filter(|edge| {
-                        edge.dispatch_extensibility == Some(DispatchExtensibility::Open)
-                            && !scan_scope.allows(&edge.site.file)
-                    })
-                    .map(|edge| &edge.site)
-                    .min_by_key(|site| (&site.file, site.range.start_byte))
-            {
-                pending.diagnostics.push(DIAGNOSTICS.diagnostic(
-                    target,
-                    "native_reference_inventory_incomplete",
-                    format!(
-                        "an interface method use at {}:{} may run this method, but this search does not list that file",
-                        rel_path_string(&site.file),
-                        site.range.start_line
-                    ),
-                ));
-            }
-            if let ControlFlow::Break(()) = pending.queue_target_edges::<GoUsageProjection<'_>>(
-                target_index,
-                edges,
-                scan_scope,
-                &cancellation,
-            ) {
-                return DIAGNOSTICS.cancelled(primary);
-            }
+            (answer, gap)
+        });
+        project_answers(go, primary, &targets, answers, scan_scope, max_usages)
+    }
+}
+
+type Answer = GoSelectedReverseOutcome<super::selected_reverse::GoUsageInverse>;
+
+struct PreparedGoUsageQuery {
+    generation: u64,
+    targets: Vec<CodeUnit>,
+    files: HashSet<ProjectFile>,
+    answers: Mutex<Option<Vec<Answer>>>,
+}
+
+impl PreparedUsageQuery for PreparedGoUsageQuery {
+    fn candidate_files(&self) -> &HashSet<ProjectFile> {
+        &self.files
+    }
+
+    fn find_graph_usages(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        overloads: &[CodeUnit],
+        scope: &UsageScanScope<'_>,
+        max_usages: usize,
+    ) -> GraphUsageOutcome {
+        let go = resolve_analyzer::<GoAnalyzer>(analyzer)
+            .expect("prepared Go query retains its analyzer");
+        assert_eq!(unique_targets(overloads), self.targets);
+        let answers = self
+            .answers
+            .lock()
+            .expect("prepared Go query lock poisoned")
+            .take()
+            .expect("consume prepared Go query once");
+        let primary = &overloads[0];
+        let generation = go.inner.project().analysis_generation();
+        if generation != self.generation {
+            return DIAGNOSTICS.failure(
+                primary,
+                "stale_selected_source",
+                format!(
+                    "Go analysis generation changed from {} to {generation} after preparing usages",
+                    self.generation
+                ),
+            );
         }
-        match project_pending_files(
-            &mut projection,
-            pending,
-            scan_scope,
+        // All edge files were nominated. Only finder filters or admission limits can exclude them.
+        project_answers(
+            go,
+            primary,
+            &self.targets,
+            answers.into_iter().map(|answer| (answer, None)),
+            scope,
             max_usages,
+        )
+    }
+}
+
+fn project_answers(
+    go: &GoAnalyzer,
+    primary: &CodeUnit,
+    targets: &[CodeUnit],
+    answers: impl IntoIterator<Item = (Answer, Option<UsageAnalysisDiagnostic>)>,
+    scan_scope: &UsageScanScope<'_>,
+    max_usages: usize,
+) -> GraphUsageOutcome {
+    let cancellation = scan_scope.cancellation().cloned().unwrap_or_default();
+    let explicit_paths = scan_scope
+        .explicit_candidate_files()
+        .map(|files| files.iter().map(rel_path_string).collect::<HashSet<_>>());
+    let mut advisories = Vec::new();
+    let mut pending = NativeUsagePending::new(targets);
+    let mut projection = GoUsageProjection { go, primary };
+    for (target_index, (target, (answer, gap))) in targets.iter().zip(answers).enumerate() {
+        if cancellation.is_cancelled() {
+            return DIAGNOSTICS.cancelled(primary);
+        }
+        let answer = match answer {
+            GoSelectedReverseOutcome::Ready(answer) => answer,
+            GoSelectedReverseOutcome::Unavailable(reason)
+            | GoSelectedReverseOutcome::TargetUncovered(reason) => {
+                let mut unavailable = GraphFailureReason::UnavailableCanonicalFacts(
+                    "Go graph indexed source was unavailable",
+                )
+                .diagnostic(primary.fq_name(), "go_native");
+                unavailable.reason = format!("{}; {reason}", unavailable.reason);
+                return GraphUsageOutcome::TerminalFailure(unavailable);
+            }
+            GoSelectedReverseOutcome::Stale(reason) => {
+                return DIAGNOSTICS.failure(primary, "stale_selected_source", reason);
+            }
+            GoSelectedReverseOutcome::Cancelled => return DIAGNOSTICS.cancelled(primary),
+            GoSelectedReverseOutcome::StoreError(reason) => {
+                return DIAGNOSTICS.failure(primary, "native_store_error", reason);
+            }
+        };
+        let super::selected_reverse::GoUsageInverse {
+            references: answer,
+            mut paths,
+            build,
+        } = answer;
+        let answer: EdgeDerivationResult = answer;
+        paths.retain(|path| {
+            (scan_scope.includes_tests()
+                || !brokk_bifrost_core::analyzer::test_paths::is_test_like_path(
+                    path,
+                    brokk_bifrost_core::analyzer::Language::Go,
+                ))
+                && explicit_paths
+                    .as_ref()
+                    .is_none_or(|files| files.contains(path))
+        });
+        if !paths.is_empty() {
+            let count = paths.len();
+            let mut sample = paths[..count.min(5)].join(", ");
+            if count > 5 {
+                sample.push_str(&format!(" (and {} more)", count - 5));
+            }
+            advisories.push(DIAGNOSTICS.classified(target, "outside_selected_build",
+                format!("possible references to {} in {count} Go file(s) outside the selected build (GOOS={}, GOARCH={}, CGO_ENABLED={}, tags=[{}]): {sample}",
+                    target.fq_name(), build.goos, build.goarch, u8::from(build.cgo_enabled), build.tags.join(",")), None));
+        }
+        if let EdgeCompleteness::Incomplete { reasons } = &answer.completeness {
+            pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                target,
+                "native_reference_inventory_incomplete",
+                format!("selected Go reference inventory is incomplete: {reasons:?}"),
+            ));
+        }
+        pending.diagnostics.extend(gap);
+        let edges = answer.edges;
+        if let ControlFlow::Break(()) = pending.queue_target_edges::<GoUsageProjection<'_>>(
+            target_index,
+            edges,
+            scan_scope,
             &cancellation,
         ) {
-            Ok(Some(result)) => GraphUsageOutcome::Resolved(result),
-            Ok(None) => DIAGNOSTICS.cancelled(primary),
-            Err(diagnostic) => GraphUsageOutcome::TerminalFailure(diagnostic),
+            return DIAGNOSTICS.cancelled(primary);
         }
+    }
+    match project_pending_files(
+        &mut projection,
+        pending,
+        scan_scope,
+        max_usages,
+        &cancellation,
+    ) {
+        Ok(Some(result)) => {
+            fn key(d: &UsageAnalysisDiagnostic) -> (&str, &str, &str, &str) {
+                (&d.fq_name, &d.strategy, &d.reason_kind, &d.reason)
+            }
+            advisories.sort_by(|a, b| key(a).cmp(&key(b)));
+            advisories.dedup_by(|a, b| key(a) == key(b));
+            GraphUsageOutcome::resolved_with_advisories(result, advisories)
+        }
+        Ok(None) => DIAGNOSTICS.cancelled(primary),
+        Err(diagnostic) => GraphUsageOutcome::TerminalFailure(diagnostic),
     }
 }
 

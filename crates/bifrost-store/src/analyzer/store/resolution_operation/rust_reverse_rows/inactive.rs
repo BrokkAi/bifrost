@@ -1,6 +1,7 @@
 //! Advisory discovery for deterministically excluded module inputs. Nothing here
 //! admits a caller or changes the completeness of the active reverse inventory.
 use super::*;
+use crate::analyzer::store::persisted_rust_cfg;
 use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
 use brokk_bifrost_rust::selected_context::RustSelectedActivation;
 
@@ -361,10 +362,9 @@ fn module_conditions(
         }
         if kind == "module_declaration" {
             if let Some(cfg) = cfg {
-                state.0.push(
-                    brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(&cfg)
-                        .expect("persisted declaration cfg"),
-                );
+                state
+                    .0
+                    .push(persisted_rust_cfg(&cfg, "module cfg condition")?);
             } else {
                 state.1 = true;
             }
@@ -391,13 +391,8 @@ fn target_condition(conn: &rusqlite::Connection, blob: i64, site: i64) -> Result
     let conditions = conn
         .prepare_cached(BASE_TARGET_ACTIVATION_SQL)?
         .query_map(params![blob, site], |row| row.get::<_, String>(0))?
-        .map(|row| {
-            row.map(|encoded| {
-                brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition(&encoded)
-                    .expect("persisted target cfg")
-            })
-        })
-        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        .map(|row| persisted_rust_cfg(&row?, "target cfg condition"))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
     if conditions.is_empty() || conditions.contains(&RustCfgCondition::Always) {
         return Ok(RustCfgCondition::Always);
     }

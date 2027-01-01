@@ -251,6 +251,39 @@ pub fn install_policy_test_overrides(overrides: PolicyTestOverrides) {
     typestate_policy::install_test_overrides(overrides.typestate);
 }
 
+/// Run a test body that drives policy evaluation on the product's stack.
+///
+/// Every host runs the policy pipeline on a `POLICY_HOST_STACK_BYTES` thread
+/// because lowering and evaluation walk a bounded but deep chain of large
+/// frames (#4573). libtest gives each test a 2 MiB thread, which the debug
+/// build's chain can exceed even though it is finite: `0xc00000fd` on Windows
+/// (#17255, #17611) and "has overflowed its stack" on aarch64 Linux (#23622).
+/// The body runs on a scoped thread of the product size and a panic in it
+/// resumes in the caller with its original payload.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_with_product_evaluation_stack<F, R>(body: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    // The product thread does not inherit libtest's thread-locals. Carry the
+    // policy engine and attribution overrides a test installed around this
+    // evaluation (#17611, #17628).
+    let overrides = capture_policy_test_overrides();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("policy-evaluation".into())
+            .stack_size(brokk_bifrost_core::POLICY_HOST_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                install_policy_test_overrides(overrides);
+                body()
+            })
+            .expect("spawn the policy evaluation test body")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub use taint_barriers::count_value_type_barrier_calls_for_test;
 

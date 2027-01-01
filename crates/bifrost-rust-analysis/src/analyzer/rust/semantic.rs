@@ -2477,7 +2477,8 @@ use brokk_bifrost_rust::ownership::{
 use brokk_bifrost_rust::structural::RUST_STRUCTURAL_SPEC;
 use brokk_bifrost_rust::structural::{call_function_target, rust_method_call_parts};
 use brokk_bifrost_rust::syntax::{
-    const_type_is_identity_free, outer_attributes, unwrap_attributes,
+    const_type_is_identity_free, inert_expression_payload, outer_attributes,
+    parent_outside_attributes, unwrap_attributes,
 };
 
 use brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType;
@@ -6437,7 +6438,7 @@ impl<'tree> LoweringContext<'tree, '_> {
                         }
                     }
                     if parent.kind() == "field_expression"
-                        && parent.child_by_field_name("value") == Some(node)
+                        && parent.child_by_field_name("value").map(unwrap_attributes) == Some(node)
                     {
                         let call = parent.parent().filter(|p| {
                             p.kind() == "call_expression"
@@ -20636,6 +20637,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // that structural identity beside the call site. Model contracts are
         // applied from this fact when a query reaches the call.
         let receiver_fact = if let Some((receiver, member)) = rust_method_call_parts(function)
+            // A configuration-dependent or transforming receiver attribute
+            // keeps its wrapper, and that wrapper proves no receiver type.
+            && let Some(receiver) = Some(inert_expression_payload(receiver, self.source))
+                .filter(|receiver| receiver.kind() != "expression_with_attribute")
             && let Some(segments) = self.receiver_qualified_type_identity(receiver)
             && segments.len() >= 2
             // Error recovery leaves the name of `value.()` empty.
@@ -20687,15 +20692,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // A semicolon discards the call's result, including constructor and
         // method results whose nominal type is unavailable in this file.
         let mut result_use = node;
-        while let Some(parent) = result_use.parent() {
+        while let Some(parent) = parent_outside_attributes(result_use) {
             if parent.kind() == "parenthesized_expression" {
                 result_use = parent;
             } else {
                 break;
             }
         }
-        if result_use
-            .parent()
+        if parent_outside_attributes(result_use)
             .is_some_and(|parent| parent.kind() == "expression_statement")
         {
             let known_unit = function.kind() == "identifier"
@@ -20841,6 +20845,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // This exact source call has just emitted its IR row in this claim.
             self.call_control_calls.insert(node.id());
             if owned_method_call {
+                // The receiver payload owns its own evaluation. Only inert
+                // attribute syntax can be excluded from call enumeration.
+                if let Some(wrapper) = function.child_by_field_name("value")
+                    && wrapper.kind() == "expression_with_attribute"
+                    && inert_expression_payload(wrapper, self.source) != wrapper
+                {
+                    self.call_control_syntax.insert(wrapper.id());
+                    self.session.footprint_refuse_node_for_scoped(wrapper);
+                    let mut metadata = Vec::from_iter(wrapper.child_by_field_name("attributes"));
+                    while let Some(part) = metadata.pop() {
+                        charge_lowering_traversal_step(builder, self.session.cancellation())?;
+                        self.call_control_syntax.insert(part.id());
+                        self.session.footprint_refuse_node_for_scoped(part);
+                        let mut cursor = part.walk();
+                        metadata.extend(part.named_children(&mut cursor));
+                    }
+                }
                 self.call_control_syntax.insert(function.id());
                 let field = function
                     .child_by_field_name("field")
@@ -22509,7 +22530,7 @@ pub(super) fn call_operand_evaluations(call: Node<'_>) -> Result<Vec<Node<'_>>, 
     let function = required_field(call, "function")?;
     let mut result = Vec::new();
     let runtime_function = call_function_target(function);
-    if let Some((receiver, _member)) = rust_method_call_parts(function) {
+    if let Some(receiver) = rust_call_receiver(function) {
         result.push(receiver);
     } else {
         match runtime_function.kind() {
@@ -22546,7 +22567,7 @@ fn rust_callable_anchor(function: Node<'_>) -> Node<'_> {
 }
 
 fn rust_call_receiver(function: Node<'_>) -> Option<Node<'_>> {
-    rust_method_call_parts(function).map(|(receiver, _member)| receiver)
+    rust_method_call_parts(function).map(|(receiver, _member)| unwrap_attributes(receiver))
 }
 
 fn charge_rust_tuple_work(
@@ -25091,6 +25112,12 @@ impl RustReceiverTypeFacts {
                                 results.push(None);
                                 continue;
                             };
+                            // A cfg-gated `let` may be compiled out, so its type and
+                            // initializer do not establish the receiver owner (#23045).
+                            if binding.cfg_gated {
+                                results.push(None);
+                                continue;
+                            }
                             let range = binding.declared_type.or(binding.initializer);
                             match range.and_then(|range| rust_node_at_range(tree, range)) {
                                 Some(value)
@@ -25274,6 +25301,9 @@ impl RustReceiverTypeFacts {
                 "identifier" | "self" => {
                     let binding =
                         self.binding_at(node_text(source, expression)?, expression.start_byte())?;
+                    if binding.cfg_gated {
+                        return None;
+                    }
                     if let Some(range) = binding.declared_type {
                         return rust_node_at_range(tree, range);
                     }
@@ -25379,7 +25409,10 @@ impl RustReceiverTypeFacts {
     ) -> Option<Node<'tree>> {
         let name = self.binding_name(source, expression)?;
         let binding = self.binding_at(name, expression.start_byte())?;
-        if binding.kind != RustTypedBindingKind::Local || binding.declared_type.is_some() {
+        if binding.kind != RustTypedBindingKind::Local
+            || binding.declared_type.is_some()
+            || binding.cfg_gated
+        {
             return None;
         }
         let initializer = rust_node_at_range(tree, binding.initializer?)?;

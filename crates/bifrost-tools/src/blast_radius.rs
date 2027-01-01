@@ -32,6 +32,7 @@ use crate::diff_analysis::RevisionImage;
 
 use crate::diff_analysis::Snapshot;
 
+use crate::diff_analysis::analyze_graph_symbol_changes;
 use crate::diff_analysis::analyze_prepared_symbol_changes;
 
 use crate::diff_analysis::build_file_dependency_analyzer;
@@ -432,20 +433,21 @@ fn blast_radius_impl(
         None => None,
     };
     let symbol_changes = if let Some((analyzer, fence)) = &live {
-        let changes = analyze_prepared_symbol_changes(&prepared, true)?;
+        let changes = analyze_graph_symbol_changes(&prepared, true)?;
         match fence.finish(
             &prepared.file_changes,
             &prepared.worktree_directory_paths,
             *analyzer,
             cancellation,
         ) {
-            Ok(()) => {}
+            // An empty patch has no paths where the fence checks the token.
+            Ok(()) => fence_cancelled = cancellation.is_cancelled(),
             Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => fence_cancelled = true,
             Err(error) => return Err(error),
         }
         Some(changes)
     } else if fence_cancelled {
-        Some(analyze_prepared_symbol_changes(&prepared, true)?)
+        Some(analyze_graph_symbol_changes(&prepared, true)?)
     } else {
         None
     };
@@ -526,26 +528,35 @@ fn blast_radius_impl(
         reasons.insert(BlastRadiusIncompleteReason::UnresolvedChangedPaths);
     }
 
-    let mut base_recovery = BaseRecoveryState::NotNeeded;
     let mut unavailable_removed_tests = BTreeSet::new();
-    if !base_paths.is_empty() && fence_cancelled {
-        base_recovery = BaseRecoveryState::Cancelled;
-        reasons.insert(BlastRadiusIncompleteReason::BaseGraphCancelled);
-    } else if !base_paths.is_empty() {
-        base_recovery = BaseRecoveryState::Complete;
+    let base_recovery = 'recovery: {
+        if base_paths.is_empty() {
+            break 'recovery BaseRecoveryState::NotNeeded;
+        }
+        if fence_cancelled || (live.is_some() && target_evidence.graph_cancelled) {
+            break 'recovery BaseRecoveryState::Cancelled;
+        }
+        let mut base_recovery = BaseRecoveryState::Complete;
         let base_languages = graph_languages_for_paths(&base_paths);
         let base_image = prepared.materialize_file_dependencies(prepared.base, &base_languages)?;
         let _phase = prepared
             .cancellation
             .enter_phase("building the base revision analyzer");
-        let base_workspace = build_file_dependency_analyzer(
+        let base_workspace = match build_file_dependency_analyzer(
             &base_image,
             prepared.shared_cache(),
             &base_languages,
             prepared.retention_budget(),
             &prepared.cancellation,
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            Ok(workspace) => workspace,
+            Err(crate::diff_analysis::RevisionImageBuildError::Analyzer(error))
+                if live.is_some() && error.is_cancelled() && cancellation.is_cancelled() =>
+            {
+                break 'recovery BaseRecoveryState::Cancelled;
+            }
+            Err(error) => return Err(error.to_string().into()),
+        };
         let base_analyzer = base_workspace.analyzer();
         crate::result_incomplete::ensure_resolution_allowing_cancellation(
             base_workspace.analyzer(),
@@ -575,7 +586,6 @@ fn blast_radius_impl(
             }
             Cancellable::Cancelled => {
                 base_recovery = BaseRecoveryState::Cancelled;
-                reasons.insert(BlastRadiusIncompleteReason::BaseGraphCancelled);
                 None
             }
         };
@@ -610,6 +620,10 @@ fn blast_radius_impl(
         if !crate::result_incomplete::query_read_incomplete(&base_scope).is_empty() {
             reasons.insert(BlastRadiusIncompleteReason::CompilationScopeUnresolved);
         }
+        base_recovery
+    };
+    if base_recovery == BaseRecoveryState::Cancelled {
+        reasons.insert(BlastRadiusIncompleteReason::BaseGraphCancelled);
     }
 
     let additional_changes;
@@ -1373,30 +1387,17 @@ mod tests {
         );
     }
 
-    /// Issue #3170: a diff-derived request that meets the analyzer cache build
-    /// lock ends by naming the lock instead of completing the work.
-    ///
-    /// Before this, the wait was `File::lock`: uninterruptible, so the request
-    /// budget expired while the analyzer thread stayed parked in the kernel
-    /// and the client was told only that the tool had used its budget. The
-    /// wait now polls under the request's token, so the answer names the lock
-    /// and its path. The test asserts that contract only. It sets no wall-clock
-    /// bound, because the time to reach the lock depends on host load; it
-    /// cancels from the wait's own phase instead, so cancellation arrives while
-    /// the request is provably waiting for the lock.
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#3170: Exercises cancellation through a held analyzer-cache lock and checks the bounded diagnostic names the lock path"
-    )]
-    fn a_held_build_lock_ends_a_budgeted_request_by_naming_the_lock() {
+    fn build_lock_fixture() -> (tempfile::TempDir, WorkspaceAnalyzer, std::path::PathBuf) {
         let temp = tempfile::tempdir().expect("temporary repository");
         let root = temp.path();
         fs::create_dir_all(root.join("src")).expect("source directory");
         fs::write(root.join("src/__init__.py"), "").expect("source package");
         fs::write(root.join("src/service.py"), "def run():\n    return 1\n")
             .expect("service source");
+        fs::write(root.join("src/removed.py"), "value = 1\n").unwrap();
         let repo = Repository::init(root).expect("initialize repository");
         commit_all(&repo, "base");
+        fs::remove_file(root.join("src/removed.py")).unwrap();
         fs::write(root.join("src/service.py"), "def run():\n    return 2\n").expect("edit service");
         let project = Arc::new(FilesystemProject::new(root).expect("filesystem project"));
         let workspace =
@@ -1405,10 +1406,21 @@ mod tests {
 
         // The base endpoint is an immutable revision, so its image is built
         // against the repository's shared cache and takes that cache's build
-        // lock. Another builder holds it for the whole request.
+        // lock.
         let db_path = brokk_bifrost_store::analyzer::store::analyzer_db_path(root);
         fs::create_dir_all(db_path.parent().expect("the store path has a directory"))
             .expect("cache directory");
+        (temp, workspace, db_path)
+    }
+
+    fn cancel_at_build_lock<T>(
+        request: impl FnOnce(
+            &Path,
+            &dyn IAnalyzer,
+            &CancellationToken,
+        ) -> Result<T, crate::diff_analysis::WorktreeDiffError>,
+    ) -> T {
+        let (temp, workspace, db_path) = build_lock_fixture();
         let held = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(
             &db_path,
             "a test holder",
@@ -1431,23 +1443,9 @@ mod tests {
                 wait_cancellation.cancel();
             }
         });
-        let error = blast_radius_worktree(
-            root,
-            workspace.analyzer(),
-            BlastRadiusParams::default(),
-            &DiffAnalysisOptions::default(),
-            &cancellation,
-            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
-        )
-        .expect_err("a request that cannot take the build lock must report the lock")
-        .to_string();
+        let result = request(temp.path(), workspace.analyzer(), &cancellation);
         drop(held);
 
-        assert!(
-            error.contains("analyzer cache build lock")
-                && error.contains(&db_path.display().to_string()),
-            "the error must name the lock and its path: {error}"
-        );
         let lock_phase = observed_lock_phase
             .lock()
             .expect("the lock wait phase")
@@ -1457,6 +1455,171 @@ mod tests {
             lock_phase.contains(&db_path.display().to_string()),
             "the wait's phase must name the lock file: {lock_phase}"
         );
+        result.expect("a cancelled lock wait must return structured evidence")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3170+#22576: cancelling the named lock wait lost patch evidence and base recovery status"
+    )]
+    fn blast_radius_cancelled_build_lock_preserves_patch() {
+        let blast = cancel_at_build_lock(|root, analyzer, token| {
+            blast_radius_worktree(
+                root,
+                analyzer,
+                BlastRadiusParams::default(),
+                &DiffAnalysisOptions::default(),
+                token,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+        });
+        assert_eq!(
+            blast.analysis.graph_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert_eq!(blast.analysis.base_recovery, BaseRecoveryState::Cancelled);
+        for reason in [
+            BlastRadiusIncompleteReason::TargetGraphCancelled,
+            BlastRadiusIncompleteReason::BaseGraphCancelled,
+        ] {
+            assert!(
+                blast.analysis.incomplete_reasons.contains(&reason),
+                "{blast:#?}"
+            );
+        }
+        assert!(
+            blast.changed_callables.iter().any(|change| {
+                change.changes.contains(&CallableChangeTag::Edited)
+                    && change.after.as_ref().is_some_and(|symbol| {
+                        symbol.path == "src/service.py" && symbol.name == "run"
+                    })
+            }),
+            "{blast:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22576: cancellation at the base recovery build lock discarded completed target evidence"
+    )]
+    fn blast_radius_cancelled_base_build_lock_preserves_target() {
+        let (temp, workspace, db_path) = build_lock_fixture();
+        let held = std::sync::OnceLock::new();
+        let token = CancellationToken::default();
+        let waiting = token.clone();
+        let token = token.with_phase_sink(move |phase| {
+            // Let symbol preparation finish before blocking the deleted file's
+            // base graph. Nested phase exits can publish the target phase again.
+            if phase == "building the target file dependency graph" {
+                held.get_or_init(|| {
+                    brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(
+                        &db_path,
+                        "base recovery test holder",
+                    )
+                    .expect("lock")
+                });
+            } else if held.get().is_some()
+                && phase.starts_with("waiting for the analyzer cache build lock")
+                && phase.contains(&db_path.display().to_string())
+            {
+                waiting.cancel();
+            }
+        });
+        let blast = blast_radius_worktree(
+            temp.path(),
+            workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect("cancelled base recovery must retain target evidence");
+        assert!(token.is_cancelled(), "expected the base graph lock wait");
+        assert_eq!(
+            blast.analysis.graph_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert_eq!(blast.analysis.base_recovery, BaseRecoveryState::Cancelled);
+        let reasons = &blast.analysis.incomplete_reasons;
+        assert!(reasons.contains(&BlastRadiusIncompleteReason::BaseGraphCancelled));
+        assert!(!reasons.contains(&BlastRadiusIncompleteReason::TargetGraphCancelled));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22576: cancelling the analyzer build lock wait lost the missing-tests inventory"
+    )]
+    fn missing_tests_cancelled_build_lock_preserves_inventory() {
+        use missing_tests::MissingTestsIncompleteReason::TargetGraphCancelled;
+
+        let missing = cancel_at_build_lock(|root, analyzer, token| {
+            missing_tests::missing_tests_worktree(
+                root,
+                analyzer,
+                missing_tests::MissingTestsParams::default(),
+                &DiffAnalysisOptions::default(),
+                token,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+        });
+        assert_eq!(
+            missing.analysis.file_graph_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert_eq!(
+            missing.analysis.exact_usage_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert!(
+            missing
+                .analysis
+                .incomplete_reasons
+                .contains(&TargetGraphCancelled)
+        );
+        assert_eq!(missing.analysis.candidate_function_count, 1, "{missing:#?}");
+        assert_eq!(missing.analysis.reached_function_count, 0);
+        assert!(missing.missing_functions.is_empty());
+        assert_eq!(missing.indeterminate_functions.len(), 1);
+        let candidate = &missing.indeterminate_functions[0];
+        assert_eq!(candidate.after.path, "src/service.py");
+        assert_eq!(candidate.after.name, "run");
+        assert!(candidate.incomplete_reasons.contains(&TargetGraphCancelled));
+    }
+
+    #[test]
+    fn build_lock_open_failure_remains_an_error() {
+        let (temp, workspace, db_path) = build_lock_fixture();
+        let mut lock_path = db_path.into_os_string();
+        lock_path.push(".initial-build.lock");
+        fs::create_dir(&lock_path).unwrap();
+        let blast_error = blast_radius_worktree(
+            temp.path(),
+            workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &CancellationToken::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect_err("an unreadable lock must remain an error")
+        .to_string();
+        let token = CancellationToken::default();
+        token.cancel();
+        let missing_error = missing_tests::missing_tests_worktree(
+            temp.path(),
+            workspace.analyzer(),
+            missing_tests::MissingTestsParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect_err("cancellation must not mask a lock open failure")
+        .to_string();
+        for error in [blast_error, missing_error] {
+            assert!(
+                error.contains("build lock") && error.contains(lock_path.to_str().unwrap()),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2756,9 +2919,8 @@ mod inline_tests {
         ));
         // Revision publication uses the shared cache even though the workspace
         // above is ephemeral. Wait for its build-phase writer before each
-        // cancelled request so this test reaches the fence cancellation path:
-        // a cancelled wait for that lock is an error, not a cancelled result
-        // (#22576).
+        // cancelled request so this test reaches the fence cancellation path
+        // without first cancelling at the build lock (#22576).
         let cache_path = brokk_bifrost_store::analyzer::store::analyzer_db_path(root);
         fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
         let wait_for_publication = || {

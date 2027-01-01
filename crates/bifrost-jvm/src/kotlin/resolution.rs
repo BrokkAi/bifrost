@@ -25,7 +25,8 @@ use brokk_bifrost_core::analyzer::source_facts::{
 use brokk_bifrost_core::analyzer::structural::resolution::{DeclaredVisibility, HoistingClass};
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_core::analyzer::tree_walk::{
-    first_named_child_of_kind, named_children, node_range,
+    first_named_child_of_kind, named_children, next_non_comment_named_sibling, node_range,
+    non_comment_named_children,
 };
 use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -2705,7 +2706,7 @@ impl<'source, 'collector, 'declarations>
         }
         let arguments = segments
             .last()
-            .and_then(|segment| segment.next_named_sibling())
+            .and_then(|&segment| next_non_comment_named_sibling(segment))
             .filter(|node| node.kind() == "type_arguments");
         let path = segments
             .iter()
@@ -2907,8 +2908,7 @@ impl<'source, 'collector, 'declarations>
                 types
             } else {
                 assert_eq!(function.kind(), "type_arguments");
-                let Some(types) = named_children(function)
-                    .into_iter()
+                let Some(types) = non_comment_named_children(function)
                     .map(|projection| {
                         named_children(projection).into_iter().find(|ty| {
                             KOTLIN_TYPE_NODE_KINDS.contains(&ty.kind()) || ty.kind() == "user_type"
@@ -8593,6 +8593,47 @@ fun use(box: Box, items: Array<String>) {
             assert_eq!(
                 facts.type_slots[argument.value.index()].role,
                 ResolutionTypeSlotRole::Argument
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_type_argument_comments_do_not_hide_recovery() {
+        let source = "fun take(x: Pair<A,, /*second*/ B>) {}\n";
+        let tree = crate::kotlin::language::parse_tree(source).unwrap();
+        let root = tree.root_node();
+        let arguments =
+            brokk_bifrost_core::analyzer::tree_walk::first_named_descendant_of_kind_inclusive(
+                root,
+                "type_arguments",
+            )
+            .unwrap();
+        assert!(
+            named_children(arguments)
+                .iter()
+                .any(|node| node.is_error() && node.is_extra()),
+            "{}",
+            root.to_sexp()
+        );
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("kotlin-native-resolution"),
+            "Use.kt",
+        );
+        let parsed = parse_kotlin_file(&file, source, &tree);
+        assert!(!parsed.resolution_facts.type_slots.is_empty());
+        assert!(parsed.resolution_facts.type_arguments.is_empty());
+    }
+
+    #[hardwon("#23545: comments hid or discarded type argument projections")]
+    #[test]
+    fn kotlin_type_argument_comments_preserve_ordinals() {
+        for ty in ["Pair</*first*/ A, B>", "Pair /*head*/ <A, B>"] {
+            let parsed = parse(&format!("fun take(x: {ty}) {{}}\n"), "Use.kt");
+            let arguments = &parsed.resolution_facts.type_arguments;
+            assert_eq!(
+                arguments.iter().map(|arg| arg.ordinal).collect::<Vec<_>>(),
+                [0, 1],
+                "{ty}"
             );
         }
     }

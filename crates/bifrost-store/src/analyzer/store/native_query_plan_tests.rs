@@ -1132,6 +1132,49 @@ pub mod shared_support {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23259: queries asked once per lookup read every reference site of a 45,000-line module"
+    )]
+    fn python_lookup_queries_seek_without_statistics() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{explain_pin, pinned};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        crate::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context(&conn);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (name, allowed) in [
+                ("python_reference_site", ""),
+                // Bounded by the module's import statements.
+                (
+                    "python_source_import_site",
+                    "SEARCH main.resolution_root_import_demands USING PRIMARY KEY (blob_id=?)",
+                ),
+                ("python_module_rebinding_candidate", "SCAN CONSTANT ROW"),
+                ("python_member_reference", "SCAN matched"),
+                ("python_decorator_qualifier_prefix", "SCAN qualifier"),
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH")),
+                    "{state} {name}: {plan:?}"
+                );
+                for step in plan.iter().filter(|step| *step != allowed) {
+                    // A blob-only seek, or one by a column being present, reads
+                    // rows of the whole blob.
+                    assert!(
+                        !step.ends_with("(blob_id=?)")
+                            && !step.contains("AUTOMATIC")
+                            && !step.contains("reference_source_site>?")
+                            && !step.starts_with("SCAN"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn go_method_count_seeks_selected_membership() {
         use crate::analyzer::store::planner_statistics::pinned_plans::{explain_pin, pinned};
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
@@ -1776,8 +1819,12 @@ pub mod shared_support {
                 crate::analyzer::store::python_binding_rows::IMPORT_MODULE_OPERAND_SQL,
             ),
             (
-                "python_member_rows::BUILTIN_NAMESPACE_CLOSED_SQL",
-                crate::analyzer::store::python_member_rows::BUILTIN_NAMESPACE_CLOSED_SQL,
+                "python_member_rows::CLASS_NAMESPACE_CLOSED_SQL",
+                crate::analyzer::store::python_member_rows::CLASS_NAMESPACE_CLOSED_SQL,
+            ),
+            (
+                "python_member_rows::PLAIN_CLASS_CREATION_SQL",
+                crate::analyzer::store::python_member_rows::PLAIN_CLASS_CREATION_SQL,
             ),
             (
                 "python_member_rows::UNIVERSE_REFERENCE_NAME_SQL",
@@ -1840,6 +1887,14 @@ pub mod shared_support {
             (
                 "rust_crate_rows::TRAIT_VISIBLE_AT",
                 rust_crate_rows::TRAIT_VISIBLE_AT,
+            ),
+            (
+                "rust_crate_rows::IMPLEMENTED_TRAITS_DECLARING",
+                rust_crate_rows::IMPLEMENTED_TRAITS_DECLARING,
+            ),
+            (
+                "rust_crate_rows::UNDECIDED_IMPORT_IN_SCOPE",
+                rust_crate_rows::UNDECIDED_IMPORT_IN_SCOPE,
             ),
             (
                 "rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT",
@@ -2046,6 +2101,10 @@ pub mod shared_support {
                 crate::analyzer::store::rust_crates::SQL_RUST_CONTENT_MISSING_FRONTIERS,
             ),
             (
+                "resolution_lexical::RENAME_LOCAL_BINDINGS_SQL",
+                crate::analyzer::store::resolution_lexical::RENAME_LOCAL_BINDINGS_SQL,
+            ),
+            (
                 "rust_crates::SQL_RUST_CONTENT_UNSCHEDULED_OWNERS",
                 crate::analyzer::store::rust_crates::SQL_RUST_CONTENT_UNSCHEDULED_OWNERS,
             ),
@@ -2068,6 +2127,10 @@ pub mod shared_support {
             (
                 "rust_crate_derivation::PUBLISHED_SELECTIONS_SQL",
                 crate::analyzer::store::rust_crates::derivation::PUBLISHED_SELECTIONS_SQL,
+            ),
+            (
+                "workspace_inputs::SOURCE_ADMISSION_REFUSALS_SQL",
+                crate::analyzer::store::workspace_inputs::SOURCE_ADMISSION_REFUSALS_SQL,
             ),
             (
                 "rust_crate_derivation::HISTORICAL_SUMMARIES_COVERED_SQL",

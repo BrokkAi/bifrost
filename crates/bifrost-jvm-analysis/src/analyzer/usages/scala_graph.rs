@@ -1,5 +1,6 @@
 pub(crate) mod shared;
 
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
@@ -59,7 +60,9 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = ScalaEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, token, nodes, keep_file))
+    resolver
+        .build_edges(analyzer, token, EdgeNodeDomain::Closed(nodes), keep_file)
+        .ok()
 }
 
 pub(crate) fn build_rooted_scala_usage_edges<F>(
@@ -72,7 +75,9 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = ScalaEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(analyzer, token, callers, keep_file))
+    resolver
+        .build_rooted_edges(analyzer, token, callers, keep_file)
+        .ok()
 }
 
 pub(crate) fn build_inbound_scala_usage_edges_with_completeness(
@@ -81,7 +86,9 @@ pub(crate) fn build_inbound_scala_usage_edges_with_completeness(
     callees: &HashSet<String>,
 ) -> Option<UsageEdgeBuildResult<UsageEdges>> {
     let resolver = ScalaEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_inbound_edges_with_completeness(analyzer, token, callees, |_| true))
+    resolver
+        .build_inbound_edges_with_completeness(analyzer, token, callees, |_| true)
+        .ok()
 }
 
 pub(crate) fn build_scala_usage_edge_weights<F>(
@@ -94,7 +101,9 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = ScalaEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, token, nodes, keep_file))
+    resolver
+        .build_edges(analyzer, token, EdgeNodeDomain::Graph(nodes), keep_file)
+        .ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

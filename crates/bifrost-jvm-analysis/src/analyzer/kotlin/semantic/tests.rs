@@ -5075,3 +5075,104 @@ fn mixed_quoting_immutable_comparisons_and_wrap() {
         }
     }
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#23464: `!x` and `+x` on a user operator class lowered with no Calls gap for `not`/`unaryPlus`"
+)]
+fn unary_operators_on_unproven_operands_report_calls_gaps() {
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+    // Each fixture lists procedures and their operator-convention Calls gaps.
+    // The shadowing fixtures declare `Boolean` in the same file; a shadowing
+    // declaration in another file belongs to #22165 Slice 2.
+    let fixtures: [(&str, &[(&str, usize)]); 3] = [
+        (
+            "class Flag {\n operator fun not(): Flag = this\n operator fun unaryPlus(): Flag = this\n}\n\
+            class Cond { operator fun not(): Boolean = true }\nfun sink() {}\n\
+            fun notFlag(f: Flag): Flag = !f\nfun plusFlag(f: Flag): Flag = +f\n\
+            fun notCond(c: Cond) { if (!c) sink() }\n\
+            fun notBoolean(b: Boolean): Boolean = !b\n\
+            fun notBooleanCond(b: Boolean) { if (!b) sink() }\n\
+            fun notComposed(a: Int, p: Boolean, q: Boolean) { if (!(a < 1) || !(p && !q)) sink() }\n\
+            fun notNotBoolean(b: Boolean): Boolean = !!b\n\
+            fun delegatedCond() { val x by lazy { true }; if (!x) sink() }\n\
+            operator fun UInt.unaryPlus(): UInt = this\n\
+            fun plusUnsigned(): UInt = +1u\nfun plusReal(): Double = +1.0\nfun minusFloat(): Float = -1.0f\n",
+            &[
+                ("notFlag", 1),
+                ("plusFlag", 1),
+                ("notCond", 1),
+                ("notBoolean", 0),
+                ("notBooleanCond", 0),
+                ("notComposed", 0),
+                ("notNotBoolean", 1),
+                ("delegatedCond", 1),
+                ("plusUnsigned", 1),
+                ("plusReal", 0),
+                ("minusFloat", 0),
+            ],
+        ),
+        (
+            "class Boolean { operator fun not(): kotlin.Boolean = true }\nfun sink() {}\n\
+            fun notShadowed(x: Boolean): kotlin.Boolean = !x\n\
+            fun notShadowedCond(x: Boolean) { if (!x) sink() }\n",
+            &[("notShadowed", 1), ("notShadowedCond", 1)],
+        ),
+        (
+            "class Flag { operator fun not(): kotlin.Boolean = true }\ntypealias Boolean = Flag\nfun sink() {}\n\
+            fun notAliased(x: Boolean): kotlin.Boolean = !x\n\
+            fun notAliasedCond(x: Boolean) { if (!x) sink() }\n",
+            &[("notAliased", 1), ("notAliasedCond", 1)],
+        ),
+    ];
+    for (source, expectations) in fixtures {
+        let project = InlineTestProject::with_language(Language::Kotlin)
+            .file("App.kt", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("App.kt"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .expect("complete semantics");
+        for &(name, expected) in expectations {
+            let p = artifact
+                .procedures()
+                .iter()
+                .find(|p| p.locator().declaration().last_segment_name() == Some(name))
+                .expect(name);
+            let operator_gaps = p
+                .gaps()
+                .iter()
+                .filter(|gap| {
+                    gap.capability == SemanticCapability::Calls
+                        && gap.detail.as_ref().contains("operator-convention")
+                })
+                .count();
+            assert_eq!(operator_gaps, expected, "{name}: {:?}", p.gaps());
+            // The delegate read keeps its own gap beside the `not()` gap
+            // rather than colliding with it at one point.
+            if name == "delegatedCond" {
+                assert!(
+                    p.gaps()
+                        .iter()
+                        .any(|gap| gap.detail.as_ref().contains("getValue")),
+                    "{name}: {:?}",
+                    p.gaps()
+                );
+            }
+            // Condition cases still lower their branch, so a zero count comes
+            // from a guarded condition rather than a skipped body.
+            if name.ends_with("Cond") || name == "notComposed" {
+                assert!(!p.guard_facts().is_empty(), "{name}: no guard lowered");
+            }
+        }
+    }
+}

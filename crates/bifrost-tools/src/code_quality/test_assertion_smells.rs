@@ -5,6 +5,9 @@
 //! .reportTestAssertionSmells`.
 
 use crate::code_quality::pick_weight;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use crate::code_quality::resolve_project_files;
 
@@ -207,7 +210,11 @@ fn test_assertion_smells_report(
     // open request, and the file yields no findings. That must make the
     // analysis incomplete, not an empty answer that claims to be complete.
     let detection = AnalyzerQueryScope::new(analyzer);
+    let cancellation = current_query_cancellation();
     for file in &resolved.files {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if !analyzer.contains_tests(file) {
             continue;
         }

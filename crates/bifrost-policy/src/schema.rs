@@ -1,4 +1,4 @@
-//! Executable schema metadata for RQLP schema version 9.
+//! Executable schema metadata for RQLP schema version 10.
 //!
 //! This module is the single vocabulary registry for policy and endpoint
 //! authoring.  The source decoder, hover/completion support, formatter, and
@@ -13,10 +13,13 @@ use brokk_bifrost_analysis::schema_version::{
 use std::sync::OnceLock;
 
 // #11466: typed return-value paths require explicit policy syntax support.
-pub const POLICY_SCHEMA_VERSION: u32 = 9;
+pub const POLICY_SCHEMA_VERSION: u32 = 10;
 
 /// First policy syntax that states what a guard operand is.
 pub(crate) const GUARD_OPERAND_ASSUMPTION_SCHEMA_VERSION: u32 = 9;
+
+/// First policy syntax whose `require-both` selectors accept dependency evidence.
+pub(crate) const REQUIRE_BOTH_DEPENDENCY_SCHEMA_VERSION: u32 = 10;
 
 pub(crate) const FILE_TARGET_OWNERSHIP_SCHEMA_VERSION: u32 = 7;
 
@@ -38,7 +41,8 @@ const POLICY_SCHEMA_VERSIONS: &[SchemaVersionDescriptor] = &[
     SchemaVersionDescriptor::new(6, Some(5), true),
     SchemaVersionDescriptor::new(7, Some(6), true),
     SchemaVersionDescriptor::new(8, Some(7), true),
-    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(8), true),
+    SchemaVersionDescriptor::new(9, Some(8), true),
+    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(9), true),
 ];
 
 static POLICY_SCHEMA_VERSION_REGISTRY: OnceLock<SchemaVersionRegistry> = OnceLock::new();
@@ -63,6 +67,7 @@ const POLICY_SCHEMA_CHANGES: &[(u32, SchemaVersionChange)] = &[
     (7, SchemaVersionChange::Additive),
     (8, SchemaVersionChange::Additive),
     (9, SchemaVersionChange::Additive),
+    (10, SchemaVersionChange::Additive),
 ];
 
 fn policy_schema_registry() -> &'static SchemaVersionRegistry {

@@ -3744,6 +3744,12 @@ fn path_shadows_with_rules(
     work: &mut usize,
 ) -> Option<bool> {
     use super::precedence::{BindingScopeRelation, Shadowing};
+    // Equal traces make the same choice at every shared point. Return before
+    // the shared-choice scan so a repeated semantic step cannot match an
+    // earlier occurrence on the other side and shadow an equal path.
+    if left.precedence() == right.precedence() {
+        return Some(false);
+    }
     let origin_rank = |path: &PartialPath| {
         path.precedence()
             .iter()
@@ -4329,6 +4335,36 @@ mod tests {
                 &cancellation,
                 &mut work,
             ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    #[hardwon("#23884: equal precedence paths with a repeated choice shadowed themselves")]
+    fn equal_precedence_paths_do_not_shadow_each_other() {
+        let choice = semantic("equal-precedence-shadow-choice");
+        let equal = path(
+            node("equal-precedence-shadow-start"),
+            node("equal-precedence-shadow-end"),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                PrecedenceStep {
+                    tier: PrecedenceTier::ExplicitImport,
+                    ordinal: 0,
+                    semantic: choice,
+                },
+                PrecedenceStep {
+                    tier: PrecedenceTier::OwnMember,
+                    ordinal: 3,
+                    semantic: choice,
+                },
+            ],
+        );
+        let cancellation = CancellationToken::new();
+        let mut work = 0;
+        assert_eq!(
+            path_shadows_with_poll(&equal, &equal, &cancellation, &mut work),
             Some(false)
         );
     }

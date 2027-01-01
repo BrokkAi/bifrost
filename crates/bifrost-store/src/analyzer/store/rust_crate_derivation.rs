@@ -2,7 +2,7 @@
 use super::super::rust_unit_summaries::LiveSummarySlot;
 use super::super::rust_unit_summaries::staged::owned::OwnedRows;
 use super::*;
-use brokk_bifrost_core::analyzer::rust_facts::{RustVisibility, decode_rust_visibility};
+use brokk_bifrost_core::analyzer::rust_facts::RustVisibility;
 use brokk_bifrost_core::retention_budget::{
     Accounted, AllocationCharge, BudgetRegion, RetainedBytes, RetentionBudget,
 };
@@ -3604,7 +3604,9 @@ pub(crate) fn register_export_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("cr_visibility", 1, flags, |context| {
         let visibility: String = context.get(0)?;
         Ok(
-            match decode_rust_visibility(&visibility).expect("valid persisted visibility") {
+            match super::super::persisted_rust_visibility(&visibility, "visibility")
+                .map_err(super::corrupt_function_input)?
+            {
                 RustVisibility::Public => "public",
                 RustVisibility::Private => "private",
                 RustVisibility::Crate => "crate",
@@ -3614,13 +3616,14 @@ pub(crate) fn register_export_functions(conn: &Connection) -> Result<()> {
     })?;
     conn.create_scalar_function("cr_visibility_segments", 1, flags, |context| {
         let visibility: String = context.get(0)?;
-        let segments =
-            match decode_rust_visibility(&visibility).expect("valid persisted visibility") {
-                RustVisibility::SelfModule => vec!["self".to_owned()],
-                RustVisibility::SuperModule => vec!["super".to_owned()],
-                RustVisibility::InPath(segments) => segments,
-                _ => Vec::new(),
-            };
+        let segments = match super::super::persisted_rust_visibility(&visibility, "visibility")
+            .map_err(super::corrupt_function_input)?
+        {
+            RustVisibility::SelfModule => vec!["self".to_owned()],
+            RustVisibility::SuperModule => vec!["super".to_owned()],
+            RustVisibility::InPath(segments) => segments,
+            _ => Vec::new(),
+        };
         Ok(serde_json::to_string(&segments).expect("visibility segments serialize"))
     })?;
     conn.create_scalar_function("cr_restriction", 3, flags, |context| {
@@ -3628,7 +3631,9 @@ pub(crate) fn register_export_functions(conn: &Connection) -> Result<()> {
         let module: String = context.get(1)?;
         let parent: Option<String> = context.get(2)?;
         Ok(
-            match decode_rust_visibility(&visibility).expect("valid persisted visibility") {
+            match super::super::persisted_rust_visibility(&visibility, "visibility")
+                .map_err(super::corrupt_function_input)?
+            {
                 RustVisibility::SelfModule => Some(module),
                 RustVisibility::SuperModule => Some(parent.unwrap_or_else(|| "crate".into())),
                 RustVisibility::InPath(segments) => Some(segments.join("::")),

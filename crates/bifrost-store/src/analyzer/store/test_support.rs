@@ -103,7 +103,11 @@ pub fn fully_populated_signature_metadata() -> SignatureMetadata {
     .with_return_type_text(Some("Registry<Map<String, Widget>>"))
     .with_return_type_identity(Some(return_type_identity))
     .with_parameter_type_identities(vec![Some(first_result_identity.clone()), None])
-    .with_result_type_identities(vec![first_result_identity, second_result_identity])
+    .with_result_type_identities(vec![
+        Some(first_result_identity),
+        None,
+        Some(second_result_identity),
+    ])
     .with_callable_override_modifier(CallableOverrideModifier::Override)
     .with_underlying_type_identity(Some(underlying_type_identity))
     .with_declaration_only(true)

@@ -30,11 +30,11 @@ impl QueryResult {
         else {
             return None;
         };
-        let total = unproven_total_by_overload
-            .get(overload)
-            .copied()
-            .unwrap_or_default();
-        if total > unproven_by_overload.get(overload).map_or(0, BTreeSet::len) {
+        if FuzzyResult::unproven_sample_truncated(
+            unproven_by_overload,
+            unproven_total_by_overload,
+            overload,
+        ) {
             return None;
         }
         Some(CompleteUsageAnswer { _private: () })
@@ -74,11 +74,11 @@ pub fn reusable_usage_answer_digest(
             || diagnostics.iter().any(|d| {
                 d.strategy != "source_admission" || d.reason_kind != "source_admission_refused"
             })
-            || unproven_total_by_overload
-                .get(overload)
-                .copied()
-                .unwrap_or_default()
-                > unproven_by_overload.get(overload).map_or(0, BTreeSet::len)
+            || FuzzyResult::unproven_sample_truncated(
+                unproven_by_overload,
+                unproven_total_by_overload,
+                overload,
+            )
         {
             return None;
         }

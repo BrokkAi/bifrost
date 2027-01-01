@@ -130,9 +130,13 @@ pub(crate) fn call_lsp_with_build_cancellation(
                 completed, total,
             ));
         }
-        Err(LspRefusal::ResolutionNotPrepared { missing_count }) => {
+        Err(LspRefusal::ResolutionNotPrepared {
+            cause,
+            missing_count,
+        }) => {
             return Err(SearchToolsServiceError::resolution_not_prepared(
                 missing_count,
+                cause,
             ));
         }
         Err(LspRefusal::ResolutionCancelled) => {

@@ -502,4 +502,103 @@ export function caller(): void { moduleFunction(); }
         assert_eq!(partial.omitted, 1);
         assert!(!partial.fully_retained);
     }
+
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationResult;
+    use brokk_bifrost_test_macros::hardwon;
+
+    const TS: &str = "function helper() { return 1; }
+class I {
+    act: () => number = helper;
+    run() { helper(); return this.act(); }
+}";
+
+    #[hardwon("#23066: outgoing projection promoted a field to its enclosing class")]
+    #[test]
+    fn outgoing_parented_field_is_omitted() {
+        let fixture = AnalyzerFixture::new_for_language(Language::TypeScript, &[("app.ts", TS)]);
+        let analyzer = fixture.analyzer.analyzer();
+        let field = analyzer.definitions("I.act").next().unwrap();
+        assert!(field.is_field());
+        assert!(analyzer.parent_of(&field).unwrap().is_class());
+        let helper = analyzer.definitions("helper").next().unwrap();
+        let mixed = resolve_outgoing_call_candidate(
+            analyzer,
+            DefinitionLookupStatus::Ambiguous,
+            vec![helper.clone(), field.clone()],
+        );
+        assert_eq!(mixed.callees, [helper]);
+        assert_eq!(mixed.omitted, 1);
+        assert!(!mixed.fully_retained);
+        let single = resolve_outgoing_call_candidate(
+            analyzer,
+            DefinitionLookupStatus::Resolved,
+            vec![field],
+        );
+        assert!(single.callees.is_empty());
+        assert_eq!(single.omitted, 1);
+    }
+
+    fn outgoing_run(
+        name: &str,
+        language: Language,
+        path: &str,
+        source: &str,
+    ) -> CallRelationResult {
+        let fixture = AnalyzerFixture::new_for_language(language, &[(path, source)]);
+        let analyzer = fixture.analyzer.analyzer();
+        brokk_bifrost_analysis::test_support::ensure_analyzer_resolution(analyzer);
+        let caller = analyzer.definitions(name).next().unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        CallRelationService::outgoing(analyzer, scope.token(), &caller, 16)
+    }
+
+    fn assert_only_helper(result: CallRelationResult) {
+        assert_eq!(result.sites.len(), 1, "{result:#?}");
+        assert_eq!(result.sites[0].callee.short_name(), "helper");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == CallRelationDiagnosticCode::CandidatesOmitted),
+            "{result:#?}"
+        );
+    }
+
+    #[hardwon("#23066: a TypeScript field call reported a proven constructor")]
+    #[test]
+    fn outgoing_typescript_field_omits_owner() {
+        assert_only_helper(outgoing_run("I.run", Language::TypeScript, "app.ts", TS));
+    }
+
+    #[hardwon("#23066: a Python field call reported a proven constructor")]
+    #[test]
+    fn outgoing_python_field_omits_owner() {
+        let python = "def helper(): return 1
+class I:
+    def __init__(self):
+        self.act = helper
+    def run(self):
+        helper()
+        return self.act()
+";
+        assert_only_helper(outgoing_run(
+            "app.I.run",
+            Language::Python,
+            "app.py",
+            python,
+        ));
+    }
+
+    #[test]
+    fn outgoing_scala_primary_constructor_reaches_class() {
+        let result = outgoing_run(
+            "App$.run",
+            Language::Scala,
+            "App.scala",
+            "class Gadget(x: Int)\nobject App { def run() = new Gadget(1) }\n",
+        );
+        assert_eq!(result.sites.len(), 1, "{result:#?}");
+        assert_eq!(result.sites[0].callee.short_name(), "Gadget");
+        assert!(result.sites[0].callee.is_class());
+    }
 }

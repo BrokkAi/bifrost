@@ -184,6 +184,7 @@ pub struct GoEmbeddingFact {
 /// absence of this family is not evidence that the file declares nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoSourceFacts {
+    pub linknames: Vec<GoLinkname>,
     pub types: Vec<GoSourceTypeFact>,
     pub declarations: Vec<GoTypeDeclarationFact>,
     pub aliases: Vec<GoAliasFact>,
@@ -202,6 +203,84 @@ pub struct GoSourceFacts {
     pub membership_digest: Option<[u8; 32]>,
 }
 
+/// A directive in source order. Its position in the vector is its ordinal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoLinkname {
+    pub local_name: String,
+    pub target: Option<String>,
+}
+
+impl GoLinkname {
+    /// Go noder accepts a literal space after the pragma, then uses strings.Fields.
+    pub fn from_comment(comment: &str) -> Option<Self> {
+        let mut fields = comment.strip_prefix("//go:linkname ")?.split_whitespace();
+        let local_name = fields.next()?;
+        let target = fields.next();
+        fields.next().is_none().then(|| Self {
+            local_name: local_name.to_owned(),
+            target: target.map(str::to_owned),
+        })
+    }
+
+    fn identifier_char(c: char) -> bool {
+        c == '_' || c.is_alphanumeric()
+    }
+
+    /// A qualifier containing linker syntax can name multiple types, as in
+    /// go:itab.*example.org/p.T,example.org/p.I. Only use simple paths to
+    /// exclude other declarations, even when the final component looks plain.
+    pub fn is_pure_import_path(path: &str) -> bool {
+        !path.is_empty()
+            && path
+                .chars()
+                .all(|c| Self::identifier_char(c) || matches!(c, '/' | '.' | '-' | '~' | '%'))
+    }
+
+    /// Only a simple import path with a plain package.symbol tail has an unambiguous lookup key.
+    /// Complex symbols share a bucket so receivers, wrappers and compiler
+    /// suffixes cannot hide a declaration behind a different final component.
+    pub fn target_name(&self) -> Option<&str> {
+        let target = self.target.as_deref()?;
+        let plain = |s: &str| {
+            s.starts_with(|c: char| !c.is_numeric()) && s.chars().all(Self::identifier_char)
+        };
+        let Some((path, name)) = target.rsplit_once('.') else {
+            return Some(target);
+        };
+        if plain(name)
+            && Self::is_pure_import_path(path)
+            && path.rsplit('/').next().is_some_and(plain)
+        {
+            Some(name)
+        } else {
+            Some("")
+        }
+    }
+
+    /// Return the text before each matching whole identifier in a linker
+    /// symbol, excluding its initial token and slash-adjacent path components.
+    pub fn symbol_prefixes<'a>(target: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let mut rest = target;
+        std::iter::from_fn(move || {
+            rest = rest.trim_start_matches(|c| !Self::identifier_char(c));
+            if rest.is_empty() {
+                return None;
+            }
+            let before = &target[..target.len() - rest.len()];
+            let (token, after) = rest.split_at(
+                rest.find(|c| !Self::identifier_char(c))
+                    .unwrap_or(rest.len()),
+            );
+            rest = after;
+            Some((before, token, after))
+        })
+        .skip(1)
+        .filter_map(move |(before, token, after)| {
+            (token == name && !before.ends_with('/') && !after.starts_with('/')).then_some(before)
+        })
+    }
+}
+
 impl GoSourceFacts {
     pub fn estimated_retained_bytes(&self) -> usize {
         let mut bytes = self.types.capacity() * std::mem::size_of::<GoSourceTypeFact>()
@@ -210,6 +289,11 @@ impl GoSourceFacts {
             + self.fields.capacity() * std::mem::size_of::<GoFieldFact>()
             + self.callables.capacity() * std::mem::size_of::<GoCallableFact>()
             + self.embeddings.capacity() * std::mem::size_of::<GoEmbeddingFact>();
+        bytes += self.linknames.capacity() * std::mem::size_of::<GoLinkname>();
+        for directive in &self.linknames {
+            bytes += directive.local_name.capacity()
+                + directive.target.as_ref().map_or(0, String::capacity);
+        }
         bytes += self
             .fields
             .iter()

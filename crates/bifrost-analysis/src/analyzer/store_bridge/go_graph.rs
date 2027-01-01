@@ -189,19 +189,33 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
                         .replace('\\', "/"),
                 }
             } else {
-                operation.go_graph_file_exclusion_for_domain(
+                match operation.go_graph_file_exclusion_for_domain(
                     &self.base_profile,
                     &path,
                     placement_context.as_ref().map(|context| context.context_id),
                     module.map(|module| module.workspace_dir.as_path()),
                     module.map(|module| module.import_path.as_str()),
-                )?
+                    cancellation,
+                ) {
+                    Ok(reason) => reason,
+                    Err(error) if error.is_cancelled() => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             };
             skipped.insert(file.clone(), reason);
         }
         for group in groups.values_mut() {
             group.sort();
             group.dedup();
+        }
+        if cancellation.is_cancelled() {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
         }
         Ok(SelectedResolutionOperationOutcome::Native(
             GraphStageAdmission {

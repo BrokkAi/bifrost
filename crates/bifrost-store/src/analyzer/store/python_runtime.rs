@@ -700,7 +700,7 @@ impl AnalyzerStore {
         let csharp_rule_budget = self.retention_budget().clone();
         self.conn.execute(move |conn| -> Result<(PythonRuntimeProviderPublication, Option<super::PublishedSemanticPackActiveSet>)> {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new("Python runtime provider publication cancelled"));
+                return Err(StoreError::cancelled("Python runtime provider publication cancelled"));
             }
             let mut _retained_rust_write = None;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -760,7 +760,7 @@ impl AnalyzerStore {
                 let new_oid = replacement.as_ref().map(|row| row.content_oid.to_string());
                 if old.as_ref().map(|(_, oid)| oid) != new_oid.as_ref() {
                     if cancellation.is_cancelled() {
-                        return Err(StoreError::new("Python runtime provider publication cancelled"));
+                        return Err(StoreError::cancelled("Python runtime provider publication cancelled"));
                     }
                     let closed = old.map(|(id, _)| id).into_iter().collect::<Vec<_>>();
                     let replacement = replacement.as_ref().map(|row| (WorkspaceInputKind::Configuration, row));
@@ -781,7 +781,7 @@ impl AnalyzerStore {
             }
 
             if cancellation.is_cancelled() {
-                return Err(StoreError::new("Python runtime provider publication cancelled"));
+                return Err(StoreError::cancelled("Python runtime provider publication cancelled"));
             }
             let inserted = tx.prepare_cached("INSERT OR IGNORE INTO python_runtime_acquisitions(
                    workspace_id, lang, generation, revision, evidence_digest
@@ -810,7 +810,7 @@ impl AnalyzerStore {
                 insert_environments(&tx, acquisition_id, &environments, &cancellation)?;
             }
             if cancellation.is_cancelled() {
-                return Err(StoreError::new("Python runtime provider publication cancelled"));
+                return Err(StoreError::cancelled("Python runtime provider publication cancelled"));
             }
             let published = desired.map(|active_set| {
                 let generation = Self::write_semantic_pack_active_set_on(
@@ -983,7 +983,7 @@ fn insert_environments(
 ) -> Result<()> {
     for environment in environments {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Python runtime provider publication cancelled",
             ));
         }
@@ -1047,7 +1047,7 @@ fn insert_declared_environment(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     if cancellation.is_cancelled() {
-        return Err(StoreError::new(
+        return Err(StoreError::cancelled(
             "Python runtime provider publication cancelled",
         ));
     }
@@ -1314,7 +1314,7 @@ fn insert_artifacts(
 ) -> Result<()> {
     for artifact in &environment.artifacts {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new(
+            return Err(StoreError::cancelled(
                 "Python runtime provider publication cancelled",
             ));
         }
@@ -1352,7 +1352,7 @@ fn insert_artifacts(
         let mut member_ids = Vec::with_capacity(artifact.members.len());
         for member in &artifact.members {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new(
+                return Err(StoreError::cancelled(
                     "Python runtime provider publication cancelled",
                 ));
             }
@@ -1400,7 +1400,7 @@ fn insert_artifacts(
         }
         for provider in &artifact.providers {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new(
+                return Err(StoreError::cancelled(
                     "Python runtime provider publication cancelled",
                 ));
             }
@@ -1432,7 +1432,7 @@ fn insert_artifacts(
         }
         for frontier in &environment.frontiers {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new(
+                return Err(StoreError::cancelled(
                     "Python runtime provider publication cancelled",
                 ));
             }
@@ -2101,6 +2101,28 @@ mod tests {
     use super::*;
     use crate::analyzer::store::planner_statistics::tests::{explain_pin, pinned};
     use crate::analyzer::store::{AnalyzerStore as ConcreteAnalyzerStore, WorkspaceId};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23322: Python runtime environment insertion returned untyped StoreError on cancellation, so is_cancelled() was false"
+    )]
+    fn typed_cancellation_python_runtime() {
+        let environment = PythonRuntimeEnvironmentInput {
+            source_scope: PathBuf::from("src"),
+            status: PythonRuntimeStatus::ArchiveVerified,
+            diagnostic: None,
+            artifacts: vec![],
+            frontiers: vec![],
+            declared_environment: None,
+            project_config: None,
+        };
+        let cancellation = crate::CancellationToken::new();
+        cancellation.cancel();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        let err = insert_environments(&tx, 1, &[environment], &cancellation).unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

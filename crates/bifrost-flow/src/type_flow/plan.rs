@@ -908,6 +908,78 @@ fn field_atom_survives(
     })
 }
 
+/// Install one unmodeled-predicate remainder on both arms, until their join,
+/// for each binding a guard's condition handed to a call or saved. A condition
+/// can reach one binding through several calls, and each binding gets exactly
+/// one remainder.
+///
+/// `GuardBindings` has already decided which bindings a handed value may
+/// still equal at the decision. Only a lexical assignment ends that: any other
+/// possible write leaves the remainder in place, which only adds uncertainty.
+#[allow(clippy::too_many_arguments)]
+fn install_guard_remainders(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    tables: &mut SeedTables,
+    guard: &GuardFact,
+    mut constrained: Vec<ValueId>,
+    class_sources: &[(&ClassIdentity, &Vec<ValueFlowSourceId>)],
+    joins: &mut Option<Postdominators<ProgramPointId>>,
+    cfg_budget: &mut CfgAlgorithmBudget,
+    cancellation: &CancellationToken,
+    source_evidence: &mut HashMap<ValueFlowSourceId, (ClassAtom, SourceSiteKind)>,
+    unknown_sources: &mut Vec<ValueFlowSourceId>,
+    kills: &mut Vec<ValueFlowEdgeKillSpec>,
+) -> Result<(), TypeFlowPlanError> {
+    if class_sources.is_empty() {
+        return Ok(());
+    }
+    // `p(x, x)` constrains one binding once.
+    constrained.sort_unstable();
+    constrained.dedup();
+    if constrained.is_empty() {
+        return Ok(());
+    }
+    let join = guard_join(procedure, joins, cfg_budget, cancellation, guard)?;
+    for binding in constrained {
+        let carrier = binding_carrier(procedure, binding);
+        let point = procedure
+            .point_handle(guard.point)
+            .expect("a retained guard point is live");
+        let id = push_guard_remainder(
+            workspace,
+            procedure,
+            tables,
+            guard,
+            &point,
+            &carrier,
+            UnknownReason::UnmodeledPredicate,
+            class_sources
+                .iter()
+                .flat_map(|(_, sources)| sources.iter().copied())
+                .collect(),
+        );
+        source_evidence.insert(
+            id,
+            (
+                ClassAtom::Unknown(UnknownReason::UnmodeledPredicate),
+                SourceSiteKind::ConditionalNarrowingGuard,
+            ),
+        );
+        unknown_sources.push(id);
+        if let Some(join) = join {
+            kill_at_predecessors(
+                procedure,
+                kills,
+                join,
+                &carrier,
+                tables.source_lists.intern(vec![id]),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn guard_transfers(
     workspace: &WorkspaceAnalyzer,
@@ -977,6 +1049,44 @@ fn guard_transfers(
                 .iter()
                 .map(|(class, _)| *class)
                 .collect::<Vec<_>>();
+            let outcome = if matches!(guard.predicate, GuardPredicate::Opaque { .. }) {
+                let outcome = adapter
+                    .call_guard_narrowing(
+                        workspace,
+                        procedure,
+                        guard,
+                        &classes,
+                        &member_lookup,
+                        cancellation,
+                    )
+                    .map_err(|_| TypeFlowPlanError::Cancelled)?;
+                poll_cancellation()?;
+                outcome
+            } else {
+                CallGuardOutcome::NoConstraint
+            };
+            let mut constrained = bindings.saved_for_guard(guard_index).to_vec();
+            constrained.extend(bindings.nested_actuals_for_guard(guard_index));
+            if let CallGuardOutcome::Unmodeled { values } = &outcome {
+                for &value in values {
+                    constrained.extend(bindings.tested_actual_for_guard(guard_index, value));
+                }
+                constrained.extend(bindings.tested_spread_for_guard(guard_index));
+            }
+            install_guard_remainders(
+                workspace,
+                procedure,
+                tables,
+                guard,
+                constrained,
+                &class_sources,
+                &mut joins,
+                &mut cfg_budget,
+                cancellation,
+                &mut source_evidence,
+                &mut unknown_sources,
+                &mut kills,
+            )?;
             let mut predicate_target = None;
             let mut replacement_inputs = None;
             let (binding, call_verdicts) = match guard.predicate {
@@ -990,112 +1100,39 @@ fn guard_transfers(
                 GuardPredicate::ValueEquality { .. } | GuardPredicate::ValueOrdering { .. } => {
                     continue;
                 }
-                GuardPredicate::Opaque { .. } => {
-                    let outcome = adapter.call_guard_narrowing(
-                        workspace,
-                        procedure,
-                        guard,
-                        &classes,
-                        &member_lookup,
-                    );
-                    poll_cancellation()?;
-                    match outcome {
-                        CallGuardOutcome::NoConstraint => continue,
-                        CallGuardOutcome::Narrowed { value, verdicts } => (
+                GuardPredicate::Opaque { .. } => match outcome {
+                    CallGuardOutcome::NoConstraint => continue,
+                    CallGuardOutcome::Narrowed { value, verdicts } => (
+                        bindings.binding_at_point(guard.point, value),
+                        Some(verdicts),
+                    ),
+                    CallGuardOutcome::Intersected {
+                        value,
+                        verdicts,
+                        target,
+                    } => {
+                        predicate_target = Some(target);
+                        (
                             bindings.binding_at_point(guard.point, value),
                             Some(verdicts),
-                        ),
-                        CallGuardOutcome::Intersected {
-                            value,
-                            verdicts,
-                            target,
-                        } => {
-                            predicate_target = Some(target);
-                            (
-                                bindings.binding_at_point(guard.point, value),
-                                Some(verdicts),
-                            )
-                        }
-                        CallGuardOutcome::Replaced { value, target } => {
-                            predicate_target = Some(target);
-                            replacement_inputs = Some(
-                                class_sources
-                                    .iter()
-                                    .flat_map(|(_, sources)| sources.iter().copied())
-                                    .chain(unknown_sources.iter().copied())
-                                    .collect::<Vec<_>>(),
-                            );
-                            (
-                                bindings.binding_at_point(guard.point, value),
-                                Some(vec![NarrowingVerdict::Drop; classes.len()]),
-                            )
-                        }
-                        // The developer's condition constrains this value in a
-                        // way the engine cannot name. That holds on both arms:
-                        // `if p(x)` and `if not p(x)` each say something the
-                        // candidate set does not express. The remainder rides
-                        // the guarded binding until the arms reconverge.
-                        CallGuardOutcome::Unmodeled { values } => {
-                            // With no named candidate there is no completeness
-                            // claim to weaken. Keep the existing unknown atoms;
-                            // a conditional remainder needs a concrete trigger.
-                            let mut constrained = values
-                                .into_iter()
-                                .filter_map(|value| bindings.binding_at_point(guard.point, value))
-                                .collect::<Vec<_>>();
-                            // `p(x, x)` constrains one binding once.
-                            constrained.sort_unstable();
-                            constrained.dedup();
-                            if class_sources.is_empty() || constrained.is_empty() {
-                                continue;
-                            }
-                            let join = guard_join(
-                                procedure,
-                                &mut joins,
-                                &mut cfg_budget,
-                                cancellation,
-                                guard,
-                            )?;
-                            for binding in constrained {
-                                let carrier = binding_carrier(procedure, binding);
-                                let point = procedure
-                                    .point_handle(guard.point)
-                                    .expect("a retained guard point is live");
-                                let id = push_guard_remainder(
-                                    workspace,
-                                    procedure,
-                                    tables,
-                                    guard,
-                                    &point,
-                                    &carrier,
-                                    UnknownReason::UnmodeledPredicate,
-                                    class_sources
-                                        .iter()
-                                        .flat_map(|(_, sources)| sources.iter().copied())
-                                        .collect(),
-                                );
-                                source_evidence.insert(
-                                    id,
-                                    (
-                                        ClassAtom::Unknown(UnknownReason::UnmodeledPredicate),
-                                        SourceSiteKind::ConditionalNarrowingGuard,
-                                    ),
-                                );
-                                unknown_sources.push(id);
-                                if let Some(join) = join {
-                                    kill_at_predecessors(
-                                        procedure,
-                                        &mut kills,
-                                        join,
-                                        &carrier,
-                                        tables.source_lists.intern(vec![id]),
-                                    );
-                                }
-                            }
-                            continue;
-                        }
+                        )
                     }
-                }
+                    CallGuardOutcome::Replaced { value, target } => {
+                        predicate_target = Some(target);
+                        replacement_inputs = Some(
+                            class_sources
+                                .iter()
+                                .flat_map(|(_, sources)| sources.iter().copied())
+                                .chain(unknown_sources.iter().copied())
+                                .collect::<Vec<_>>(),
+                        );
+                        (
+                            bindings.binding_at_point(guard.point, value),
+                            Some(vec![NarrowingVerdict::Drop; classes.len()]),
+                        )
+                    }
+                    CallGuardOutcome::Unmodeled { .. } => continue,
+                },
                 GuardPredicate::ConstantBoolean { .. }
                 | GuardPredicate::ConstantEquality { .. }
                 | GuardPredicate::OrderedIntegerComparison { .. }
@@ -4330,20 +4367,36 @@ fn seed_call(
     call: &SemanticCallSite,
     tables: &mut SeedTables,
 ) {
-    if let Some(classes) = adapter.exact_call_result_class(workspace, procedure, call) {
-        for class in classes.iter().cloned() {
+    let constructor_seed = match adapter.exact_call_result_class(workspace, procedure, call) {
+        Ok(Some(classes)) => {
+            for class in classes.iter().cloned() {
+                seed_call_result(
+                    workspace,
+                    procedure,
+                    call,
+                    ClassAtom::Class(class),
+                    SourceSiteKind::ExactCallResult,
+                    false,
+                    tables,
+                );
+            }
+            None
+        }
+        Err(reason) => {
             seed_call_result(
                 workspace,
                 procedure,
                 call,
-                ClassAtom::Class(class),
-                SourceSiteKind::ExactCallResult,
+                ClassAtom::Unknown(reason),
+                SourceSiteKind::Unknown,
                 false,
                 tables,
             );
+            None
         }
-    } else {
-        let seed = adapter.constructed_class(workspace, procedure, call);
+        Ok(None) => Some(adapter.constructed_class(workspace, procedure, call)),
+    };
+    if let Some(seed) = constructor_seed {
         if matches!(seed, ClassSeed::NotApplicable) {
             let key = (procedure.durable_key(), call.id);
             if let Some(reason) = uncovered_reason(closure.coverage.get(&key)) {

@@ -1,9 +1,7 @@
 //! Recorded Rust unit closure, selected declaration-kind, and unseeded root classification queries.
 use super::super::{NonEmpty, RecordedContent, SelectedDependency};
 use crate::analyzer::Language;
-use brokk_bifrost_core::analyzer::rust_facts::{
-    RustCfgCondition, RustCfgInstruction, decode_rust_cfg_condition,
-};
+use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
 use brokk_bifrost_rust::selected_context::RustSelectedActivation;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::{
     DerivationKindId, DerivationQuestion,
@@ -410,6 +408,17 @@ fn path_dependency(content: &RecordedContent) -> NonEmpty<SelectedDependency> {
 }
 fn content_bytes(content: &RecordedContent) -> usize {
     std::mem::size_of::<RecordedContent>() + content.mount.path.len() + content.receipt_bytes
+}
+
+fn row_import_cfg(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<RustCfgCondition> {
+    crate::analyzer::store::persisted_rust_cfg(&row.get::<_, String>(column)?, "cfg condition")
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
 }
 
 /// Whether an import written under `condition` is in force at a reference.
@@ -1176,8 +1185,7 @@ FROM base",
             let candidates = statement.query_map(
                 params![params.mount_ordinal, params.semantic_key, params.name.as_ref(), params.summary.map(|(id, _)| id)],
                 |row| {
-                    let condition = decode_rust_cfg_condition(&row.get::<_, String>(5)?)
-                        .expect("persisted cfg encoding is valid");
+                    let condition = row_import_cfg(row, 5)?;
                     let unconditional = condition == RustCfgCondition::Always;
                     let activation = row_import_activation(row, &condition, 6, 7, 8)?;
                     let scope = (
@@ -1396,10 +1404,7 @@ ORDER BY unit.summary_id, placement.container_path",
                             && match row.get::<_, i64>(2)? {
                                 0 => true,
                                 1 => {
-                                    let condition = decode_rust_cfg_condition(
-                                        &row.get::<_, String>(3)?,
-                                    )
-                                    .expect("persisted cfg encoding is valid");
+                                    let condition = row_import_cfg(row, 3)?;
                                     row_import_activation(row, &condition, 4, 5, 6)?
                                         == RustSelectedActivation::Active
                                 }

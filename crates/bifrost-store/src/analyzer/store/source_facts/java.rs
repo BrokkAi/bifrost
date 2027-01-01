@@ -88,7 +88,7 @@ fn ascending(label: &str, keys: impl IntoIterator<Item = SourceDeclarationId>) -
     Ok(())
 }
 
-/// A type entry. `index` is the entry's type id: generic bases and arguments,
+/// A type entry. `index` is the entry's type id: generic qualifiers, bases and arguments,
 /// array elements and annotated inners must precede it.
 fn decode_type(index: usize, entry: &Value) -> Result<JavaTypeSyntaxFact> {
     let items = array(entry, "Java type")?;
@@ -101,7 +101,8 @@ fn decode_type(index: usize, entry: &Value) -> Result<JavaTypeSyntaxFact> {
     let earlier = |value: &Value, label: &str| type_ref(value, index, label);
     let shape = match tag(kind, "Java type kind")? {
         0 => {
-            let [_, _, parameter, absolute, path, scope] = tuple::<6>(entry, "Java named type")?;
+            let [_, _, parameter, absolute, path, scope, qualifier] =
+                tuple::<7>(entry, "Java named type")?;
             JavaTypeSyntaxShape::Named {
                 name: StructuredTypeName::new(
                     names(path, "Java type path")?,
@@ -111,6 +112,7 @@ fn decode_type(index: usize, entry: &Value) -> Result<JavaTypeSyntaxFact> {
                 .ok_or_else(|| {
                     StoreError::corrupt(format!("Java type {index} has an invalid name"))
                 })?,
+                qualifier: optional(qualifier, |id| earlier(id, "Java generic qualifier"))?,
                 parameter: optional(parameter, |id| {
                     declaration_ref(id, "Java type parameter declaration")
                 })?,
@@ -465,7 +467,7 @@ mod tests {
             (12, 13),
             (20, 40),
             (50, 90),
-            (52, 70),
+            (52, 60),
             (52, 56),
             (58, 59),
             (52, 70),
@@ -476,6 +478,7 @@ mod tests {
             (78, 89),
             (75, 90),
             (100, 120),
+            (52, 66),
         ];
         let rows = SourceFactRows::new(
             spans
@@ -503,6 +506,7 @@ mod tests {
                 4,
                 JavaTypeSyntaxShape::Named {
                     name: named(&["Number"], &[], false),
+                    qualifier: None,
                     parameter: None,
                 },
             ),
@@ -510,6 +514,7 @@ mod tests {
                 7,
                 JavaTypeSyntaxShape::Named {
                     name: named(&["List"], &[], false),
+                    qualifier: None,
                     parameter: None,
                 },
             ),
@@ -517,6 +522,7 @@ mod tests {
                 8,
                 JavaTypeSyntaxShape::Named {
                     name: named(&["T"], &[], false),
+                    qualifier: None,
                     parameter: Some(declaration(1)),
                 },
             ),
@@ -528,9 +534,17 @@ mod tests {
                 },
             ),
             (
+                17,
+                JavaTypeSyntaxShape::Named {
+                    name: named(&["List", "Entry"], &[], false),
+                    qualifier: Some(ty(3)),
+                    parameter: None,
+                },
+            ),
+            (
                 9,
                 JavaTypeSyntaxShape::Array {
-                    element: ty(3),
+                    element: ty(4),
                     dimensions: 2,
                 },
             ),
@@ -541,6 +555,7 @@ mod tests {
                 13,
                 JavaTypeSyntaxShape::Named {
                     name: named(&["java", "lang", "Runnable"], &["Types"], true),
+                    qualifier: None,
                     parameter: None,
                 },
             ),
@@ -558,12 +573,12 @@ mod tests {
                 ordinal: 0,
                 declaration: declaration(1),
                 name: "T".into(),
-                bounds: vec![ty(0), ty(5)],
+                bounds: vec![ty(0), ty(6)],
             }],
             callable_returns: vec![
                 JavaCallableReturnFact {
                     callable: declaration(2),
-                    ty: Some(ty(4)),
+                    ty: Some(ty(5)),
                 },
                 JavaCallableReturnFact {
                     callable: declaration(3),
@@ -581,7 +596,7 @@ mod tests {
                     returns: vec![JavaAnonymousReturnEntry {
                         return_occurrence: id(15),
                         object_creation_occurrence: id(14),
-                        declared_type: ty(8),
+                        declared_type: ty(9),
                     }],
                 },
                 JavaAnonymousReturnFact {
@@ -608,9 +623,9 @@ mod tests {
         assert_eq!(decoded, facts);
         assert!(decoded.valid_links(&rows));
         // The same payload is priced by the SQL view `source_java_declaration_costs`
-        // (checked against SQLite in the engine tests): 30 logical rows and the
+        // (checked against SQLite in the engine tests): 33 logical rows and the
         // UTF-8 length of every text value.
-        assert_eq!(cost(&decoded), (30, 33));
+        assert_eq!(cost(&decoded), (33, 42));
         assert_eq!(
             decode_arena(&encode_arena(&JavaSourceFacts::default())).unwrap(),
             JavaSourceFacts::default()
@@ -641,7 +656,16 @@ mod tests {
         dangling(&|facts| {
             facts.types[2].shape = JavaTypeSyntaxShape::Named {
                 name: named(&["T"], &[], false),
+                qualifier: None,
                 parameter: Some(declaration),
+            }
+        });
+        // A contained earlier name cannot stand in for its generic application.
+        dangling(&|facts| {
+            facts.types[4].shape = JavaTypeSyntaxShape::Named {
+                name: named(&["List", "Entry"], &[], false),
+                qualifier: Some(JavaSourceTypeId::new(1)),
+                parameter: None,
             }
         });
         // A type parameter whose spelling differs from its use.
@@ -702,7 +726,7 @@ mod tests {
             edit(&[0, 0, 1], json!("0")),
             edit(&[0, 0], json!([4])),
             edit(&[0, 0], json!([4, 0, null, false, ["Number"]])),
-            edit(&[0, 6], json!([11, 4, 0])),
+            edit(&[0, 7], json!([11, 4, 0])),
             edit(&[0, 0, 0], json!(-1)),
             edit(&[0, 0, 0], json!("4")),
             edit(&[0, 0, 3], json!(0)),
@@ -715,19 +739,23 @@ mod tests {
             edit(&[0, 3, 2], json!(9)),
             edit(&[0, 3, 3], json!([3])),
             edit(&[0, 3, 3], json!([1.5])),
-            edit(&[0, 4, 3], json!(0)),
-            edit(&[0, 4, 2], json!(4)),
+            edit(&[0, 4], json!([17, 0, null, false, ["List", "Entry"], []])),
+            edit(&[0, 4, 6], json!("3")),
+            edit(&[0, 4, 6], json!(4)),
+            edit(&[0, 4, 6], json!(5)),
+            edit(&[0, 5, 3], json!(0)),
             edit(&[0, 5, 2], json!(5)),
+            edit(&[0, 6, 2], json!(6)),
             // Type parameters.
             edit(&[1, 0], json!([1, 0, 0, "T"])),
             edit(&[1, 0, 2], json!(-1)),
             edit(&[1, 0, 3], json!("")),
             edit(&[1, 0, 3], json!(1)),
-            edit(&[1, 0, 4], json!([9])),
+            edit(&[1, 0, 4], json!([10])),
             edit(&[1], json!([[1, 0, 0, "T", []], [1, 0, 1, "U", []]])),
             edit(&[1], json!([[2, 0, 0, "T", []], [1, 0, 1, "U", []]])),
             // Callable returns.
-            edit(&[2, 0, 1], json!(9)),
+            edit(&[2, 0, 1], json!(10)),
             edit(&[2], json!([[3, null], [2, 4]])),
             edit(&[2], json!([[2, null], [2, 4]])),
             edit(&[2, 0], json!([2])),

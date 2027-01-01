@@ -799,10 +799,24 @@ pub enum PythonModuleMemberMutation {
 /// The walk classifies the module object itself, never a value read from one
 /// of its members: `os.getenv.__globals__` reaches the namespace again, and
 /// so does a file that imports only `getenv` (#23090). A file that never binds
-/// the module proves the absence vacuously. The walk does not see a module
-/// reached through an import call (#17770), through another object's
-/// attribute (#23090), or through `exec` in another file (#22765). The walk
-/// is iterative and bounded; exhausting the bound refuses every member.
+/// the module proves the absence vacuously.
+///
+/// An importer call -- any callee spelled `import_module` or `__import__`, or
+/// an import or identifier alias of one -- is a possible binding of the module
+/// it can return: a literal name, the top-level package of a literal
+/// `__import__` name with an empty fromlist, or any module for a dynamic name.
+/// Its result and identifier aliases of it take the rules above. Any other use
+/// of an importer function, any string naming one outside a docstring, and
+/// any use of a name that may hold `importlib`, `builtins` or `__builtins__`
+/// other than an ordinary member read, an identifier alias, a builtin
+/// `hasattr`/`getattr` with a literal name, or a pytest
+/// `MonkeyPatch.setattr`/`delattr`, is an escape. The walk does not see
+/// replaced importers or import hooks, an importer renamed and re-exported by
+/// another file, a module object re-exported by another file
+/// (`from loader import os`, #23090), helpers like `pkgutil.resolve_name`, a
+/// module reached through another object's attribute (#23090), or `exec` and
+/// `eval` (#22765). The walk is iterative and bounded; exhausting the bound
+/// refuses every member.
 pub fn python_module_member_mutation(
     root: Node<'_>,
     source: &str,
@@ -846,9 +860,11 @@ pub struct PythonModuleMutationFacts {
 
 /// What one complete walk of a file proves about every other module.
 ///
-/// A finding for a module starts only at an import bound to the module or to a
-/// dotted prefix of it, at a `mock.patch` target that names one of its members,
-/// or at a use of the `sys.modules` table. A file with a table use gets no
+/// An import can bind a module or a dotted prefix of it, or expose its
+/// namespace through a ModuleType member. Include the namespace owner in
+/// `bound`. Relative namespace imports escape every walk, so yield no reach.
+/// Other findings start at a `mock.patch` target naming a member or at a
+/// use of the `sys.modules` table. A file with a table use gets no
 /// reach, because the walk has to judge the table's keys for each module. In
 /// any other file the walk visits the same nodes whatever the module is, so
 /// `visited` is what its budget must admit.
@@ -913,17 +929,20 @@ pub fn python_module_mutation_facts_with_reach(
     max_nodes: usize,
 ) -> (PythonModuleMutationFacts, Option<PythonModuleMutationReach>) {
     let (facts, walk) = module_mutation_facts(root, source, source_module, module, max_nodes);
-    let reach = walk
-        .filter(|walk| !walk.uses_module_table)
-        .map(|walk| PythonModuleMutationReach {
-            bound: walk
-                .bindings
-                .iter()
-                .map(|binding| module_import_binding_name(binding).to_owned())
-                .collect(),
+    let reach = walk.filter(|walk| !walk.unrestricted_reach).map(|walk| {
+        let mut bound = walk.imports.bound;
+        for binding in &walk.bindings {
+            bound.insert(module_import_binding_name(binding).to_owned());
+            if let Some(NamespaceOwner::Absolute(owner)) = namespace_import_owner(binding) {
+                bound.insert(owner.into_owned());
+            }
+        }
+        PythonModuleMutationReach {
+            bound,
             patched: walk.patched.into_iter().map(str::to_owned).collect(),
             visited: walk.visited,
-        });
+        }
+    });
     (facts, reach)
 }
 
@@ -962,10 +981,11 @@ fn module_mutation_facts<'source>(
 
 /// What a walk that reached the file's end saw of every module.
 struct CompletedModuleWalk<'source> {
+    imports: ImportResults,
     bindings: Vec<crate::imports::PythonImportBinding>,
     /// Every `mock.patch` string target.
     patched: Vec<&'source str>,
-    uses_module_table: bool,
+    unrestricted_reach: bool,
     visited: usize,
 }
 
@@ -989,7 +1009,7 @@ fn walk_module_mutations<'source>(
 ) -> Result<CompletedModuleWalk<'source>, PythonModuleMemberMutation> {
     let mut budget = NodeBudget::new(max_nodes);
     let bindings = python_import_bindings_from_tree(root, source);
-    let Some(facts) =
+    let Some((facts, imports)) =
         python_sys_modules_aliases(root, source, source_module, module, &bindings, &mut budget)
     else {
         return Err(PythonModuleMemberMutation::Budget);
@@ -997,7 +1017,16 @@ fn walk_module_mutations<'source>(
     let table_aliases = &facts.aliases;
     let shadowed = |name: &str| facts.rebound_reflection_builtins.contains(name);
     let mut locals: HashMap<&str, Vec<_>> = HashMap::default();
+    let mut namespace_escapes = HashSet::new();
     for binding in &bindings {
+        if let Some(owner) = namespace_import_owner(binding)
+            && match owner {
+                NamespaceOwner::Relative => true,
+                NamespaceOwner::Absolute(name) => import_reaches_module(&name, module),
+            }
+        {
+            namespace_escapes.insert(binding.start_byte);
+        }
         if import_reaches_module(module_import_binding_name(binding), module) {
             locals
                 .entry(binding.local_name.as_str())
@@ -1006,11 +1035,62 @@ fn walk_module_mutations<'source>(
         }
     }
     let mut patched = Vec::new();
-    let mut uses_module_table = false;
+    let mut unrestricted_reach = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if !budget.visit() {
             return Err(PythonModuleMemberMutation::Budget);
+        }
+        if imports.escapes.contains(&node.id())
+            && let Some(stop) = on_finding(ModuleMutationFinding::Escape(node_source_range(node)))
+        {
+            return Err(stop);
+        }
+        let candidates = match node.kind() {
+            "call" => imports.calls.get(&node.id()),
+            "identifier" if !imports.aliases.is_empty() && importer_reference(node) => {
+                imports.aliases.get(normalized_name(node, source).as_ref())
+            }
+            _ => None,
+        };
+        if let Some(candidates) = candidates
+            && !tracked_module_read(node, &|target| {
+                imports
+                    .aliases
+                    .contains_key(normalized_name(target, source).as_ref())
+            })
+        {
+            // A dynamic result may be the module or any package above it.
+            for end in module
+                .match_indices('.')
+                .map(|(end, _)| end)
+                .chain([module.len()])
+            {
+                let prefix = &module[..end];
+                if candidates
+                    .iter()
+                    .any(|candidate| candidate.as_deref().is_none_or(|name| name == prefix))
+                    && let Some(finding) = module_binding_use(
+                        node,
+                        source,
+                        &bindings,
+                        table_aliases,
+                        module,
+                        Some(prefix),
+                        &shadowed,
+                    )
+                    && let Some(stop) = on_finding(finding)
+                {
+                    return Err(stop);
+                }
+            }
+        }
+        if matches!(node.kind(), "import_from_statement" | "import_statement")
+            && (namespace_escapes.contains(&node.start_byte())
+                || imports.namespace_imports.contains(&node.start_byte()))
+            && let Some(stop) = on_finding(ModuleMutationFinding::Escape(node_source_range(node)))
+        {
+            return Err(stop);
         }
         if node.kind() == "call"
             && let Some(target) = python_mock_patch_target(node, source, &bindings)
@@ -1037,7 +1117,7 @@ fn walk_module_mutations<'source>(
             && let Some(target) = python_mock_patch_dict_target(node, source)
             && python_plain_string_literal(target, source) == Some("sys.modules")
         {
-            uses_module_table = true;
+            unrestricted_reach = true;
             let proof = PythonSysModulesProofContext {
                 source,
                 source_module,
@@ -1091,7 +1171,7 @@ fn walk_module_mutations<'source>(
                         .child_by_field_name("attribute")
                         .is_some_and(|attribute| attribute.id() == node.id())
             }) {
-                uses_module_table |= name == "modules";
+                unrestricted_reach |= name == "modules";
                 continue;
             }
             let table_alias = table_aliases.contains(name);
@@ -1150,11 +1230,43 @@ fn walk_module_mutations<'source>(
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
+    let unrestricted_imports =
+        imports.dynamic || !imports.escapes.is_empty() || !imports.namespace_imports.is_empty();
     Ok(CompletedModuleWalk {
+        imports,
         bindings,
         patched,
-        uses_module_table,
+        unrestricted_reach: unrestricted_reach || unrestricted_imports,
         visited: budget.visited(),
+    })
+}
+
+enum NamespaceOwner<'a> {
+    Relative,
+    Absolute(std::borrow::Cow<'a, str>),
+}
+
+/// A structured FromImport leaf joins its module and single member with
+/// a dot. Splitting the last dot also conservatively treats an aliased
+/// dotted import like `import a.__dict__ as d` as a namespace import. An
+/// unaliased `import a.b.__dir__` binds only the root module `a`, which the
+/// walk tracks as an ordinary import.
+fn namespace_import_owner(
+    binding: &crate::imports::PythonImportBinding,
+) -> Option<NamespaceOwner<'_>> {
+    use brokk_bifrost_core::text_utils::nfkc_normalize;
+
+    if binding.consumed_attributes > 0 {
+        return None;
+    }
+    let (owner, member) = binding.qualified_name.rsplit_once('.')?;
+    if !module_type_member(&nfkc_normalize(member)) {
+        return None;
+    }
+    Some(if owner.starts_with('.') {
+        NamespaceOwner::Relative
+    } else {
+        NamespaceOwner::Absolute(nfkc_normalize(owner))
     })
 }
 
@@ -2348,7 +2460,42 @@ fn python_sys_modules_aliases<'tree>(
     module: &str,
     bindings: &[crate::imports::PythonImportBinding],
     budget: &mut NodeBudget,
-) -> Option<PythonSysModulesFacts<'tree>> {
+) -> Option<(PythonSysModulesFacts<'tree>, ImportResults)> {
+    // Importer recognition is a complement. Every static spelling of an
+    // importer name, and every use of a name that may hold an importer
+    // module, is classified after the walk; a form it does not follow escapes
+    // every module. Like the module aliases below, these are may-bindings,
+    // including across deferred execution.
+    let mut imports = ImportResults::default();
+    let mut function_seeds = PYTHON_IMPORTER_NAMES
+        .into_iter()
+        .map(|name| (name.to_owned(), name))
+        .collect::<Vec<_>>();
+    let mut module_seeds = vec!["__builtins__".to_owned()];
+    for binding in bindings {
+        let path =
+            brokk_bifrost_core::text_utils::nfkc_normalize(module_import_binding_name(binding));
+        let local = brokk_bifrost_core::text_utils::nfkc_normalize(&binding.local_name);
+        if let Some(name) = path
+            .rsplit('.')
+            .next()
+            .and_then(|last| PYTHON_IMPORTER_NAMES.into_iter().find(|name| last == *name))
+        {
+            function_seeds.push((local.into_owned(), name));
+        } else if matches!(path.as_ref(), "importlib" | "builtins") {
+            module_seeds.push(local.into_owned());
+        }
+        // `from importlib import __dict__` hands out the importer namespace.
+        if let Some(NamespaceOwner::Absolute(owner)) = namespace_import_owner(binding)
+            && matches!(owner.as_ref(), "importlib" | "builtins")
+        {
+            imports.namespace_imports.insert(binding.start_byte);
+        }
+    }
+    let mut references = HashMap::<String, Vec<Node<'_>>>::default();
+    let mut importer_attributes = Vec::new();
+    let mut builtins_attributes = Vec::new();
+    let mut import_edges = HashMap::<String, Vec<String>>::default();
     let mut aliases_from = HashMap::<String, Vec<String>>::default();
     let mut assignments = HashMap::<(usize, usize, String), Vec<Node<'_>>>::default();
     let mut binding_counts = HashMap::<(usize, usize, String), usize>::default();
@@ -2360,6 +2507,43 @@ fn python_sys_modules_aliases<'tree>(
     while let Some(node) = stack.pop() {
         if !budget.visit() {
             return None;
+        }
+        if node.kind() == "identifier"
+            && importer_reference(node)
+            && !is_name_binding_or_declaration(node)
+            && !is_parameter_binder(node)
+        {
+            references
+                .entry(normalized_name(node, source).into_owned())
+                .or_default()
+                .push(node);
+        }
+        if node.kind() == "attribute"
+            && let Some(member) = node.child_by_field_name("attribute")
+        {
+            let member = normalized_name(member, source);
+            if let Some(name) = PYTHON_IMPORTER_NAMES
+                .into_iter()
+                .find(|name| member == *name)
+            {
+                importer_attributes.push((node, name));
+            } else if member == "__builtins__" {
+                builtins_attributes.push(node);
+            }
+        }
+        // A string naming an importer can look it up by reflection on an
+        // object this walk does not follow. A docstring names nothing.
+        if matches!(node.kind(), "string" | "concatenated_string")
+            && node.parent().is_none_or(|parent| {
+                !matches!(
+                    parent.kind(),
+                    "expression_statement" | "concatenated_string"
+                )
+            })
+            && crate::decode_python_string_value(node, source)
+                .is_ok_and(|value| PYTHON_IMPORTER_NAMES.contains(&value.as_str()))
+        {
+            imports.escapes.insert(node.id());
         }
         // The builtin is proved only by the complement: every occurrence of
         // its name in the file is a direct call callee. Any other occurrence
@@ -2479,6 +2663,28 @@ fn python_sys_modules_aliases<'tree>(
                         .or_default()
                         .extend(target_names);
                 }
+                // Importer aliases look through parentheses and take the
+                // whole chain once, at its root.
+                let value = python_unwrap_parenthesized(value);
+                let names = targets
+                    .iter()
+                    .map(|target| normalized_name(*target, source).into_owned());
+                let root = assignment_root(node) == node;
+                if root && value.kind() == "identifier" {
+                    import_edges
+                        .entry(normalized_name(value, source).into_owned())
+                        .or_default()
+                        .extend(names);
+                } else if root
+                    && value.kind() == "attribute"
+                    && let Some(member) = value.child_by_field_name("attribute")
+                    && let member = normalized_name(member, source)
+                    && let Some(name) = PYTHON_IMPORTER_NAMES
+                        .into_iter()
+                        .find(|name| member == *name)
+                {
+                    function_seeds.extend(names.map(|target| (target, name)));
+                }
             }
         }
         let mut cursor = node.walk();
@@ -2523,7 +2729,420 @@ fn python_sys_modules_aliases<'tree>(
             }
         }
     }
-    Some(facts)
+    // Importer functions: a direct callee imports, an identifier alias is
+    // followed, and any other value use escapes. A name that also spells the
+    // builtin keeps `__import__` semantics.
+    let functions = propagate_importers(function_seeds, &import_edges);
+    let function_alias =
+        |target: Node<'_>| functions.contains_key(normalized_name(target, source).as_ref());
+    let mut importer_calls = Vec::new();
+    for (name, kinds) in &functions {
+        for &node in references.get(name).into_iter().flatten() {
+            for &kind in kinds {
+                importer_calls.extend(imports.record(
+                    node,
+                    source,
+                    kind == "__import__",
+                    &function_alias,
+                ));
+            }
+        }
+    }
+    for (attribute, kind) in importer_attributes {
+        importer_calls.extend(imports.record(
+            attribute,
+            source,
+            kind == "__import__",
+            &function_alias,
+        ));
+    }
+    // Follow all possible assignments. A second binding never clears the
+    // first, even when the two imports name different packages.
+    let mut pending = Vec::new();
+    for (id, targets) in imports.targets.drain() {
+        for candidate in &imports.calls[&id] {
+            for target in &targets {
+                pending.push((target.clone(), candidate.clone()));
+            }
+        }
+    }
+    imports.aliases = propagate_import_results(pending, &import_edges);
+    imports.dynamic |= imports
+        .aliases
+        .values()
+        .any(|candidates| candidates.contains(&None));
+    // Importer modules: `importlib`, `builtins`, `__builtins__`, an import
+    // result that may be one of them, and identifier aliases of those.
+    let may_hold_importer = |candidates: &HashSet<Option<String>>| {
+        candidates.iter().any(|candidate| {
+            candidate
+                .as_deref()
+                .is_none_or(|name| matches!(name, "importlib" | "builtins"))
+        })
+    };
+    let module_names = alias_closure(
+        module_seeds.into_iter().chain(
+            imports
+                .aliases
+                .iter()
+                .filter(|(_, candidates)| may_hold_importer(candidates))
+                .map(|(name, _)| name.clone()),
+        ),
+        &import_edges,
+    );
+    let module_alias =
+        |target: Node<'_>| module_names.contains(normalized_name(target, source).as_ref());
+    let shadowed = |name: &str| facts.rebound_reflection_builtins.contains(name);
+    let mut monkeypatched = Vec::new();
+    let module_uses = module_names
+        .iter()
+        .flat_map(|name| references.get(name).into_iter().flatten().copied())
+        .chain(builtins_attributes)
+        .chain(
+            importer_calls
+                .into_iter()
+                .filter(|call| imports.calls.get(&call.id()).is_some_and(may_hold_importer)),
+        );
+    for expression in module_uses {
+        match importer_module_use(expression, source, &shadowed, &module_alias) {
+            ImporterModuleUse::Followed => {}
+            ImporterModuleUse::Escape => {
+                imports.escapes.insert(expression.id());
+            }
+            ImporterModuleUse::MonkeyPatch(receiver) => monkeypatched.push((expression, receiver)),
+        }
+    }
+    {
+        let proof = PythonSysModulesProofContext {
+            source,
+            source_module,
+            module,
+            bindings,
+            facts: &facts,
+        };
+        for (expression, receiver) in monkeypatched {
+            if !python_monkeypatch_receiver(receiver, &proof) {
+                imports.escapes.insert(expression.id());
+            }
+        }
+    }
+    Some((facts, imports))
+}
+
+/// The importer functions recognized by name: `importlib.import_module` and
+/// the builtin `__import__`.
+const PYTHON_IMPORTER_NAMES: [&str; 2] = ["import_module", "__import__"];
+
+/// How one use of an expression that may hold an importer module is read.
+enum ImporterModuleUse<'tree> {
+    Followed,
+    Escape,
+    /// `<receiver>.setattr(module, "name", ...)`: followed only when the
+    /// receiver is a pytest `MonkeyPatch`.
+    MonkeyPatch(Node<'tree>),
+}
+
+/// An ordinary member read, an identifier alias or a discard is followed. So
+/// are the builtin `hasattr`, the builtin `getattr` with a plain literal
+/// ordinary name, and a pytest `MonkeyPatch.setattr`/`delattr` of a plain
+/// literal ordinary name. Every other use, including a `types.ModuleType`
+/// member such as `__dict__`, may hand out the importer, so it escapes.
+fn importer_module_use<'tree>(
+    expression: Node<'tree>,
+    source: &str,
+    shadowed: &dyn Fn(&str) -> bool,
+    alias: &dyn Fn(Node<'_>) -> bool,
+) -> ImporterModuleUse<'tree> {
+    let group = enclosing_group(expression);
+    let Some(parent) = group.parent() else {
+        return ImporterModuleUse::Escape;
+    };
+    if parent.kind() == "attribute" && parent.child_by_field_name("object") == Some(group) {
+        return match parent.child_by_field_name("attribute") {
+            Some(member) if !module_type_member(&normalized_name(member, source)) => {
+                ImporterModuleUse::Followed
+            }
+            _ => ImporterModuleUse::Escape,
+        };
+    }
+    if parent.kind() == "argument_list" {
+        let mut cursor = parent.walk();
+        let arguments = parent
+            .named_children(&mut cursor)
+            .filter(|argument| argument.kind() != "comment")
+            .collect::<Vec<_>>();
+        let member = arguments
+            .get(1)
+            .and_then(|key| python_plain_string_literal(*key, source))
+            .filter(|member| !module_type_member(member));
+        if arguments.first() == Some(&group)
+            && let Some(function) = parent
+                .parent()
+                .filter(|call| call.kind() == "call")
+                .and_then(|call| call.child_by_field_name("function"))
+        {
+            if function.kind() == "identifier" {
+                let name = normalized_name(function, source);
+                if !shadowed(&name)
+                    && (name == "hasattr" || (name == "getattr" && member.is_some()))
+                {
+                    return ImporterModuleUse::Followed;
+                }
+            } else if function.kind() == "attribute"
+                && member.is_some()
+                && let Some(method) = function.child_by_field_name("attribute")
+                && matches!(
+                    normalized_name(method, source).as_ref(),
+                    "setattr" | "delattr"
+                )
+                && let Some(receiver) = function.child_by_field_name("object")
+            {
+                return ImporterModuleUse::MonkeyPatch(receiver);
+            }
+        }
+        return ImporterModuleUse::Escape;
+    }
+    if tracked_module_read(group, alias) {
+        ImporterModuleUse::Followed
+    } else {
+        ImporterModuleUse::Escape
+    }
+}
+
+/// Whether `node` is the name a parameter binds, not a read.
+fn is_parameter_binder(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| match parent.kind() {
+        "parameters" | "lambda_parameters" | "list_splat_pattern" | "dictionary_splat_pattern" => {
+            true
+        }
+        "default_parameter" | "typed_default_parameter" => {
+            parent.child_by_field_name("name") == Some(node)
+        }
+        "typed_parameter" => parent.named_child(0) == Some(node),
+        _ => false,
+    })
+}
+
+/// `seeds` and every name an identifier alias chain reaches from them.
+fn alias_closure(
+    seeds: impl IntoIterator<Item = String>,
+    import_edges: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut names = HashSet::default();
+    let mut pending = seeds.into_iter().collect::<Vec<_>>();
+    while let Some(name) = pending.pop() {
+        if let Some(targets) = import_edges.get(&name)
+            && !names.contains(&name)
+        {
+            pending.extend(targets.iter().cloned());
+        }
+        names.insert(name);
+    }
+    names
+}
+
+fn importer_reference(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| {
+        !matches!(
+            p.kind(),
+            "import_statement" | "import_from_statement" | "aliased_import" | "dotted_name"
+        ) && p.child_by_field_name("attribute") != Some(node)
+            && !(p.kind() == "keyword_argument" && p.child_by_field_name("name") == Some(node))
+    })
+}
+
+/// The importer functions each name may hold. There are two, so every name's
+/// set stays small.
+fn propagate_importers<'a>(
+    mut pending: Vec<(String, &'a str)>,
+    import_edges: &HashMap<String, Vec<String>>,
+) -> HashMap<String, HashSet<&'a str>> {
+    let mut importers = HashMap::<String, HashSet<&str>>::default();
+    while let Some((name, path)) = pending.pop() {
+        if importers.entry(name.clone()).or_default().insert(path)
+            && let Some(targets) = import_edges.get(&name)
+        {
+            pending.extend(targets.iter().map(|target| (target.clone(), path)));
+        }
+    }
+    importers
+}
+
+/// More literal import results than this on one name widen it to any module.
+const MAX_IMPORT_RESULT_CANDIDATES: usize = 8;
+
+/// The import results each name may hold. A literal that is already present
+/// changes nothing, and a ninth distinct literal or an unknown result widens
+/// the name to any module, which absorbs everything after it. This join does
+/// not depend on the order of `pending`, and it bounds every name's set, so
+/// the propagation stays linear in the assignments.
+fn propagate_import_results(
+    mut pending: Vec<(String, Option<String>)>,
+    import_edges: &HashMap<String, Vec<String>>,
+) -> HashMap<String, HashSet<Option<String>>> {
+    let mut aliases = HashMap::<String, HashSet<Option<String>>>::default();
+    while let Some((name, candidate)) = pending.pop() {
+        let candidates = aliases.entry(name.clone()).or_default();
+        if candidates.contains(&None) || candidates.contains(&candidate) {
+            continue;
+        }
+        let candidate = if candidates.len() >= MAX_IMPORT_RESULT_CANDIDATES {
+            None
+        } else {
+            candidate
+        };
+        if candidate.is_none() {
+            candidates.clear();
+        }
+        candidates.insert(candidate.clone());
+        if let Some(targets) = import_edges.get(&name) {
+            pending.extend(
+                targets
+                    .iter()
+                    .map(|target| (target.clone(), candidate.clone())),
+            );
+        }
+    }
+    aliases
+}
+
+#[derive(Default)]
+struct ImportResults {
+    targets: HashMap<usize, Vec<String>>,
+    // None represents an unknown result, including relative imports.
+    calls: HashMap<usize, HashSet<Option<String>>>,
+    aliases: HashMap<String, HashSet<Option<String>>>,
+    escapes: HashSet<usize>,
+    /// Start bytes of import statements that bind an importer namespace.
+    namespace_imports: HashSet<usize>,
+    bound: HashSet<String>,
+    dynamic: bool,
+}
+
+fn normalized_name<'a>(node: Node<'_>, source: &'a str) -> Cow<'a, str> {
+    brokk_bifrost_core::text_utils::nfkc_normalize(node_text(node, source))
+}
+
+fn enclosing_group(mut node: Node<'_>) -> Node<'_> {
+    while let Some(parent) = node
+        .parent()
+        .filter(|p| p.kind() == "parenthesized_expression")
+    {
+        node = parent;
+    }
+    node
+}
+
+/// The absolute literal module name an importer call imports, and whether a
+/// `__import__` call may return that module rather than its top-level package:
+/// it does when its `fromlist` is not statically empty.
+fn importer_literal(call: Node<'_>, source: &str, builtin: bool) -> Option<(String, bool)> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let mut name = None;
+    let mut returns_named = false;
+    let mut position = 0;
+    for argument in arguments.named_children(&mut cursor) {
+        let (key, value) = match argument.kind() {
+            "comment" => continue,
+            "list_splat" | "dictionary_splat" => return None,
+            "keyword_argument" => {
+                let key = normalized_name(argument.child_by_field_name("name")?, source);
+                (key, argument.child_by_field_name("value")?)
+            }
+            _ => {
+                position += 1;
+                let key = match position {
+                    1 => "name",
+                    4 => "fromlist",
+                    5 => "level",
+                    _ => "",
+                };
+                (Cow::Borrowed(key), argument)
+            }
+        };
+        let value = python_unwrap_parenthesized(value);
+        match key.as_ref() {
+            "name" => {
+                if name.is_some() {
+                    return None;
+                }
+                name = Some(crate::decode_python_string_value(value, source).ok()?);
+            }
+            "fromlist" => {
+                returns_named |= !matches!(value.kind(), "none" | "false")
+                    && !(matches!(value.kind(), "list" | "tuple" | "dictionary")
+                        && value.named_child_count() == 0);
+            }
+            "level"
+                if builtin && (value.kind() != "integer" || node_text(value, source) != "0") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let name = name.filter(|name| !name.is_empty() && !name.starts_with('.'))?;
+    Some((name, !builtin || returns_named))
+}
+
+impl ImportResults {
+    /// Record one importer reference: the call it makes, when it is a direct
+    /// callee. A write target replaces the importer, which this proof does not
+    /// model; an identifier alias or a discard is followed; any other use
+    /// escapes.
+    fn record<'tree>(
+        &mut self,
+        reference: Node<'tree>,
+        source: &str,
+        builtin: bool,
+        alias: &dyn Fn(Node<'_>) -> bool,
+    ) -> Option<Node<'tree>> {
+        let expression = enclosing_group(reference);
+        let Some(call) = expression.parent().filter(|p| {
+            p.kind() == "call" && p.child_by_field_name("function") == Some(expression)
+        }) else {
+            if !is_binding_target(expression) && !tracked_module_read(expression, alias) {
+                self.escapes.insert(reference.id());
+            }
+            return None;
+        };
+        if let Some(parent) = call
+            .parent()
+            .filter(|p| p.kind() == "assignment" && p.child_by_field_name("right") == Some(call))
+        {
+            let (targets, _) = crate::imports::python_assignment_chain(assignment_root(parent));
+            if targets.iter().all(|n| n.kind() == "identifier") {
+                self.targets.insert(
+                    call.id(),
+                    targets
+                        .iter()
+                        .map(|n| normalized_name(*n, source).into_owned())
+                        .collect(),
+                );
+            }
+        }
+        let candidates = self.calls.entry(call.id()).or_default();
+        let Some((module, returns_named)) = importer_literal(call, source, builtin) else {
+            self.dynamic = true;
+            candidates.insert(None);
+            return Some(call);
+        };
+        // `__import__("a.b")` returns `a` unless its fromlist is non-empty.
+        let root = builtin
+            .then(|| module.split_once('.').map(|(root, _)| root.to_owned()))
+            .flatten();
+        let named = root.is_none() || returns_named;
+        if let Some(root) = root {
+            self.bound.insert(root.clone());
+            candidates.insert(Some(root));
+        }
+        if named {
+            self.bound.insert(module.clone());
+            candidates.insert(Some(module));
+        }
+        Some(call)
+    }
 }
 
 fn python_sys_modules_read_use(
@@ -2532,26 +3151,38 @@ fn python_sys_modules_read_use(
     aliases: &HashSet<String>,
     shadowed: &dyn Fn(&str) -> bool,
 ) -> Option<ModuleMutationFinding> {
-    if read.parent().is_some_and(|parent| {
+    if tracked_module_read(read, &|target| aliases.contains(node_text(target, source))) {
+        return None;
+    }
+    module_expression_use(read, source, shadowed)
+}
+
+fn assignment_root(mut node: Node<'_>) -> Node<'_> {
+    while let Some(parent) = node
+        .parent()
+        .filter(|p| p.kind() == "assignment" && p.child_by_field_name("right") == Some(node))
+    {
+        node = parent;
+    }
+    node
+}
+
+fn tracked_module_read(read: Node<'_>, tracked: &dyn Fn(Node<'_>) -> bool) -> bool {
+    read.parent().is_some_and(|parent| {
         parent.kind() == "assignment"
             && parent
                 .child_by_field_name("right")
                 .is_some_and(|right| right.id() == read.id())
-            && crate::imports::python_assignment_chain(parent)
+            && crate::imports::python_assignment_chain(assignment_root(parent))
                 .0
                 .iter()
-                .all(|target| {
-                    target.kind() == "identifier" && aliases.contains(node_text(*target, source))
-                })
+                .all(|target| target.kind() == "identifier" && tracked(*target))
     }) || read.parent().is_some_and(|parent| {
         parent.kind() == "expression_statement"
             && parent
                 .named_child(0)
                 .is_some_and(|expression| expression.id() == read.id())
-    }) {
-        return None;
-    }
-    module_expression_use(read, source, shadowed)
+    })
 }
 
 /// The builtins whose module argument the scan reads as a member access.
@@ -3472,6 +4103,18 @@ mod tests {
             "missing",
         ];
         for (source, excluded) in [
+            (
+                "import importlib\nimportlib.import_module('a.b').x = f\n",
+                7,
+            ),
+            ("__import__('a.b').x = f\n", 6),
+            ("__import__(name).x = f\n", 0),
+            ("import importlib\nimp = importlib.import_module\n", 9),
+            ("import importlib\nimp = [importlib.import_module]\n", 0),
+            ("from importlib import *\nimport_module('a.b').x = f\n", 7),
+            ("obj.import_module(name).x = f\n", 0),
+            ("vars(__builtins__)\n", 0),
+            ("getattr(x, '__import__')\n", 0),
             ("import os\nvalue = os.getcwd()\n", 8),
             ("import a.b\na.b.c = fake\n", 6),
             ("import a.b as x\nx.c.d = fake\n", 7),
@@ -3898,6 +4541,293 @@ mod module_member_tests {
             ),
             "a member's own namespace is not the module's"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23090: from-import of a ModuleType member (from os import __dict__) replaced module members without refusing them"
+    )]
+    fn namespace_imports_escape() {
+        for source in [
+            "from os import __dict__ as d\nd['getenv'] = f",
+            "from os import __setattr__ as s\ns('getenv', f)",
+            "from os import (getenv, __dict__ as d, __setattr__ as s)",
+            "def f():\n    from os import __dict__",
+            "from \u{ff4f}s import __\u{ff44}ict__",
+            "from . import __dict__",
+            "from .pkg import __class__",
+        ] {
+            for module in ["os", "os.path"] {
+                assert!(
+                    matches!(
+                        mutation_in(source, module, "getenv"),
+                        Some(PythonModuleMemberMutation::Escape(_))
+                    ),
+                    "{source}: {module}"
+                );
+            }
+            if source.starts_with("from .") {
+                assert!(mutation_in(source, "other", "x").is_some());
+            } else {
+                let tree = crate::declarations::parse_python_tree(source).unwrap();
+                let (_, reach) = python_module_mutation_facts_with_reach(
+                    tree.root_node(),
+                    source,
+                    "test",
+                    "other",
+                    4096,
+                );
+                let reach = reach.unwrap();
+                assert!(reach.excludes("other", 4096));
+                assert!(!reach.excludes("os", 4096));
+                assert!(!reach.excludes("os.path", 4096));
+            }
+        }
+        for source in [
+            "from os.path import __dict__",
+            "from os import getenv",
+            "from os import path",
+        ] {
+            assert_eq!(mutation_in(source, "os", "getenv"), None, "{source}");
+        }
+        // An unaliased dotted import binds its root package, not a namespace.
+        assert!(matches!(
+            mutation_in("import pkg.sub.__dir__\npkg.handler = f", "pkg", "handler"),
+            Some(PythonModuleMemberMutation::Write(_))
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22765: writes through importlib.import_module/__import__ call results replaced module members while the proof stayed certified"
+    )]
+    fn importer_result_mutations() {
+        for (module, member, body) in [
+            (
+                "importlib",
+                "reload",
+                "importlib.import_module('importlib').reload = f",
+            ),
+            (
+                "importlib",
+                "reload",
+                "m = importlib.import_module('importlib'); m.reload = f",
+            ),
+            (
+                "importlib",
+                "reload",
+                "(importlib).import_module('importlib').reload = f",
+            ),
+            ("os", "chmod", "importlib.import_module('os').chmod = f"),
+            ("os", "chmod", "__import__('os').chmod = f"),
+            ("os", "chmod", "importlib.import_module(name).chmod = f"),
+            ("os.path", "join", "__import__('os.path').path.join = f"),
+            (
+                "os.path",
+                "join",
+                "m = importlib.import_module('os'); m.path.join = f",
+            ),
+            (
+                "os.path",
+                "join",
+                "m = __import__('os.path'); m.path.join = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "from importlib import import_module as im; im('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "import builtins; builtins.__import__('os').chmod = f",
+            ),
+            ("os", "chmod", "importlib.__import__('os').chmod = f"),
+            (
+                "os",
+                "chmod",
+                "importlib.import_module(name='os', package='pkg').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "a = b = __import__('os'); c = a; c.chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "m = __import__('os'); m = __import__('json'); m.chmod = f",
+            ),
+            ("os", "chmod", "__import__('json', level=level).chmod = f"),
+            ("os", "chmod", "importlib.import_module('.json').chmod = f"),
+            (
+                "os",
+                "chmod",
+                "importlib.import_module('json', *args).chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "importlib.import_module('os').__dict__.clear()",
+            ),
+            ("os", "chmod", "consume(importlib.import_module('os'))"),
+            (
+                "os",
+                "chmod",
+                "__import__ = other; __import__('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "def f(__import__):\n    pass\n__import__('os').chmod = g",
+            ),
+            ("os", "chmod", "getattr(importlib, name)"),
+            ("os", "chmod", "import builtins; getattr(builtins, name)"),
+            (
+                "os",
+                "chmod",
+                "il = importlib; il.import_module('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "il = importlib; other = il; other.import_module('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "im = importlib.import_module; im('os').chmod = f",
+            ),
+            ("os", "chmod", "imp = [importlib.import_module]"),
+            ("os", "chmod", "getattr(importlib, 'import_module')"),
+            ("os", "chmod", "map(importlib.import_module, xs)"),
+            (
+                "os",
+                "chmod",
+                "il = (importlib); il.import_module('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "import importlib as il\nloader = (il); loader.import_module('os').chmod = f",
+            ),
+            ("os", "chmod", "loaders = [importlib]"),
+            ("os", "chmod", "loader = importlib if ok else other"),
+            ("xml", "x", "__import__('xml.etree').x = f"),
+            (
+                "os.path",
+                "join",
+                "__import__('os.path', fromlist=['join']).join = f",
+            ),
+            (
+                "os.path",
+                "join",
+                "__import__('os.path', None, None, names).join = f",
+            ),
+            ("os", "chmod", "obj.import_module('os').chmod = f"),
+            ("os", "chmod", "print(importlib)"),
+            (
+                "os",
+                "chmod",
+                "from importlib import *\nimport_module('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "importlib.__dict__['import_module']('os').chmod = f",
+            ),
+            ("os", "chmod", "importlib.__dict__[k]('os').chmod = f"),
+            ("os", "chmod", "vars(importlib)[k]('os').chmod = f"),
+            ("os", "chmod", "__builtins__.__import__('os').chmod = f"),
+            (
+                "os",
+                "chmod",
+                "import json\njson.__builtins__['__import__']('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "importlib.metadata.import_module('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "from importlib.metadata import import_module as load\nload('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "i = __import__('importlib'); getattr(i, k)('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "import builtins\nhelper.setattr(builtins, 'open', f)",
+            ),
+            (
+                "os",
+                "chmod",
+                "from importlib import __dict__ as ns\nns[k]('os').chmod = f",
+            ),
+            (
+                "os",
+                "chmod",
+                "from builtins import __dict__\n__dict__[k]('os')",
+            ),
+            (
+                "os",
+                "chmod",
+                "from builtins import *\n__import__('os').chmod = f",
+            ),
+            // Nine literals on one name widen it to any module.
+            (
+                "os",
+                "chmod",
+                "m = __import__('a0'); m = __import__('a1'); m = __import__('a2')\n\
+                 m = __import__('a3'); m = __import__('a4'); m = __import__('a5')\n\
+                 m = __import__('a6'); m = __import__('a7'); m = __import__('a8')\n\
+                 m.chmod = f",
+            ),
+        ] {
+            assert!(
+                mutation_in(&format!("import importlib\n{body}\n"), module, member).is_some(),
+                "{body}"
+            );
+        }
+        for body in [
+            "importlib.import_module('plugins.x')",
+            "importlib.import_module('os').getcwd()",
+            "mod = importlib.import_module(name); mod.setup()",
+            "logging.getLogger('a').propagate = False",
+            "importlib.import_module('json').dumps = f",
+            "m = importlib.import_module(name); m.setup(); foo(m=1)",
+            "import builtins\ndef test(monkeypatch):\n    monkeypatch.setattr(builtins, 'open', f)",
+            "hasattr(importlib, 'reload'); getattr(importlib, 'reload')",
+            "def load(importlib):\n    pass",
+            "im = importlib.import_module; im('json').dumps = f",
+            // A literal already on the name does not count toward widening.
+            "m = __import__('a0'); m = __import__('a1'); m = __import__('a2')\n\
+             m = __import__('a3'); m = __import__('a4'); m = __import__('a5')\n\
+             m = __import__('a6'); m = __import__('a7'); n = m; n = __import__('a0')\n\
+             m = n; m.chmod = f",
+        ] {
+            assert_eq!(
+                mutation_in(&format!("import importlib\n{body}\n"), "os", "chmod"),
+                None,
+                "{body}"
+            );
+        }
+        // With an empty fromlist `__import__` returns only the top-level package.
+        for body in [
+            "__import__('xml.etree').x = f",
+            "__import__('xml.etree', fromlist=()).x = f",
+        ] {
+            assert_eq!(
+                mutation_in(&format!("{body}\n"), "xml.etree", "x"),
+                None,
+                "{body}"
+            );
+        }
     }
 
     #[test]

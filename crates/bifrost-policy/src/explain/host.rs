@@ -906,9 +906,8 @@ pub(super) fn ensure_explanation_semantic_ir(
                 completed,
                 total,
             } => Err(ExplainError::ResolutionStillPreparing { completed, total }),
-            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionNotPrepared {
-                missing_count,
-            } => Err(ExplainError::ResolutionNotPrepared { missing_count }),
+            brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionNotPrepared { cause, missing_count,
+            } => Err(ExplainError::ResolutionNotPrepared { cause, missing_count }),
             brokk_bifrost_policy_api::PolicyCoordinatorErrorKind::ResolutionCancelled => {
                 Err(ExplainError::ResolutionCancelled)
             }

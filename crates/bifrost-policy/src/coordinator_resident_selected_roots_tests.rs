@@ -8285,6 +8285,12 @@ fn where_pattern_advisory_does_not_change_whole_or_sliced_policy() {
 #[test]
 #[hardwon("#17330: conditional sanitizer selector gaps were discarded")]
 fn issue_17330_gap_warm_fresh_parity() {
+    // The debug build's bounded evaluation chain needs about 2.08 MB on x86_64
+    // and 2.10 MB on aarch64, more than libtest's 2 MiB thread (#23622).
+    crate::run_with_product_evaluation_stack(issue_17330_gap_warm_fresh_parity_body);
+}
+
+fn issue_17330_gap_warm_fresh_parity_body() {
     use crate::taint_policy::{
         OutputAnchorOrder, OutputOrderProbe, with_composition_taint_engine_for_test,
     };
@@ -10329,4 +10335,40 @@ fn resident_selected_roots_js_control_capacity_stop_is_not_persisted() {
         .query_row("SELECT count(*) FROM policy_units", [], |r| r.get(0))
         .unwrap();
     assert_eq!(units, 0);
+}
+
+#[test]
+#[hardwon("#22850: a single indexed policy lost Scala findings and reported Kotlin complete")]
+fn selection_call_policy_preserves_findings_and_gaps() {
+    for (file, source, selector) in [
+        (
+            "Use.scala",
+            r#"class Holder { def computed: Int = 1 }
+class Use { def read(holder: Holder): Int = holder.computed }"#,
+            r#"(language scala (intersect (call :callee (name "computed")) (call)))"#,
+        ),
+        (
+            "Use.kt",
+            "fun read(entry: MissingEntry): String = entry.name",
+            r#"(language kotlin (intersect (call :callee (name "name")) (call)))"#,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(file), source).unwrap();
+        let batch = run_selected_set_fixture(
+            root.path(),
+            &[selected_set_policy("test.selection", selector)],
+            &eval_options(),
+        );
+        let run = run_by_id(batch.report(), "test.selection");
+        if file == "Use.scala" {
+            assert_eq!(run.completion(), &PolicyRunCompletion::Complete);
+            assert_eq!(run.findings().len(), 1);
+        } else {
+            assert!(
+                matches!(run.completion(),PolicyRunCompletion::Inconclusive { reasons, .. } if reasons.contains(&PolicyIncompleteReason::CapabilityIncomplete)),
+                "{run:?}"
+            );
+        }
+    }
 }

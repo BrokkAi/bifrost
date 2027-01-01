@@ -1909,6 +1909,9 @@ func caller() {
             }
         }
         #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#21125: a non-addressable value selected a parenthesized pointer method"
+        )]
         fn exact_go_selector_dispatch_uses_receiver_method_sets_and_embedding() {
             let source = r#"package main
 
@@ -1920,7 +1923,11 @@ type embedded struct { receiver }
 type shadow struct { receiver }
 func (shadow) Value() {}
 
+type T struct{}
+func (x (*T)) M() {}
+
 func caller() {
+	T{}.M()
 	var r receiver
 	r.Value()
 	r.Pointer()
@@ -1967,6 +1974,24 @@ func caller() {
                 assert_eq!(lookup.targets[0].proof, UsageProof::Proven);
                 assert!(lookup.boundaries.is_empty(), "{lookup:#?}");
             }
+
+            let lookup = CallRelationService::dispatch_at_bounded(
+                fixture.analyzer.analyzer(),
+                scope.token(),
+                &ExactCallLocation {
+                    file,
+                    call_span: call_span(source, "T{}.M()"),
+                },
+                Arc::from(source),
+                generous_limits(),
+                None,
+            );
+            assert_eq!(
+                lookup.status,
+                Some(DefinitionLookupStatus::Incomplete),
+                "{lookup:#?}"
+            );
+            assert!(lookup.targets.is_empty(), "{lookup:#?}");
         }
         #[test]
         fn exact_go_external_receiver_dispatch_preserves_reviewed_and_unmodeled_identity() {
@@ -6119,6 +6144,214 @@ func main() { api.Public() }
                     .exists([])
                     .unwrap()
             );
+        }
+
+        #[brokk_bifrost_test_macros::hardwon(
+            "#17271: Go provider digests hashed absolute package and module directories, so the same tree at another root got different unit-summary lookup and summary digests"
+        )]
+        #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspecting published summary rows, not producing answers"
+        )]
+        fn go_workspace_summary_digests_survive_relocation() {
+            if !go_toolchain_available() {
+                return;
+            }
+            let snapshot = |prefix: &str| {
+                // Keep the external dependency in its own project. An importer's
+                // lookup digest includes the external provider's location.
+                let mut project = InlineTestProject::with_language(Language::Go)
+                    .file(format!("{prefix}/sib/go.mod"), "module example.com/sib\n\ngo 1.22\n")
+                    .file(format!("{prefix}/sib/sib.go"), "package sib\n")
+                    .file(format!("{prefix}/caller/go.mod"), "module example.com/caller\n\ngo 1.22\n\nrequire example.com/sib v0.0.0\nreplace example.com/sib => ../sib\n")
+                    .file(format!("{prefix}/caller/main.go"), "package main\nimport _ \"example.com/sib\"\nfunc main() {}\n");
+                for &(path, source) in GO_FIXTURE {
+                    project = project.file(format!("{prefix}/ws/{path}"), source);
+                }
+                let fixture = project.build();
+                let activate = |root: &std::path::Path| {
+                    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                        crate::inline_project::certified_project_at(root),
+                        go_full_production_config(),
+                    )
+                    .unwrap();
+                    activate_go_context(&workspace);
+                    workspace
+                };
+                let parent = fixture.root().join(prefix);
+                let root = parent.join("ws");
+                let workspace = activate(&root);
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                )
+                .read_conn()
+                .unwrap();
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT hex(g.profile_digest), hex(i.unit_key), i.provider_directory,
+                            hex(s.lookup_digest), hex(s.summary_digest)
+                     FROM go_package_instances i
+                     JOIN go_context_publications USING(context_id)
+                     JOIN go_context_selections g USING(selection_id)
+                     JOIN resolution_unit_summary_versions v
+                       ON v.unit_key=i.unit_key AND v.profile_digest=g.profile_digest
+                     JOIN resolution_unit_summaries s USING(summary_id)
+                     WHERE i.provider_provenance='go_tool' AND i.provider_kind='workspace'
+                     ORDER BY g.profile_digest, i.unit_key",
+                    )
+                    .unwrap();
+                let summaries = stmt
+                    .query_map([], |row| {
+                        let dir = std::path::PathBuf::from(row.get::<_, String>(2)?);
+                        assert!(dir.starts_with(&root), "{dir:?} outside {root:?}");
+                        Ok([
+                            row.get::<_, String>(0)?,
+                            row.get(1)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(!summaries.is_empty());
+                let caller = activate(&parent.join("caller"));
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    caller.store().unwrap().as_ref(),
+                )
+                .read_conn()
+                .unwrap();
+                let sibling: Vec<u8> = conn
+                    .query_row(
+                        "SELECT provider_digest FROM go_package_instances
+                     WHERE provider_provenance='go_tool' AND tool_import_path='example.com/sib'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                (summaries, sibling)
+            };
+            let (first, sibling) = snapshot("a");
+            let (second, moved_sibling) = snapshot("other/deeper");
+            assert_eq!(first, second);
+            assert_ne!(sibling, moved_sibling);
+        }
+
+        #[brokk_bifrost_test_macros::hardwon(
+            "#23150: Go unit summaries hashed and stored package gap evidence with absolute workspace paths, so incomplete packages and their importers missed reuse at another root"
+        )]
+        #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: inspecting published summary rows, not producing answers"
+        )]
+        fn go_incomplete_workspace_summaries_survive_relocation() {
+            use brokk_bifrost_core::path_normalization::NormalizePath;
+            if !go_toolchain_available() {
+                return;
+            }
+            let snapshot = |prefix: &str| {
+                let mut p = InlineTestProject::with_language(Language::Go);
+                for (path, src) in [
+                    (
+                        "go.mod",
+                        "module example.com/ws\n\ngo 1.22\nrequire example.com/other v0.0.0\nreplace example.com/other => ./other\n",
+                    ),
+                    ("other/go.mod", "module example.com/other\n\ngo 1.22\n"),
+                    ("other/a.go", "package other\n"),
+                    (
+                        "caller/a.go",
+                        "package caller\nimport _ \"example.com/other\"\n",
+                    ),
+                    ("bad/a.go", "package bad\n"),
+                    ("bad/b.go", "package wrong\n"),
+                    (
+                        "client/a.go",
+                        "package client\nimport _ \"example.com/ws/bad\"\n",
+                    ),
+                    ("ref/a.go", "package ref\n"),
+                    (
+                        "ref/b.go",
+                        &format!("package ref\nvar {} int\n", "x".repeat(17000)),
+                    ),
+                    (
+                        "user/a.go",
+                        "package user\nimport _ \"example.com/ws/ref\"\n",
+                    ),
+                    ("skip/a.go", "package skip\n"),
+                    ("skip/b.go", "package skip\n"),
+                    (".gitignore", "skip/b.go\nother/go.mod\n"),
+                ] {
+                    p = p.file(format!("{prefix}/{path}"), src);
+                }
+                let fixture = p.build();
+                let root = fixture.root().join(prefix).normalize();
+                let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                    crate::inline_project::certified_project_at(&root),
+                    go_full_production_config(),
+                )
+                .unwrap();
+                activate_go_context(&workspace);
+                let conn = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                    workspace.store().unwrap().as_ref(),
+                )
+                .read_conn()
+                .unwrap();
+                let mut stmt = conn.prepare(
+                    "SELECT i.tool_import_path, i.for_test, hex(i.unit_key),
+                            hex(s.lookup_digest), hex(s.summary_digest),
+                            (SELECT json_group_array(detail ORDER BY detail)
+                             FROM resolution_unit_summary_gaps WHERE summary_id=s.summary_id),
+                            json(i.gaps)
+                     FROM go_context_publications p JOIN go_context_selections g USING(selection_id)
+                     JOIN go_package_instances i USING(context_id)
+                     JOIN resolution_unit_summary_versions v ON v.unit_key=i.unit_key AND v.profile_digest=g.profile_digest
+                     JOIN resolution_unit_summaries s USING(summary_id)
+                     WHERE i.provider_provenance='go_tool' AND i.provider_kind='workspace'
+                     ORDER BY i.tool_import_path, i.for_test, i.unit_key").unwrap();
+                let mut codes = std::collections::HashSet::new();
+                let summaries = stmt
+                    .query_map([], |row| {
+                        let gaps: Vec<serde_json::Value> =
+                            serde_json::from_str(&row.get::<_, String>(6)?).unwrap();
+                        if !gaps.is_empty() {
+                            let path = serde_json::to_string(&root).unwrap();
+                            assert!(
+                                serde_json::to_string(&gaps)
+                                    .unwrap()
+                                    .contains(path.trim_matches('"')),
+                                "{root:?}: {gaps:?}"
+                            );
+                            for gap in gaps {
+                                codes.insert(gap["code"].as_str().unwrap().to_owned());
+                            }
+                        }
+                        Ok([
+                            row.get::<_, String>(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ])
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                for code in [
+                    "source_admission_refused",
+                    "unselected_source_input",
+                    "uncaptured_provider_configuration",
+                    "package_source_identity_mismatch",
+                    "tool_package_error",
+                    "tool_dependency_error",
+                ] {
+                    assert!(codes.contains(code), "missing {code} in {codes:?}");
+                }
+                summaries
+            };
+            assert_eq!(snapshot("a"), snapshot("other/deeper"));
         }
     }
     mod go_move_9 {
@@ -13930,6 +14163,140 @@ func use() { provider.Rewrites.ReadFile() }
         use crate::engine_tests::go_extraction::go_extraction_tests::go_move_11::GO_ROOT_CONSUMER_PATH;
         use crate::engine_tests::go_extraction::go_extraction_tests::go_move_11::GoRootResolutionOperationFixture;
         use brokk_bifrost_analysis::native_resolution_test_support::SelectedTypedFactSource;
+
+        #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#21125: missing receiver metadata admitted a parenthesized pointer method on a value"
+        )]
+        fn selected_go_unknown_receiver_keeps_membership_and_satisfaction_open() {
+            use super::go_move_11::publish_go_root_fixture_context;
+            use brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef;
+            use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::{
+                BoundedResolution, ResolutionSession,
+            };
+            use brokk_bifrost_store::analyzer::store::resolution_operation::{
+                go_named::GoPreparedImportContextOutcome, go_receiver_anchor::GoStaticMembership,
+            };
+
+            let fixture = GoRootResolutionOperationFixture::with_consumer(
+                r#"package consumer
+type I interface { M() }
+type T struct{}
+func (x (*T)) M() {}
+type V struct{}
+func (V) M() {}
+type P struct{}
+func (*P) M() {}
+type F struct { M func() }
+"#,
+            );
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let mut operation = fixture.open_ready(&cancellation);
+            let mount = operation
+                .mount_table()
+                .mount_for_path("go", GO_ROOT_CONSUMER_PATH)
+                .unwrap()
+                .unwrap();
+            let lowered =
+                brokk_bifrost_analysis::analyzer::resolution::lower_resolution_facts_for_selection(
+                    mount.fragment(),
+                    &operation.ready.shared_names(),
+                    Language::Go,
+                    &fixture.consumer_facts,
+                );
+            let definition = |name| {
+                semantic_at(
+                    &lowered,
+                    site_for_identifier(
+                        &fixture.consumer_facts,
+                        name,
+                        ResolutionIdentifierRole::Declaration,
+                        ResolutionNamespace::Type,
+                    ),
+                    LoweredSemanticRole::Definition,
+                )
+            };
+            let interface = definition("I");
+            let lookup = operation.go_static_member_lookup("M");
+            for (name, expected) in [
+                ("T", GoStaticMembership::Open),
+                ("V", GoStaticMembership::Present),
+                ("I", GoStaticMembership::Present),
+                ("P", GoStaticMembership::Excluded),
+                ("F", GoStaticMembership::Excluded),
+            ] {
+                let receiver = ResolutionTypeRef::new(definition(name), 0);
+                let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                    .go_file_import_context(context, GO_ROOT_CONSUMER_PATH, &cancellation)
+                    .unwrap()
+                else {
+                    panic!("missing import context for {name}")
+                };
+                let BoundedResolution::Complete {
+                    value: SelectedResolutionOperationOutcome::Native(member),
+                    ..
+                } = operation
+                    .go_static_type_member(
+                        *prepared,
+                        GO_ROOT_CONSUMER_PATH,
+                        receiver,
+                        lookup,
+                        false,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("missing static selection for {name}")
+                };
+                assert_eq!(member.membership(), expected, "{name}: {member:?}");
+                if expected == GoStaticMembership::Open {
+                    assert!(member.candidates.is_empty(), "{member:?}");
+                    assert!(member.rejected.is_empty(), "{member:?}");
+                    assert_ne!(member.completion, ResolutionCompletion::Complete);
+                    assert_ne!(member.search_completion, ResolutionCompletion::Complete);
+                }
+                let proof = operation
+                    .go_selected_type_satisfaction_for_test(
+                        context,
+                        "go",
+                        receiver,
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap()
+                    .expect("selected type satisfaction");
+                match expected {
+                    GoStaticMembership::Open => assert!(
+                        matches!(proof, GoMethodSatisfaction::Inconclusive(_)),
+                        "{name}: {proof:?}"
+                    ),
+                    GoStaticMembership::Present => {
+                        assert_eq!(proof, GoMethodSatisfaction::Satisfies, "{name}")
+                    }
+                    GoStaticMembership::Excluded => {
+                        assert_eq!(proof, GoMethodSatisfaction::DoesNotSatisfy, "{name}")
+                    }
+                }
+            }
+        }
+
         #[test]
         #[expect(
             clippy::disallowed_methods,
@@ -16743,6 +17110,32 @@ func inspect() {
         use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
 
         use std::sync::Arc;
+
+        /// `semantic_call_fixture_for_language` over a certified filesystem
+        /// listing: the one-file workspace is known complete, so interface
+        /// dispatch may close over it.
+        fn certified_go_call_fixture(
+            name: &str,
+            source: &str,
+        ) -> (AnalyzerFixture, crate::analyzer::semantic::CallSiteHandle) {
+            let fixture = AnalyzerFixture::new(&[(name, source)]);
+            let file = ProjectFile::new(fixture.project_root(), name);
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("semantic materialization")
+                .available_value()
+                .cloned()
+                .expect("semantic artifact");
+            let call = first_call_in_artifact(&artifact);
+            (fixture, call)
+        }
+
         fn go_interface_implementors(
             fixture: &AnalyzerFixture,
             interface_member: &str,
@@ -17070,8 +17463,7 @@ func (wrongSignature) Resize(string) {}
 
 func caller(value ResizerAlias) { value.Resize(1) }
 "#;
-            let (fixture, call) =
-                semantic_call_fixture_for_language(Language::Go, "main.go", source);
+            let (fixture, call) = certified_go_call_fixture("main.go", source);
             crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             let analyzer = fixture.analyzer.analyzer();
             let go = resolve_analyzer::<GoAnalyzer>(analyzer).expect("Go analyzer");
@@ -17124,8 +17516,7 @@ func caller() {
 	value.Resize(1)
 }
 "#;
-            let (fixture, call) =
-                semantic_call_fixture_for_language(Language::Go, "main.go", source);
+            let (fixture, call) = certified_go_call_fixture("main.go", source);
             crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             let oracle = fixture.analyzer.semantic_oracle_provider();
             let cancellation = CancellationToken::default();

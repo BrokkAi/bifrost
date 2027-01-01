@@ -2231,6 +2231,109 @@ fn catalog_row_index_parity_for_golden_packs() {
     assert_pack_set_parity(&packs, "mixed-public-packs");
 }
 
+/// Every branch of the result-contract name inventory filter: the decoded
+/// `Completeness`/`normal_continuation_absent` test and the
+/// `SUMMARY_CONTRACT_TARGETS_BY_SHARD` row query must select the same
+/// summaries, and that set must be the expected one rather than merely equal.
+/// The pack is Java because Go shards always stay decoded, so a Go pack never
+/// reaches the row query.
+#[test]
+fn result_contract_name_inventory_selects_the_same_branches_from_rows() {
+    let _languages = neutral_catalog_languages();
+    use crate::analyzer::semantic_model::{
+        CompilerOptions, SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION, SourceFormat,
+        compile_source,
+    };
+    let summary = |name: &str, completeness: &str, contracts: bool, absent: bool| {
+        let mut summary = json!({
+            "id": format!("summary.{}", name.to_ascii_lowercase()),
+            "target": {
+                "path": "com/acme/Fx.class",
+                "symbol": format!("{name}(java.lang.String)"),
+                "has_receiver": false,
+                "parameter_count": 1
+            },
+            "completeness": completeness,
+            "transfers": [],
+        });
+        if absent {
+            summary["normal_continuation_absent"] = json!(true);
+        } else {
+            summary["transfers"] = json!([{
+                "input": {"kind": "parameter", "ordinal": 0},
+                "exit_kind": "normal",
+                "output": {"kind": "normal_return"}
+            }]);
+        }
+        if contracts {
+            summary["normal_result_count"] = json!(1);
+            summary["result_contracts"] = json!([{
+                "result_ordinal": 0,
+                "result_success_predicate": "non_null",
+                "member_contracts": [{
+                    "member": "Close",
+                    "parameter_count": 0,
+                    "completeness": "complete",
+                    "preconditions": [],
+                    "declared_effects": []
+                }]
+            }]);
+        }
+        summary
+    };
+    let source = json!({
+        "schema_version": SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION,
+        "pack_id": "fixture.java.result-contract-branches",
+        "version": "1.0.0",
+        "producer": {"name": "test-only", "version": "1.0.0"},
+        "language": "java",
+        "ecosystem": "maven",
+        "compatibility": {"toolchains": []},
+        "provenance": {"source": "synthetic", "revision": "test"},
+        "license": "MIT",
+        "completeness": "complete",
+        "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{
+            "id": "fixture.java.result-contract-branches.summaries",
+            "activation": [{}],
+            "payload": {"kind": "procedure_summaries", "summaries": [
+                summary("completeContracted", "complete", true, false),
+                summary("completeEmpty", "complete", false, false),
+                summary("partialReturning", "partial", false, false),
+                summary("partialNonreturning", "partial", false, true),
+                summary("fencedReturning", "fenced", false, false),
+                summary("fencedNonreturning", "fenced", false, true),
+            ]}
+        }]
+    });
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap_or_else(|diagnostics| panic!("{diagnostics:#?}"));
+    assert_pack_parity(&pack, "result-contract-branches");
+
+    let (decoded, reader) = catalog_fixture_active(&[pack], "result-contract-branches");
+    let rows = metadata_only_active(&decoded, &reader);
+    assert!(decoded.shards().iter().all(|shard| shard.decoded.is_some()));
+    assert!(rows.shards().iter().all(|shard| shard.decoded.is_none()));
+    let inventory = |active: &ResolvedActiveSemanticModels| {
+        let family = active.result_contract_name_inventory();
+        assert!(family.jvm_open.is_none());
+        family
+            .rows
+            .into_iter()
+            .map(|(language, member, has_receiver, _)| (language, member, has_receiver))
+            .collect::<Vec<_>>()
+    };
+    // Canonical payload order sorts summaries by ID.
+    let expected = ["completeContracted", "fencedReturning", "partialReturning"]
+        .map(|name| ("java".to_owned(), name.to_owned(), false));
+    assert_eq!(inventory(&decoded), expected, "decoded inventory");
+    assert_eq!(inventory(&rows), expected, "row inventory");
+}
+
 #[test]
 #[ignore = "operator supplies BIFROST_PARITY_BUNDLE pointing at a copied real release bundle"]
 fn catalog_row_index_parity_for_real_bundle() {
@@ -16786,6 +16889,539 @@ mod partition_tests {
             SemanticModelOverlay::trait_owners_from_rows("m", members, |_| failed()),
             Err(open)
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: exact spelling lookup copied and sorted every sibling of a matching member"
+    )]
+    fn exact_member_projection_preserves_collisions_order_and_open_reads() {
+        use crate::analyzer::semantic_model::{CompilerOptions, SourceFormat, compile_source};
+        let _languages = neutral_catalog_languages();
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        let members = source["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap();
+        for index in 0..128 {
+            let mut sibling = members[0].clone();
+            sibling["id"] = json!(format!("member.widget.other{index}"));
+            sibling["name"] = json!(format!("other{index}"));
+            sibling["locator"]["symbol"] = json!(format!("other{index}(java.lang.String)"));
+            if index == 0 {
+                sibling["aliases"] = json!(["create", "construct"]);
+            }
+            members.push(sibling);
+        }
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let (decoded, reader) = catalog_fixture_active(&[pack], "member-projection");
+        let build = |active: &Arc<ResolvedActiveSemanticModels>| {
+            SemanticModelOverlay::build(
+                &analyzer,
+                active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &crate::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap()
+        };
+        let oracle = build(&decoded);
+        let mut rows = build(&metadata_only_active(&decoded, &reader));
+        Arc::make_mut(rows.row_source.as_mut().unwrap()).cache = Some(
+            brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget::new(
+                &crate::retention_budget::RetentionBudget::for_tests(),
+            ),
+        );
+        let observe = |overlay: &SemanticModelOverlay, name: &str| {
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let (answer, receipt) =
+                crate::analyzer::capture_query_reads(&analyzer, || overlay.symbols_named(name));
+            (answer, receipt.keys(), scope.captured_read_incompleteness())
+        };
+        let named = oracle.symbols_named("create");
+        let qualified = &named
+            .records
+            .iter()
+            .find(|s| s.name == "create")
+            .unwrap()
+            .qualified_name;
+        for (name, count) in [
+            ("create", 2),
+            (qualified.as_str(), 1),
+            ("other0", 1),
+            ("construct", 1),
+            ("Create", 0),
+        ] {
+            let expected = oracle.symbols_named(name);
+            assert_eq!(expected.records.len(), count, "{name}");
+            let (cold, keys, reasons) = observe(&rows, name);
+            let (warm, replay, repeated) = observe(&rows, name);
+            assert_eq!(keys, replay, "{name}");
+            assert_eq!(reasons, repeated, "{name}");
+            assert!(reasons.is_empty(), "{name}: {reasons:?}");
+            for actual in [cold, warm] {
+                assert_eq!(actual.disposition, expected.disposition, "{name}");
+                assert_eq!(actual.records, expected.records, "{name}");
+            }
+        }
+
+        let (mut active, _reader) = mixed_active(false, false);
+        Arc::get_mut(&mut active)
+            .unwrap()
+            .install_request_source(Some(Arc::new(OpenSource)))
+            .unwrap();
+        let open = build(&active);
+        let (first, keys, reasons) = observe(&open, "create");
+        let (second, replay, repeated) = observe(&open, "create");
+        assert!(matches!(
+            first.disposition,
+            SemanticModelOverlayDisposition::Open(_)
+        ));
+        assert_eq!(first.disposition, second.disposition);
+        assert_eq!(first.records, second.records);
+        assert_eq!(keys, replay);
+        assert!(!reasons.is_empty());
+        assert_eq!(reasons, repeated);
+    }
+
+    fn trait_fixture_pack(
+        label: &str,
+        owners: &[(&str, &str, &str, &[&str])],
+        members: &[&str],
+    ) -> CompiledSemanticModelPack {
+        use crate::analyzer::semantic_model::{
+            ArtifactExtraction, ArtifactExtractionKind, AuthoredSemanticModelPack, CompilerOptions,
+            SEMANTIC_MODEL_SCHEMA_VERSION, compile_pack,
+        };
+        let mut source: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/semantic-model-packs/declarations-v1.json"
+        )))
+        .unwrap();
+        source["schema_version"] = json!(SEMANTIC_MODEL_SCHEMA_VERSION);
+        source["compatibility"] = json!({"toolchains": []});
+        source["pack_id"] = json!(format!("fixture.{label}"));
+        source["language"] = json!("rust");
+        source["ecosystem"] = json!("cargo");
+        source["shards"][0]["activation"] = json!([{}]);
+        let types = owners
+            .iter()
+            .map(|(id, name, kind, aliases)| {
+                json!({
+                    "id": id, "name": name, "type_kind": kind, "aliases": aliases,
+                    "visibility": "public",
+                    "locator": {"kind":"artifact", "path":"lib.rs", "symbol":name}
+                })
+            })
+            .collect::<Vec<_>>();
+        let methods = members.iter().map(|owner| json!({
+            "id": format!("member.{owner}"), "owner": owner, "name": "clone",
+            "member_kind":"method", "visibility":"public", "signature":{"parameters":[]},
+            "locator":{"kind":"artifact", "path":"lib.rs", "symbol":format!("{owner}.clone")}
+        })).collect::<Vec<_>>();
+        source["shards"][0]["payload"] = json!({
+            "kind":"declaration_facts", "types":types, "members":methods, "relations":[]
+        });
+        let mut pack: AuthoredSemanticModelPack = serde_json::from_value(source).unwrap();
+        if label == "artifact" {
+            pack.extraction = Some(ArtifactExtraction::single(
+                ArtifactExtractionKind::RustdocJson,
+                &"a".repeat(64),
+            ));
+        }
+        compile_pack(&pack, &CompilerOptions::default()).unwrap()
+    }
+
+    fn full_clone_owners(overlay: &SemanticModelOverlay) -> Vec<Arc<SemanticModelSymbol>> {
+        SemanticModelOverlay::trait_owners_from_rows(
+            "clone",
+            overlay.symbols_named_in_family("clone", "rust", SemanticModelNamespace::Unknown),
+            |id| overlay.symbols_with_id_in_family(id, "rust"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn closed_trait_groups_preserve_rewrites_disconnected_ids_and_orphans() {
+        use super::super::test_support::{class, method};
+        use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
+        let _languages = neutral_catalog_languages();
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
+        let packs = [
+            trait_fixture_pack(
+                "curated",
+                &[
+                    ("type.entry", "rust.Entry", "struct", &[]),
+                    ("type.shared", "rust.Shared", "struct", &[]),
+                    ("type.decoded", "rust.Stored", "enum", &[]),
+                    ("type.path", "rust.Path", "module", &[]),
+                    ("type.pair", "rust.Pair", "struct", &[]),
+                ],
+                &[
+                    "type.entry",
+                    "type.shared",
+                    "type.decoded",
+                    "type.path",
+                    "type.pair",
+                ],
+            ),
+            trait_fixture_pack(
+                "incoming",
+                &[
+                    ("type.middle", "rust.Middle", "struct", &["rust.Entry"]),
+                    ("type.shared", "rust.Disconnected", "trait", &[]),
+                    ("type.partner", "rust.Partner", "enum", &["rust.Pair"]),
+                ],
+                &[],
+            ),
+            trait_fixture_pack(
+                "artifact",
+                &[
+                    (
+                        "type.published",
+                        "rust.Published",
+                        "trait",
+                        &["rust.Middle"],
+                    ),
+                    ("type.namespace", "rust.Path", "trait", &[]),
+                ],
+                &[],
+            ),
+        ];
+        let (decoded, reader) = catalog_fixture_active(&packs, "closed-groups");
+        let active = metadata_only_active(&decoded, &reader);
+        let build = || {
+            let budget = crate::retention_budget::RetentionBudget::for_tests();
+            let mut overlay = SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &CancellationToken::new(),
+                u64::MAX,
+                &budget,
+            )
+            .unwrap();
+            let mut generated = class("rust.Generated", "rust");
+            generated.kind = SemanticModelSymbolKind::Trait;
+            let mut orphan = class("rust.Orphan", "rust");
+            orphan.kind = SemanticModelSymbolKind::Trait;
+            let extra = vec![
+                method(&orphan, "member.orphan", "clone", None),
+                method(&generated, "member.generated", "clone", None),
+                generated,
+            ];
+            let mut competitor = class("rust.Decoded", "rust");
+            competitor.id = "type.decoded".into();
+            competitor.kind = SemanticModelSymbolKind::Trait;
+            for owner in [orphan, competitor] {
+                overlay
+                    .symbols_by_id
+                    .entry(owner.id.clone())
+                    .or_default()
+                    .push(overlay.symbols.len());
+                overlay.symbols.push(Arc::new(owner));
+            }
+            overlay.row_source = Some(Arc::new(row_entry_points::RowOverlay::new(
+                &analyzer,
+                &active,
+                extra,
+                Vec::new(),
+                Some(SemanticCompositionCacheBudget::new(&budget)),
+                &[],
+            )));
+            overlay
+        };
+        let oracle = build();
+        let expected = full_clone_owners(&oracle);
+        let ids = expected
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            ids,
+            BTreeSet::from([
+                "type.published",
+                "type.shared",
+                "type.decoded",
+                "type.rust.Generated",
+                "type.rust.Orphan",
+            ])
+        );
+        let all = oracle.symbols_named("clone").records;
+        assert!(all.iter().any(
+            |s| s.id == "member.type.entry" && s.owner_id.as_deref() == Some("type.published")
+        ));
+        for general_first in [false, true] {
+            let overlay = build();
+            if general_first {
+                assert_eq!(overlay.symbols_named("clone").records, all);
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    overlay.trait_owners_with_callable_member("clone").unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(overlay.symbols_named("clone").records, all);
+            assert_eq!(full_clone_owners(&overlay), expected);
+        }
+    }
+
+    #[test]
+    fn rust_trait_pruning_bounds_hydration_replays_reads_and_propagates_open() {
+        use crate::analyzer::semantic_model::catalog as cat;
+        use crate::analyzer::store::model_catalog::ActivationCatalogReader;
+        use brokk_bifrost_resolution_api::cache_budget::SemanticCompositionCacheBudget;
+        use brokk_bifrost_store::analyzer::store::active_models::CatalogShardRowIdentity;
+        use brokk_bifrost_store_api::model_catalog::{
+            CatalogParam, CatalogReadError, CatalogRowError,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Phase {
+            Discovery,
+            Closure,
+            Composition,
+            Owner,
+        }
+        #[derive(Default)]
+        struct Trace {
+            fail: Option<Phase>,
+            cancel: bool,
+            choice_groups: usize,
+            group_queries: Vec<String>,
+            owners: Vec<String>,
+        }
+        struct Reader {
+            inner: Arc<cat::CatalogRuntimeSourceReader>,
+            trace: Arc<Mutex<Trace>>,
+        }
+        impl CatalogRowReader for Reader {
+            fn row_error(&self, op: &'static str, error: CatalogRowError) -> CatalogReadError {
+                self.inner.row_error(op, error)
+            }
+
+            fn owned_rows(
+                &self,
+                sql: &str,
+                params: &[(&str, CatalogParam<'_>)],
+                token: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, CatalogReadError> {
+                let matches = |query: &str| sql.contains(query.trim_end().trim_end_matches(';'));
+                let mut trace = self.trace.lock().unwrap();
+                let mut phase = None;
+                for &(key, param) in params {
+                    let CatalogParam::Text(value) = param else {
+                        continue;
+                    };
+                    match key {
+                        ":name" if value == "clone" => phase = Some(Phase::Discovery),
+                        ":groups" => {
+                            trace.group_queries.push(value.to_owned());
+                            // Discovery canonicalization asks for the canonical seed
+                            // "rust.Choice" once; the second request is pruning closure.
+                            if value.contains("rust.Choice") {
+                                trace.choice_groups += 1;
+                                if trace.choice_groups == 2 {
+                                    phase = Some(Phase::Closure);
+                                }
+                            }
+                        }
+                        ":owner_ids" if matches(questions::MEMBER_IDS_BY_OWNERS) => {
+                            trace
+                                .owners
+                                .extend(serde_json::from_str::<Vec<String>>(value).unwrap());
+                            phase = Some(Phase::Composition);
+                        }
+                        // The fresh ID projection for the final owner starts with
+                        // MEMBERS_BY_IDS after the surviving group has been hydrated.
+                        ":ids"
+                            if matches(questions::MEMBERS_BY_IDS)
+                                && !trace.owners.is_empty()
+                                && value == r#"["type.real"]"# =>
+                        {
+                            phase = Some(Phase::Owner);
+                        }
+                        _ => {}
+                    }
+                }
+                if phase.is_some() && phase == trace.fail {
+                    if trace.cancel {
+                        return Err(CatalogReadError::Cancelled);
+                    }
+                    return Err(CatalogError::FamilyOpen(FamilyOpen::jvm("probe failed")).into());
+                }
+                drop(trace);
+                self.inner.owned_rows(sql, params, token)
+            }
+        }
+        impl ActivationCatalogReader for Reader {
+            fn reopen_with_shard_keys(
+                &self,
+                shards: &[CatalogShardRowIdentity],
+            ) -> Result<Arc<dyn ActivationCatalogReader>, CatalogError> {
+                Ok(Arc::new(Self {
+                    inner: Arc::new(self.inner.reopen_with_shard_keys(shards.iter().copied())?),
+                    trace: self.trace.clone(),
+                }))
+            }
+            fn query_callable_values(
+                &self,
+                query: &cat::CatalogCallableValuesQuery<'_>,
+                limits: cat::CatalogCallableValuesQueryLimits,
+                token: &CancellationToken,
+            ) -> Result<cat::CatalogCallableValuesQueryResult, CatalogError> {
+                self.inner.query_callable_values(query, limits, token)
+            }
+            fn read_go_source(
+                &self,
+                query: &cat::CatalogGoSourceRequest<'_>,
+                limits: cat::CatalogGoSourceReadLimits,
+                token: &CancellationToken,
+            ) -> Result<Option<cat::CatalogExactGoSourceSet>, CatalogError> {
+                self.inner.read_go_source(query, limits, token)
+            }
+        }
+
+        let _languages = neutral_catalog_languages();
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Rust)));
+        let pack = trait_fixture_pack(
+            "plain",
+            &[
+                ("type.plain", "rust.Plain", "struct", &[]),
+                ("type.choice", "rust.Choice", "enum", &[]),
+                ("type.real", "rust.Real", "trait", &[]),
+            ],
+            &["type.plain", "type.choice", "type.real"],
+        );
+        let (decoded, reader) = catalog_fixture_active(&[pack], "pruning");
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let active = metadata_only_active_with_reader(
+            &decoded,
+            Arc::new(Reader {
+                inner: Arc::new(reader),
+                trace: trace.clone(),
+            }),
+        );
+        let build = |models: &Arc<ResolvedActiveSemanticModels>| {
+            let budget = crate::retention_budget::RetentionBudget::for_tests();
+            let mut overlay = SemanticModelOverlay::build(
+                &analyzer,
+                models,
+                &CancellationToken::new(),
+                u64::MAX,
+                &budget,
+            )
+            .unwrap();
+            if let Some(rows) = overlay.row_source.as_mut() {
+                Arc::make_mut(rows).cache = Some(SemanticCompositionCacheBudget::new(&budget));
+            }
+            overlay
+        };
+        let oracle = build(&decoded);
+        let expected = oracle.trait_owners_with_callable_member("clone").unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].id, "type.real");
+        let overlay = build(&active);
+        *trace.lock().unwrap() = Trace::default();
+        use brokk_bifrost_core::domain_memo::DomainMemo;
+        let memo = super::super::ModeledTraitOwnersMemo::new(
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        );
+        let observe = || {
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let (answer, reads) = crate::analyzer::capture_query_reads(&analyzer, || {
+                memo.owners(&overlay, &analyzer, "clone")
+            });
+            assert_eq!(answer.unwrap(), expected);
+            let keys = reads.keys();
+            assert!(keys.contains(&crate::analyzer::ReadKey::Models(
+                crate::analyzer::semantic::StableDigest::sha256(overlay.active_model_set_hash()),
+            )));
+            assert!(scope.captured_read_incompleteness().is_empty());
+            (keys, reads.channels())
+        };
+        let cold = observe();
+        assert_eq!(trace.lock().unwrap().owners, ["type.real"]);
+        *trace.lock().unwrap() = Trace::default();
+        assert_eq!(observe(), cold);
+        assert!(trace.lock().unwrap().owners.is_empty());
+        let all = overlay.symbols_named("clone").records;
+        assert_eq!(all, oracle.symbols_named("clone").records);
+        assert_eq!(all.len(), 3);
+        assert_eq!(trace.lock().unwrap().owners, ["type.choice", "type.plain"]);
+        *trace.lock().unwrap() = Trace::default();
+        let (warm_rows, warm_open) = overlay
+            .row_source
+            .as_ref()
+            .unwrap()
+            .rust_trait_candidates("clone", |_| false);
+        assert!(warm_open.is_none());
+        assert_eq!(warm_rows.len(), 3);
+        assert!(trace.lock().unwrap().group_queries.is_empty());
+        assert!(trace.lock().unwrap().owners.is_empty());
+        *trace.lock().unwrap() = Trace::default();
+        assert_eq!(
+            overlay.trait_owners_with_callable_member("clone").unwrap(),
+            expected
+        );
+        assert!(trace.lock().unwrap().owners.is_empty());
+        *trace.lock().unwrap() = Trace::default();
+        assert_eq!(
+            overlay.trait_owners_with_callable_member("clone").unwrap(),
+            expected
+        );
+        assert!(trace.lock().unwrap().group_queries.is_empty());
+        assert!(trace.lock().unwrap().owners.is_empty());
+
+        for (phase, cancel) in [
+            (Phase::Discovery, false),
+            (Phase::Closure, false),
+            (Phase::Closure, true),
+            (Phase::Composition, false),
+            (Phase::Owner, false),
+        ] {
+            let overlay = build(&active);
+            *trace.lock().unwrap() = Trace {
+                fail: Some(phase),
+                cancel,
+                ..Trace::default()
+            };
+            let scope =
+                crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert_eq!(
+                overlay.trait_owners_with_callable_member("clone"),
+                Err(if cancel {
+                    FamilyOpen::jvm_cancelled()
+                } else {
+                    FamilyOpen::jvm("probe failed")
+                }),
+                "{phase:?}"
+            );
+            assert!(!scope.captured_read_incompleteness().is_empty());
+            *trace.lock().unwrap() = Trace::default();
+            assert_eq!(
+                overlay.trait_owners_with_callable_member("clone").unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

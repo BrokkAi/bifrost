@@ -371,16 +371,19 @@ fn ranked_declaration_families<T: Eq + Clone>(
 fn provider_declaration_families<T: Eq + Clone>(
     rows: Vec<ActivatedSemanticModelRecord<T>>,
 ) -> Vec<(String, SemanticModelMatch<T>)> {
-    let mut providers: HashMap<ModelProvider, Vec<_>> = HashMap::default();
+    // Providers keep their first publication position: the owners, and the
+    // hierarchy relations that follow them, must not take hash order.
+    let mut providers: Vec<(ModelProvider, Vec<_>)> = Vec::new();
     for row in rows {
-        providers
-            .entry(record_provider(&row))
-            .or_default()
-            .push(row);
+        let provider = record_provider(&row);
+        match providers.iter_mut().find(|(known, _)| *known == provider) {
+            Some((_, rows)) => rows.push(row),
+            None => providers.push((provider, vec![row])),
+        }
     }
     providers
-        .into_values()
-        .flat_map(ranked_declaration_families)
+        .into_iter()
+        .flat_map(|(_, rows)| ranked_declaration_families(rows))
         .collect()
 }
 

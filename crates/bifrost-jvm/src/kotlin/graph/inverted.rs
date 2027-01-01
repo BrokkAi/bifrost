@@ -40,23 +40,26 @@
 //! called only from its own class is never a proven inbound edge, and never
 //! confidently dead either.
 
+use super::extractor::{inside_extension_receiver_scope, inside_lambda};
 use super::resolver::{
     KotlinNameResolver, KotlinResolutionCtx, bare_callable_unit, binding_type_fq_name,
-    kotlin_callable_arities, member_unit, nearest_enclosing_member_unit, receiver_is_same_owner,
-    receiver_type_fq_name, type_unit, visible_extension_unit,
+    kotlin_callable_arities, kotlin_qualifier_navigation_components, member_unit,
+    nearest_enclosing_member_unit, receiver_is_same_owner, receiver_type_fq_name, type_unit,
+    visible_extension_unit,
 };
 use super::{
     KotlinGraphSource, kotlin_constructed_type_components, kotlin_navigation_receiver_identifier,
     kotlin_outer_user_type_segments, visit_resolved_type_name_prefixes,
 };
+use crate::graph_hits::{UsageTypeResolution, record_unproven_type_candidates};
 use crate::kotlin::syntax::{
     kotlin_call_arity, kotlin_call_with_callee, kotlin_callee, kotlin_class_literal_type,
     kotlin_class_literal_type_segments, kotlin_constructed_type_name_nodes,
-    kotlin_dotted_navigation_components, kotlin_import_header_segments, kotlin_is_declaration_name,
-    kotlin_is_navigation_kind, kotlin_named_argument_label, kotlin_navigation_member,
-    kotlin_navigation_receiver, kotlin_value_declaration_name,
+    kotlin_import_header_segments, kotlin_is_declaration_name, kotlin_is_navigation_kind,
+    kotlin_named_argument_label, kotlin_navigation_member, kotlin_navigation_receiver,
+    kotlin_value_declaration_name,
 };
-use brokk_bifrost_core::analyzer::ProjectFile;
+use brokk_bifrost_core::analyzer::model::{CodeUnitType, SignatureMetadata};
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::tree_walk::{TreeWalkAction, walk_tree_iterative};
 use brokk_bifrost_core::analyzer::usages::common::node_text;
@@ -67,6 +70,7 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
     LocalInferenceConfig, LocalInferenceEngine,
 };
 use brokk_bifrost_core::analyzer::usages::same_owner::route_same_owner;
+use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::hash::HashMap;
 use std::ops::ControlFlow;
 use tree_sitter::Node;
@@ -146,7 +150,7 @@ struct KotlinEdgeScan<'a> {
     names: &'a KotlinNameResolver<'a>,
     class_ranges: ClassRangeIndex,
     bindings: LocalInferenceEngine<String>,
-    declared_type_cache: HashMap<String, Option<String>>,
+    declared_type_cache: HashMap<CodeUnit, Option<String>>,
     /// Owner chains by the fqn of the innermost enclosing class, so the walk
     /// pays for `parent_of` once per class rather than once per reference.
     owner_chain_cache: HashMap<String, Vec<String>>,
@@ -203,7 +207,7 @@ impl KotlinResolutionCtx for KotlinEdgeScan<'_> {
         owners
     }
 
-    fn declared_type_cache(&mut self) -> &mut HashMap<String, Option<String>> {
+    fn declared_type_cache(&mut self) -> &mut HashMap<CodeUnit, Option<String>> {
         &mut self.declared_type_cache
     }
 }
@@ -237,6 +241,23 @@ impl KotlinEdgeScan<'_> {
 
     fn record(&mut self, callee: String, node: Node<'_>) {
         self.edges.record_reference(self.input, callee, node);
+    }
+
+    /// Record a resolved type name: a unique answer is a proven edge, and each
+    /// candidate of an ambiguous one is an unproven edge, so a class whose only
+    /// reference is ambiguous across star imports is never reported dead (#22063).
+    fn record_type_resolution(&mut self, resolution: UsageTypeResolution, node: Node<'_>) {
+        match resolution {
+            UsageTypeResolution::Unique(unit) => self.record(unit.fq_name(), node),
+            UsageTypeResolution::Ambiguous(candidates) => record_unproven_type_candidates(
+                &mut self.edges,
+                self.input,
+                &candidates,
+                node.start_byte(),
+                node.end_byte(),
+            ),
+            UsageTypeResolution::Missing => {}
+        }
     }
 
     fn record_unproven(&mut self, name: &str, node: Node<'_>) {
@@ -278,6 +299,29 @@ fn seed_value_declarations(node: Node<'_>, token: QueryToken<'_>, scan: &mut Kot
 }
 
 fn record_reference(node: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<'_>) {
+    if let Some(member) = super::explicit_callable_member(node) {
+        let name = crate::kotlin::declarations::kotlin_identifier_text(member, scan.source);
+        for candidate in scan.names.callable_reference_names(name) {
+            if !candidate.is_empty() && scan.may_match_terminal(candidate) {
+                // A selected name can also denote a property or a nested
+                // constructor without a separate callable in the catalog.
+                for kind in [
+                    CodeUnitType::Function,
+                    CodeUnitType::Field,
+                    CodeUnitType::Class,
+                ] {
+                    scan.edges.record_unproven_name_kind(
+                        scan.input,
+                        candidate,
+                        kind,
+                        member.start_byte(),
+                        member.end_byte(),
+                    );
+                }
+            }
+        }
+        return;
+    }
     match node.kind() {
         "import_header" => record_import(node, scan),
         "user_type" => record_user_type(node, scan),
@@ -376,8 +420,8 @@ fn record_type_name_segments(segments: &[Node<'_>], scan: &mut KotlinEdgeScan<'_
     if !scan.may_match_type_segments(segments) {
         return;
     }
-    visit_resolved_type_name_prefixes(segments, scan.source, scan.names, |segment, resolved| {
-        scan.record(resolved, segment);
+    visit_resolved_type_name_prefixes(segments, scan.source, scan.names, |segment, resolution| {
+        scan.record_type_resolution(resolution, segment);
         ControlFlow::Continue(())
     });
 }
@@ -388,17 +432,31 @@ fn record_constructor_invocation(node: Node<'_>, scan: &mut KotlinEdgeScan<'_>) 
     let Some(callee) = kotlin_callee(node) else {
         return;
     };
-    let Some(owner_fqn) = resolve_constructed_type(callee, scan) else {
+    let Some((terminal, resolution)) = resolve_constructed_type(callee, scan) else {
         return;
     };
-    record_constructor_of(&owner_fqn, callee, node, kotlin_call_arity(node), scan);
+    let arity = kotlin_call_arity(node);
+    match resolution {
+        UsageTypeResolution::Unique(unit) => {
+            record_constructor_of(&unit.fq_name(), callee, node, arity, scan);
+        }
+        // The supertype's own `user_type` already records each competing
+        // class as unproven.
+        UsageTypeResolution::Ambiguous(candidates) => {
+            record_ambiguous_constructors(&candidates, terminal, arity, scan);
+        }
+        UsageTypeResolution::Missing => {}
+    }
 }
 
-/// The fqn of the type a callee constructs, for the shapes a constructor call
-/// takes: a bare name, a `user_type` in a supertype list, or a dotted
-/// navigation.
-fn resolve_constructed_type(callee: Node<'_>, scan: &mut KotlinEdgeScan<'_>) -> Option<String> {
-    let (_terminal, segments) = kotlin_constructed_type_name_nodes(callee)?;
+/// The terminal token and the resolution of the type a callee constructs, for
+/// the shapes a constructor call takes: a bare name, a `user_type` in a
+/// supertype list, or a dotted navigation.
+fn resolve_constructed_type<'tree>(
+    callee: Node<'tree>,
+    scan: &mut KotlinEdgeScan<'_>,
+) -> Option<(Node<'tree>, UsageTypeResolution)> {
+    let (terminal, segments) = kotlin_constructed_type_name_nodes(callee)?;
     if callee.kind() == "user_type" && !scan.may_match_type_segments(&segments) {
         return None;
     }
@@ -412,12 +470,17 @@ fn resolve_constructed_type(callee: Node<'_>, scan: &mut KotlinEdgeScan<'_>) -> 
             {
                 return None;
             }
-            scan.names
-                .resolve_type_components(&components, callee.start_byte())
+            Some((
+                terminal,
+                scan.names
+                    .resolve_type_resolution(&components, callee.start_byte()),
+            ))
         }
-        "user_type" => scan
-            .names
-            .resolve_type_components(&components, callee.start_byte()),
+        "user_type" => Some((
+            terminal,
+            scan.names
+                .resolve_type_resolution(&components, callee.start_byte()),
+        )),
         kind if kotlin_is_navigation_kind(kind) => {
             if !components
                 .iter()
@@ -425,8 +488,11 @@ fn resolve_constructed_type(callee: Node<'_>, scan: &mut KotlinEdgeScan<'_>) -> 
             {
                 return None;
             }
-            scan.names
-                .resolve_type_components(&components, callee.start_byte())
+            Some((
+                terminal,
+                scan.names
+                    .resolve_type_resolution(&components, callee.start_byte()),
+            ))
         }
         _ => None,
     }
@@ -467,6 +533,64 @@ fn record_constructor_of(
     }
 }
 
+/// Record every constructor of each competing class that accepts `arity` as
+/// unproven evidence at `terminal`, the type name's last token: a call through
+/// an ambiguous name may construct any of them, and proves none (#23556).
+///
+/// The terminal is where the forward scan reports the hit and where the
+/// name-only readings of the same call record theirs, so one call stays one
+/// site.
+fn record_ambiguous_constructors(
+    candidates: &[CodeUnit],
+    terminal: Node<'_>,
+    arity: usize,
+    scan: &mut KotlinEdgeScan<'_>,
+) {
+    for owner in candidates {
+        let constructors = scan
+            .graph
+            .structural_members(owner.fq(), owner.identifier())
+            .into_iter()
+            .filter(|candidate| {
+                candidate.is_function()
+                    && kotlin_constructor_metadata_accepts_arity(
+                        scan.graph.index.signature_metadata(candidate),
+                        arity,
+                    )
+            })
+            .collect::<Vec<_>>();
+        for constructor in constructors {
+            scan.edges.record_unproven(
+                scan.input,
+                constructor.fq_name(),
+                terminal.start_byte(),
+                terminal.end_byte(),
+            );
+        }
+    }
+}
+
+/// Whether a callable unit's recorded metadata admits it as a constructor of
+/// `arity` arguments. A unit without metadata may be any constructor. Otherwise
+/// only its constructor entries count: a same-named ordinary member
+/// `fun Owner(..)` is not a constructor, and its overloads must not admit a
+/// constructor's arity (#23556). Only ambiguous constructor evidence uses this;
+/// the unique path keeps its own lookup (#23611).
+pub(super) fn kotlin_constructor_metadata_accepts_arity(
+    metadata: Vec<SignatureMetadata>,
+    arity: usize,
+) -> bool {
+    if metadata.is_empty() {
+        return true;
+    }
+    let constructors: Vec<SignatureMetadata> = metadata
+        .into_iter()
+        .filter(SignatureMetadata::callable_is_constructor)
+        .collect();
+    !constructors.is_empty()
+        && crate::kotlin::declarations::kotlin_callable_metadata_accepts_arity(&constructors, arity)
+}
+
 /// The dotted name a navigation spells, when every link of it is a plain name.
 /// Record a bare `simple_identifier` that names a *type* used as a qualifier:
 /// the receiver of a member access, as in `Base.helper()` or `Color.RED`.
@@ -482,12 +606,10 @@ fn record_bare_identifier(node: Node<'_>, scan: &mut KotlinEdgeScan<'_>) {
     if !scan.may_match_spelled_name(name) || scan.bindings.is_shadowed(name) {
         return;
     }
-    if let Some(resolved) = scan
+    let resolution = scan
         .names
-        .resolve_type_components(&[name.to_string()], node.start_byte())
-    {
-        scan.record(resolved, node);
-    }
+        .resolve_type_resolution(&[name.to_string()], node.start_byte());
+    scan.record_type_resolution(resolution, node);
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +620,9 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<
     let Some(callee) = kotlin_callee(call) else {
         return;
     };
+    if super::explicit_callable_member(callee).is_some() {
+        return;
+    }
     let arity = kotlin_call_arity(call);
     match callee.kind() {
         kind if kotlin_is_navigation_kind(kind) => {
@@ -508,16 +633,27 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<
             if !scan.may_match_terminal(node_text(member, scan.source)) {
                 return;
             }
-            if let Some(owner_fqn) = kotlin_dotted_navigation_components(callee, scan.source)
-                .and_then(|components| {
+            // A local or parameter named like the leading segment, or a `?.`
+            // link, makes this a member call on a value: no type reading.
+            match kotlin_qualifier_navigation_components(callee, scan.source, &scan.bindings)
+                .map_or(UsageTypeResolution::Missing, |components| {
                     scan.names
-                        .resolve_type_components(&components, callee.start_byte())
-                })
-                .filter(|fqn| type_unit(scan.graph, fqn).is_some())
-            {
-                let type_node = kotlin_navigation_member(callee).unwrap_or(callee);
-                record_constructor_of(&owner_fqn, type_node, call, arity, scan);
-                return;
+                        .resolve_type_resolution(&components, callee.start_byte())
+                }) {
+                UsageTypeResolution::Unique(unit) => {
+                    let owner_fqn = unit.fq_name();
+                    if type_unit(scan.graph, &owner_fqn).is_some() {
+                        record_constructor_of(&owner_fqn, member, call, arity, scan);
+                        return;
+                    }
+                }
+                // Each competing class's accepting constructor is unproven
+                // evidence. The member reading below still runs, as for a bare
+                // ambiguous call.
+                UsageTypeResolution::Ambiguous(candidates) => {
+                    record_ambiguous_constructors(&candidates, member, arity, scan);
+                }
+                UsageTypeResolution::Missing => {}
             }
             record_member_access(callee, token, scan, Some(arity));
         }
@@ -531,14 +667,31 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<
             }
             // `Base(1)` constructs a `Base`; a constructor call and a function
             // call are spelled identically, so the type reading is tried first.
-            if !scan.bindings.is_shadowed(&name)
-                && let Some(owner_fqn) = scan
+            if !scan.bindings.is_shadowed(&name) {
+                match scan
                     .names
-                    .resolve_type_components(std::slice::from_ref(&name), callee.start_byte())
-                && type_unit(scan.graph, &owner_fqn).is_some()
-            {
-                record_constructor_of(&owner_fqn, callee, call, arity, scan);
-                return;
+                    .resolve_type_resolution(std::slice::from_ref(&name), callee.start_byte())
+                {
+                    UsageTypeResolution::Unique(unit) => {
+                        let owner_fqn = unit.fq_name();
+                        if type_unit(scan.graph, &owner_fqn).is_some() {
+                            record_constructor_of(&owner_fqn, callee, call, arity, scan);
+                            return;
+                        }
+                    }
+                    // Any competing class may be the one constructed, so each
+                    // is unproven evidence. A function or member of that name
+                    // may be the real callee instead, so the call still goes
+                    // through the callable reading below, unchanged.
+                    UsageTypeResolution::Ambiguous(candidates) => {
+                        record_ambiguous_constructors(&candidates, callee, arity, scan);
+                        scan.record_type_resolution(
+                            UsageTypeResolution::Ambiguous(candidates),
+                            callee,
+                        );
+                    }
+                    UsageTypeResolution::Missing => {}
+                }
             }
             record_bare_callable(callee, &name, Some(arity), scan);
         }
@@ -549,7 +702,7 @@ fn record_call(call: Node<'_>, token: QueryToken<'_>, scan: &mut KotlinEdgeScan<
 /// Record `::name`, a callable reference. No arity is applied, so the reference
 /// is judged on the name alone.
 fn record_callable_reference(reference: Node<'_>, scan: &mut KotlinEdgeScan<'_>) {
-    let Some((_, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
+    let Some((None, name_node)) = crate::kotlin::syntax::kotlin_callable_reference_parts(reference)
     else {
         return;
     };
@@ -572,6 +725,13 @@ fn record_bare_callable(
     // is same-owner under the uniform #1014 policy. The *nearest* enclosing
     // owner that declares the name is the one the reference binds to; a
     // further-out one cannot also answer it.
+    //
+    // A lambda or an extension declaration supplies an implicit receiver that
+    // Kotlin tries before the enclosing classes and the file scope. The scan
+    // does not type it, so the name may instead bind to a member of that
+    // receiver, and the declaration found here is never a proven edge. A
+    // callable reference that writes its own receiver never reaches it.
+    let implicit_receiver = inside_lambda(token) || inside_extension_receiver_scope(token);
     let owners = scan.enclosing_owner_fq_names(token);
     if let Some(found) = nearest_enclosing_member_unit(&owners, name, arity, scan) {
         let fqn = found.fq_name();
@@ -601,6 +761,12 @@ fn record_bare_callable(
             }),
     };
     match unit {
+        Some(unit) if implicit_receiver => scan.edges.record_unproven(
+            scan.input,
+            unit.fq_name(),
+            token.start_byte(),
+            token.end_byte(),
+        ),
         Some(unit) => scan.record(unit.fq_name(), token),
         None => scan.record_unproven(name, token),
     }

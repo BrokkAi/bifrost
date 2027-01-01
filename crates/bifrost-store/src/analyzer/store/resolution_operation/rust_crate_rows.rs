@@ -595,7 +595,7 @@ macro_rules! rust_selected_members_cte {
 }
 
 macro_rules! rust_trait_name_routes {
-    ($predicate:literal, $seed:literal, $derivation_identity:literal) => {
+    ($predicate:literal, $seed:expr, $derivation_identity:literal) => {
         concat!(
             "WITH RECURSIVE ",
             rust_selected_members_cte!($predicate, $derivation_identity),
@@ -620,15 +620,9 @@ macro_rules! rust_trait_name_routes {
     };
 }
 
-/// The traits a placed type implements that are nameable at the reference.
-/// The subject endpoint is sought from its selected declaration export; the
-/// paired trait endpoint and selected export rows supply the rest of the route.
-/// `?1`/`?2`/`?5` identify the subject declaration and file, `?3`/`?4` the
-/// reference module, and `?6`/`?7` the reference mount and semantic key.
-#[doc(hidden)]
-pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
-    rust_trait_name_routes!(
-        "WHERE blobs.id=?1 AND members.rel_path=?5",
+/// Every trait a placed type (`?1`/`?2`, in file `?5`) implements.
+macro_rules! rust_implemented_trait_seed {
+    () => {
         "SELECT trait_member.blob_id, (SELECT dense_id FROM temp.surface_dense WHERE blob_id=trait_member.blob_id AND id_space=0 AND surface_ordinal=trait_export.declaration_site_surface_ordinal), trait_member.rel_path, \
          trait_unit.unit_key, trait_unit.summary_id, \
          trait_export.module_path, trait_export.name, trait_export.visibility, \
@@ -668,7 +662,20 @@ pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
          CROSS JOIN temp.selected_rust_unit_members AS trait_member \
            ON trait_member.summary_id=trait_export.summary_id \
           AND trait_member.member_ordinal=trait_export.declaration_member_ordinal \
-         WHERE subject_member.blob_id=?1 AND subject_member.rel_path=?5",
+         WHERE subject_member.blob_id=?1 AND subject_member.rel_path=?5"
+    };
+}
+
+/// The traits a placed type implements that are nameable at the reference.
+/// The subject endpoint is sought from its selected declaration export; the
+/// paired trait endpoint and selected export rows supply the rest of the route.
+/// `?1`/`?2`/`?5` identify the subject declaration and file, `?3`/`?4` the
+/// reference module, and `?6`/`?7` the reference mount and semantic key.
+#[doc(hidden)]
+pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
+    rust_trait_name_routes!(
+        "WHERE blobs.id=?1 AND members.rel_path=?5",
+        rust_implemented_trait_seed!(),
         "?8"
     ),
     "SELECT DISTINCT names.canonical_blob_id, names.canonical_site, mount.mount_ordinal \
@@ -908,6 +915,86 @@ pub(super) const TRAIT_VISIBLE_AT: &str = concat!(
               WHERE at.mount_ordinal=?6 AND at.blob_id=member.blob_id \
                 AND placed.local_start<=site.start_byte AND site.start_byte<placed.local_end))))"
 );
+
+/// The traits a placed type implements that declare method `?3`, in scope or
+/// not.
+pub(super) const IMPLEMENTED_TRAITS_DECLARING: &str = concat!(
+    rust_trait_name_routes!(
+        "WHERE blobs.id=?1 AND members.rel_path=?5",
+        rust_implemented_trait_seed!(),
+        "?4"
+    ),
+    "SELECT DISTINCT names.canonical_site, mount.mount_ordinal \
+     FROM trait_names AS names \
+     CROSS JOIN temp.selected_resolution_mounts AS mount \
+       ON mount.storage_language='rust' \
+      AND mount.persisted_relative_path=names.canonical_rel_path \
+      AND mount.blob_id=names.canonical_blob_id \
+     WHERE EXISTS(SELECT 1 FROM resolution_member_owner_properties AS method \
+      WHERE method.blob_id=names.canonical_blob_id \
+        AND method.owner_definition_semantic_key=names.canonical_site \
+        AND method.member_kind='method' AND method.member_name=?3)"
+);
+
+/// Whether a `use` whose cfg this configuration does not decide is in scope at
+/// one reference. `?1`/`?2` are the reference's mount and semantic key.
+///
+/// The import is in the module or in a block around the reference. No module
+/// inside that scope is around the reference, because a module does not see the
+/// names of the scope it is in. `include!` can put more files in the reference's
+/// module, and the imports they write in that module count. What the import names
+/// is not read: any trait may be in scope through it.
+pub(super) const UNDECIDED_IMPORT_IN_SCOPE: &str = "SELECT 1
+ FROM temp.selected_resolution_mounts AS mount
+ CROSS JOIN resolution_sites AS site ON site.blob_id=mount.blob_id AND site.site=?2
+ CROSS JOIN source_rust_import_targets AS import
+  ON import.blob_id=mount.blob_id AND import.cfg_condition<>'always'
+  AND import.is_extern_crate=0
+  AND import.owner_start<=site.start_byte AND site.start_byte<import.owner_end
+  AND (import.local_start IS NULL
+   OR (import.local_start<=site.start_byte AND site.start_byte<import.local_end))
+ CROSS JOIN resolution_rust_reference_contexts AS context
+  ON context.blob_id=mount.blob_id AND context.semantic_key=?2
+ CROSS JOIN selected_rust_container_placements AS placement
+  ON placement.mount_ordinal=mount.mount_ordinal
+  AND placement.module_declaration IS context.module_declaration
+ CROSS JOIN main.rust_resolution_unit_summary_contexts AS crate
+  ON crate.summary_id=placement.summary_id
+  AND cr_cfg(import.cfg_condition, json(crate.cfg_atoms))=-1
+ WHERE mount.mount_ordinal=?1
+  AND NOT EXISTS(SELECT 1 FROM source_rust_item_contexts AS module
+   WHERE module.blob_id=mount.blob_id AND module.context_kind=1
+    AND module.start_byte<=site.start_byte AND site.start_byte<module.end_byte
+    AND import.owner_start<=module.start_byte AND module.end_byte<=import.owner_end
+    AND (module.start_byte>import.owner_start OR module.end_byte<import.owner_end))
+ UNION ALL SELECT 1
+ FROM temp.selected_resolution_mounts AS mount
+ CROSS JOIN resolution_rust_reference_contexts AS context
+  ON context.blob_id=mount.blob_id AND context.semantic_key=?2
+ CROSS JOIN selected_rust_container_placements AS placement
+  ON placement.mount_ordinal=mount.mount_ordinal
+  AND placement.module_declaration IS context.module_declaration
+ CROSS JOIN main.resolution_unit_summary_placements AS other
+  ON other.summary_id=placement.summary_id
+  AND other.container_path IN (placement.container_path,
+   CASE placement.container_path WHEN 'crate' THEN '' ELSE placement.container_path END)
+  AND other.member_ordinal<>placement.member_ordinal
+ CROSS JOIN temp.selected_unit_member_paths AS file
+  ON file.summary_id=other.summary_id AND file.member_ordinal=other.member_ordinal
+ CROSS JOIN selected_rust_container_placements AS shared
+  ON shared.mount_ordinal=file.mount_ordinal AND shared.summary_id=placement.summary_id
+  AND shared.container_path=placement.container_path
+ CROSS JOIN source_rust_module_scopes AS scope
+  ON scope.blob_id=shared.blob_id AND scope.ordinal=shared.scope_ordinal
+ CROSS JOIN source_rust_import_targets AS import
+  ON import.blob_id=shared.blob_id AND import.native_scope=scope.resolution_scope
+  AND import.local_start IS NULL AND import.cfg_condition<>'always'
+  AND import.is_extern_crate=0
+ CROSS JOIN main.rust_resolution_unit_summary_contexts AS crate
+  ON crate.summary_id=placement.summary_id
+  AND cr_cfg(import.cfg_condition, json(crate.cfg_atoms))=-1
+ WHERE mount.mount_ordinal=?1
+ LIMIT 1";
 
 /// The crate modules one Rust reference is written in.
 ///
@@ -1308,7 +1395,55 @@ pub(crate) fn implemented_traits_nameable_at(
     }
     traits.sort_unstable();
     traits.dedup();
+    if !undecided_import_in_scope(conn, reference)? {
+        return Ok(RustImplementedTraits::Traits(traits));
+    }
+    let method = conn
+        .prepare_cached(super::rust_crate_context::REFERENCE_SPELLING_AND_START)?
+        .query_row(params![reference.0.get(), reference.1], |row| {
+            row.get::<_, Option<String>>(1)
+        })?;
+    let Some(method) = method else {
+        return Ok(RustImplementedTraits::Undecided(traits));
+    };
+    for row in conn
+        .prepare_cached(IMPLEMENTED_TRAITS_DECLARING)?
+        .query_map(
+            params![
+                owner_blob,
+                owner_site,
+                method,
+                rust_unit_summary_derivation_identity(),
+                owner_path
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    SelectedResolutionMountOrdinal::new(row.get::<_, u32>(1)?),
+                ))
+            },
+        )?
+    {
+        let (site, ordinal) = row?;
+        let candidate = mounted_site_semantic(
+            mounts.mount_by_ordinal(ordinal)?.fragment(),
+            ResolutionSiteId::new(site),
+        );
+        if !traits.contains(&candidate) {
+            return Ok(RustImplementedTraits::Undecided(traits));
+        }
+    }
     Ok(RustImplementedTraits::Traits(traits))
+}
+
+/// Whether [`UNDECIDED_IMPORT_IN_SCOPE`] holds at one reference.
+fn undecided_import_in_scope(
+    conn: &rusqlite::Connection,
+    reference: (SelectedResolutionMountOrdinal, i64),
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(UNDECIDED_IMPORT_IN_SCOPE)?
+        .exists(params![reference.0.get(), reference.1])?)
 }
 
 /// The built-in derive names of the Rust declaration whose authority is
@@ -1559,6 +1694,9 @@ pub(crate) fn trait_nameable_at(
     }
     traits.sort_unstable();
     traits.dedup();
+    if traits.is_empty() && undecided_import_in_scope(conn, reference)? {
+        return Ok(RustImplementedTraits::Undecided(traits));
+    }
     Ok(RustImplementedTraits::Traits(traits))
 }
 
@@ -1709,10 +1847,26 @@ pub(crate) fn impl_item_traits(
 /// unify distinct external types (#15447). The identity remains local to the
 /// binding: unrelated same-spelled external types never unify.
 pub(super) const EXTERNAL_TYPE_IDENTITY: &str = concat!(
+    // Spelling narrows the positive probe only. A missing or differently named root
+    // import must still get the full binding search before we can report absence.
     "SELECT 1\n",
     " FROM temp.selected_resolution_mounts AS mount\n ",
     super::rust_crate_context::named_import_token_join!("mount.blob_id", "?2"),
-    " CROSS JOIN resolution_paths AS binding\n",
+    " CROSS JOIN resolution_root_imports AS root_import\n",
+    "  ON root_import.blob_id=mount.blob_id\n",
+    "  AND root_import.import_site=token_catalog.import_source_site\n",
+    " CROSS JOIN resolution_identities AS identity INDEXED BY resolution_identities_spelling\n",
+    "  ON identity.spelling=root_import.bound_name AND identity.namespace=?3\n",
+    " CROSS JOIN resolution_paths AS binding INDEXED BY resolution_paths_root_terminal\n",
+    "  ON binding.blob_id=mount.blob_id AND binding.root_terminal=identity.id\n",
+    "  AND binding.end_node=-1 AND binding.start_node<>-1 AND binding.end_open_tail=1\n",
+    "  AND json_extract(binding.end_fixed_key,'$[#-2][0]')=?2\n",
+    " WHERE mount.mount_ordinal=?1\n",
+    " UNION ALL\n",
+    "SELECT 1\n",
+    " FROM temp.selected_resolution_mounts AS mount\n ",
+    super::rust_crate_context::named_import_token_join!("mount.blob_id", "?2"),
+    " CROSS JOIN resolution_paths AS binding INDEXED BY resolution_paths_reverse\n",
     "  ON binding.blob_id=mount.blob_id AND binding.end_node=-1\n",
     "  AND binding.start_node<>-1 AND binding.end_open_tail=1\n",
     "  AND json_extract(binding.end_fixed_key,'$[#-2][0]')=?2\n",
@@ -4637,3 +4791,114 @@ mod unclassified_tests {
 #[cfg(test)]
 #[path = "rust_reason_blob_ids_tests.rs"]
 mod rust_reason_blob_ids_tests;
+
+#[cfg(test)]
+mod external_type_identity_plan_and_parity_tests {
+    use super::EXTERNAL_TYPE_IDENTITY;
+    use crate::analyzer::store::planner_statistics::pinned_plans::{
+        explain_pin, pinned, prepare_pin_context,
+    };
+    use crate::analyzer::store::{AnalyzerStore, sealed_families};
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: named type hits walked every open binding in the blob"
+    )]
+    fn external_type_identity_seeks_fast_arm_and_avoids_scans_in_both_statistics_states() {
+        let query = pinned("rust_point_external_type_identity");
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = sealed_families::Fixture::new(&conn);
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            for seek in [
+                "SEARCH root_import USING PRIMARY KEY (blob_id=? AND import_site=?)",
+                "resolution_identities_spelling (spelling=?)",
+                "resolution_paths_root_terminal (blob_id=? AND root_terminal=?)",
+                "resolution_paths_reverse (blob_id=? AND end_node=?)",
+            ] {
+                assert!(
+                    plan.iter().any(|step| step.contains(seek)),
+                    "{state} missing {seek}: {plan:#?}"
+                );
+            }
+            assert!(
+                plan.iter().all(|step| !step.contains("AUTOMATIC")
+                    && (!step.starts_with("SCAN ") || step == "SCAN CONSTANT ROW")),
+                "{state}: {plan:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_type_identity_matches_legacy_across_fast_and_fallback_paths() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = sealed_families::Fixture::new(&conn);
+        prepare_pin_context(&conn);
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id) VALUES(0,1);
+             INSERT INTO resolution_identities
+               (id,identity_digest,semantic_language,namespace,spelling)
+             SELECT column1,randomblob(32),1,column2,'Arc' FROM (VALUES(1,0),(2,1),(3,4));
+             INSERT INTO resolution_semantic_catalog
+               (blob_id,local_key,identity_digest,import_source_site,
+                import_start_byte,import_end_byte,import_route_kind)
+             SELECT 1,column1,randomblob(32),column1,0,4,iif(column1=13,'star','named')
+             FROM (VALUES(10),(11),(12),(13),(14),(15),(16),(17),(18),(19));
+             INSERT INTO resolution_root_imports
+               (blob_id,import_site,root_scope,anchor,kind,bound_name)
+             SELECT blob_id,import_source_site,local_key,'crate','named',
+                    iif(local_key=12,'Alias','Arc')
+             FROM resolution_semantic_catalog WHERE local_key<>11;
+             WITH routes(token,terminal,node,endpoint,tail) AS (
+               VALUES(10,1,10,-1,1),(11,1,11,-1,1),(12,1,12,-1,1),(13,1,13,-1,1),
+                     (14,1,-1,-1,1),(15,1,15,3,NULL),(16,1,16,-1,0),(17,1,17,-1,1),
+                     (18,2,18,-1,1),(19,3,19,-1,1)
+             )
+             INSERT INTO resolution_paths
+               (blob_id,path,start_node,start_lead_scoped,end_node,end_lead_scoped,
+                root_terminal,body,end_fixed_key,end_open_tail)
+             SELECT 1,token,node,0,endpoint,0,terminal,
+                    jsonb_array(0,0,0,0,
+                                jsonb_array(iif(token=17,99,token),0),nullif(tail,0)),
+                    CASE WHEN endpoint=-1 THEN
+                      json_array(json_array(iif(token=17,99,token)),json_array(0)) END,tail
+             FROM routes;",
+        )
+        .unwrap();
+
+        // The second arm is the original existence query, including its LIMIT 1.
+        let (fast, legacy) = EXTERNAL_TYPE_IDENTITY.split_once(" UNION ALL").unwrap();
+        let hit = |sql: &str, token: i64, namespace: i64| {
+            conn.prepare(sql)
+                .unwrap()
+                .exists(rusqlite::params![0, token, namespace])
+                .unwrap()
+        };
+        // 10 has a matching root, 11 lacks one, 12 is renamed. 13..=17 are a star,
+        // a root start, a non-root end, a closed tail and a different token.
+        // 18 and 19 share the spelling in the value and macro namespaces.
+        for token in 10..=19 {
+            for namespace in [0, 1, 4] {
+                let expected = matches!((token, namespace), (10..=12, 0) | (18, 1) | (19, 4));
+                let case = (token, namespace);
+                assert_eq!(hit(legacy, token, namespace), expected, "{case:?}");
+                assert_eq!(
+                    hit(EXTERNAL_TYPE_IDENTITY, token, namespace),
+                    expected,
+                    "{case:?}"
+                );
+                assert_eq!(
+                    hit(fast, token, namespace),
+                    expected && !matches!(token, 11 | 12),
+                    "{case:?}"
+                );
+            }
+        }
+    }
+}

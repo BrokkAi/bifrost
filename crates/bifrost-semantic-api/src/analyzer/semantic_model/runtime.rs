@@ -50,6 +50,7 @@ pub fn lockfile_diagnostic_prefix<'a>(language: &str, ecosystem: &'a str) -> &'a
     match (language, ecosystem) {
         ("rust", "cargo") => "rust",
         ("ruby", "rubygems") => "ruby",
+        ("go", "go-module") => "go",
         _ => ecosystem,
     }
 }

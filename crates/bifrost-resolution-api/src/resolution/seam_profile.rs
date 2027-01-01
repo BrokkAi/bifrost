@@ -1468,7 +1468,9 @@ fn counted_rust_trait_lookup(
 ) -> StoreResult<RustImplementedTraits> {
     record_call(method, 1);
     let outcome = lookup();
-    if let Ok(RustImplementedTraits::Traits(traits)) = &outcome {
+    if let Ok(RustImplementedTraits::Traits(traits) | RustImplementedTraits::Undecided(traits)) =
+        &outcome
+    {
         record_rows(method, traits.len());
     }
     outcome
@@ -2653,7 +2655,10 @@ where
     ) -> StoreResult<RustImplementedTraits> {
         record_call(SeamMethod::RustImplItemTraits, 1);
         let outcome = self.inner.rust_impl_item_traits(member, cancellation);
-        if let Ok(RustImplementedTraits::Traits(traits)) = &outcome {
+        if let Ok(
+            RustImplementedTraits::Traits(traits) | RustImplementedTraits::Undecided(traits),
+        ) = &outcome
+        {
             record_rows(SeamMethod::RustImplItemTraits, traits.len());
         }
         outcome

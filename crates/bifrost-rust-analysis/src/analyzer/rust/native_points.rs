@@ -2894,6 +2894,7 @@ fn name_unresolved_receiver_owner(
             && parent.child_by_field_name("field") == Some(node)
             && parent
                 .child_by_field_name("value")
+                .map(|value| brokk_bifrost_rust::syntax::inert_expression_payload(value, source))
                 .is_some_and(|receiver| receiver.kind() == "self")
     });
     if !member_of_self_receiver {
@@ -4103,18 +4104,24 @@ fn primitive_extern_configuration(
             .ok_or(UnavailableCause::ChildUnavailable)
     });
     target_extern_configuration(rust, operation, targets, &[spelling])
-        .map(|facts| (facts.rustflags_extern, facts.matching_extern))
+        .map(|facts| (facts.extern_prelude_open, facts.matching_extern))
         .map_err(PrimitiveUniverseRefusal::ConfigurationUnavailable)
 }
 
 #[derive(Default)]
 pub(super) struct TargetExternConfiguration {
-    pub(super) rustflags_extern: bool,
+    pub(super) extern_prelude_open: bool,
     pub(super) matching_extern: bool,
-    pub(super) config_gaps: bool,
+    /// Each unit with a reaching failure, or whose standard-root
+    /// configuration gaps are unavailable (`None`) or not empty.
+    pub(super) config_gaps: Vec<(
+        super::configuration_kinds::RustUnitConfigurationKey,
+        Option<super::configuration_kinds::ReachabilityFailure>,
+        Option<Vec<brokk_bifrost_rust::cargo_config::RustStandardRootConfigGap>>,
+    )>,
 }
 
-/// Read flags and extern names in target order, preserving the caller's
+/// Read extern premises and names in target order, preserving the caller's
 /// authority checks and stopping at the first unavailable configuration.
 pub(super) fn target_extern_configuration(
     rust: &RustAnalyzer,
@@ -4129,6 +4136,7 @@ pub(super) fn target_extern_configuration(
     let mut facts = TargetExternConfiguration::default();
     for target in targets {
         let target = target?;
+        facts.extern_prelude_open |= target.extern_prelude_open;
         let key = RustUnitConfigurationKey {
             manifest_path: target.manifest_path,
             target_kind: target.target_kind,
@@ -4147,12 +4155,10 @@ pub(super) fn target_extern_configuration(
         // Authority is workspace-only: process RUSTFLAGS and
         // CARGO_ENCODED_RUSTFLAGS are intentionally unread, as documented in
         // bifrost-rust/src/cargo_config.rs:11-13.
-        facts.config_gaps |= value
-            .0
-            .standard_root_config_gaps
-            .as_ref()
-            .is_none_or(|gaps| !gaps.is_empty());
-        facts.rustflags_extern |= value.0.rustflags_extern;
+        let gaps = &value.0.standard_root_config_gaps;
+        if value.1.is_some() || gaps.as_ref().is_none_or(|gaps| !gaps.is_empty()) {
+            facts.config_gaps.push((key, value.1.clone(), gaps.clone()));
+        }
         facts.matching_extern |= value.0.extern_names.iter().any(|name| {
             spellings.iter().any(|spelling| {
                 brokk_bifrost_rust::imports::rust_binding_name_matches(name, spelling)
@@ -4242,7 +4248,7 @@ fn primitive_universe_reason(
         Some(true) => return Err(PrimitiveUniverseRefusal::Membership),
         None => {
             if primitive_extern_configuration(rust, operation, query.file, spelling, cancellation)
-                .is_ok_and(|(rustflags_extern, _)| rustflags_extern)
+                .is_ok_and(|(extern_prelude_open, _)| extern_prelude_open)
             {
                 return Err(PrimitiveUniverseRefusal::ExternPrelude);
             }
@@ -4293,9 +4299,9 @@ fn primitive_universe_reason(
         }
     }
     // Membership was certified by file_routes in this operation's read frame.
-    let (rustflags_extern, matching_extern) =
+    let (extern_prelude_open, matching_extern) =
         primitive_extern_configuration(rust, operation, query.file, spelling, cancellation)?;
-    if rustflags_extern || matching_extern {
+    if extern_prelude_open || matching_extern {
         return Err(PrimitiveUniverseRefusal::ExternPrelude);
     }
     Ok(DefinitionLookupReason::UnprojectedDefinition {
@@ -4823,9 +4829,10 @@ impl DefinitionProjection for DefinitionOnly {
         cancellation: &CancellationToken,
         operation: &mut dyn RustSelectedOperation<'_>,
     ) -> DefinitionLookupOutcome {
-        // A completed unique source declaration is already selected without
-        // call evidence. Refuse other resolved callables, while retaining
-        // ambiguity, incompleteness, and operational outcomes as reported.
+        // A completed unique source declaration, indexed or block-local, is
+        // already selected without call evidence. Refuse other resolved
+        // callables, while retaining ambiguity, incompleteness, and
+        // operational outcomes as reported.
         let callable = matches!(
             &value,
             SelectedRustCallerReferenceOutcome::Operation(
@@ -4842,9 +4849,9 @@ impl DefinitionProjection for DefinitionOnly {
         );
         let trace_site = definition_trace_site(&value);
         let mut outcome = adapt_definition_step(query, value, cancellation, operation);
-        let source_only = outcome.definitions.len() == 1
-            && outcome.modeled_definitions.is_empty()
-            && outcome.lexical_definition.is_none();
+        let source_declarations =
+            outcome.definitions.len() + usize::from(outcome.lexical_definition.is_some());
+        let source_only = source_declarations == 1 && outcome.modeled_definitions.is_empty();
         if callable && outcome.status == DefinitionLookupStatus::Resolved && !source_only {
             outcome = unavailable_definition(
                 StopCause::Provider,
@@ -6758,12 +6765,7 @@ fn adapt_definition_answer(
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: None,
             kind: "GeneratedItemSurface".to_owned(),
-            message: key_sorted_json(serde_json::json!({
-                "evidence": [{
-                    "reason": "GeneratedItemSurface",
-                    "semantic": semantic,
-                }]
-            })),
+            message: generated_surface_message(&semantic),
         });
     }
     if lexical.len() > 1 {
@@ -6787,11 +6789,18 @@ fn adapt_definition_answer(
         &site.text,
         module_import_decides_route_head,
     );
-    let open_attribute_frontier = attribute_frontier_closure.is_none()
-        && answers
+    // An open frontier is labeled by its own producer kind: a function-local
+    // scope or binder gap is not a generated item surface (#23294).
+    let open_attribute_frontier_reasons = if attribute_frontier_closure.is_none() {
+        answers
             .iter()
             .flat_map(|answer| &answer.retained_gap_frontiers)
-            .any(|frontier| frontier.kind.is_attribute_macro_frontier());
+            .filter(|frontier| frontier.kind.is_attribute_macro_frontier())
+            .map(|frontier| frontier.kind.evidence_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let open_macro_frontier = answers
         .iter()
         .flat_map(|answer| &answer.retained_gap_frontiers)
@@ -7136,17 +7145,25 @@ fn adapt_definition_answer(
             frontier.kind.evidence_name(),
         )
     });
+    let mut emitted = std::collections::BTreeSet::new();
     if attribute_frontier_closure.is_none() {
         for frontier in attribute_frontier_evidence {
+            let reason = frontier.kind.evidence_name();
+            // Only a generated-item record covers a short generated-item message.
+            if frontier.kind
+                == brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedRustGapFrontierKind::GeneratedItemSurface
+            {
+                emitted.insert(frontier.semantic);
+            }
             diagnostics.push(DefinitionLookupDiagnostic {
                 claim: None,
-                kind: "GeneratedItemSurface".to_owned(),
+                kind: reason.to_owned(),
                 // #6112: diagnostic JSON keys stay stable across feature unification.
                 message: key_sorted_json(serde_json::json!({
                     "evidence": [{
-                        "gap_kind": frontier.kind.evidence_name(),
+                        "gap_kind": reason,
                         "native_macro_invocation": false,
-                        "reason": "GeneratedItemSurface",
+                        "reason": reason,
                         "semantic": project_identity(&frontier.semantic),
                     }]
                 })),
@@ -7274,10 +7291,8 @@ fn adapt_definition_answer(
     let completion = completion.with_gap_origins(&gap_origins);
     let selection_reason = selection_reason
         .into_iter()
-        .chain(
-            (!generated_surface_gaps.is_empty() || open_attribute_frontier)
-                .then_some("GeneratedItemSurface"),
-        )
+        .chain((!generated_surface_gaps.is_empty()).then_some("GeneratedItemSurface"))
+        .chain(open_attribute_frontier_reasons.iter().copied())
         .chain((!macro_expansion_gaps.is_empty()).then_some("UnsupportedMacroGeneratedSurface"))
         .chain(open_macro_frontier.then_some("explicit_macro_invocation"))
         .chain(macro_module_head_unbound.then_some("MacroModuleHeadUnbound"))
@@ -7288,6 +7303,13 @@ fn adapt_definition_answer(
                 &completion,
             )
         });
+    // After every decision that reads `diagnostics`, so only presentation changes.
+    remove_covered_surface_messages(
+        &mut diagnostics,
+        &generated_surface_gaps,
+        &emitted,
+        project_identity,
+    );
     // Every helper above reads the bare completion. The typed origin of a
     // stored gap is attached only to the evidence the lookup publishes, where
     // `incomplete_reads` certifies a gap by it.
@@ -7310,6 +7332,35 @@ fn adapt_definition_answer(
         lexical_definition,
         diagnostics,
     }
+}
+
+fn generated_surface_message(semantic: &str) -> String {
+    key_sorted_json(serde_json::json!({
+        "evidence": [{
+            "reason": "GeneratedItemSurface",
+            "semantic": semantic,
+        }]
+    }))
+}
+
+/// Drops a short `GeneratedItemSurface` record whose cause an emitted
+/// attribute-frontier record already carries with more evidence (#21177).
+fn remove_covered_surface_messages(
+    diagnostics: &mut Vec<DefinitionLookupDiagnostic>,
+    gaps: &std::collections::BTreeSet<SemanticId>,
+    emitted: &std::collections::BTreeSet<SemanticId>,
+    project: impl Fn(&SemanticId) -> String,
+) {
+    // Different internal witnesses can share a public identity. Suppress a
+    // short message only if every witness it represents has richer evidence.
+    let mut covered = HashMap::new();
+    for gap in gaps {
+        let message = generated_surface_message(&project(gap));
+        *covered.entry(message).or_insert(true) &= emitted.contains(gap);
+    }
+    diagnostics.retain(|item| {
+        item.kind != "GeneratedItemSurface" || covered.get(&item.message) != Some(&true)
+    });
 }
 
 fn adapt_type_value(

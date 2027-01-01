@@ -17,6 +17,7 @@
 
 use super::KotlinGraphSource;
 use super::extractor::ScanCtx;
+use crate::graph_hits::{UsageTypeResolution, extend_ambiguous_heads};
 use crate::kotlin::declarations::{
     kotlin_callable_arities_from_metadata, kotlin_callable_metadata_accepts_arity,
     kotlin_package_components,
@@ -25,10 +26,9 @@ use crate::kotlin::imports::KOTLIN_DEFAULT_IMPORT_PACKAGES;
 use crate::kotlin::syntax::{
     kotlin_binding_type_components, kotlin_call_arity, kotlin_callee,
     kotlin_dotted_navigation_components, kotlin_is_expression_kind, kotlin_is_navigation_kind,
-    kotlin_navigation_member, kotlin_navigation_receiver, kotlin_owner_label_matches,
-    kotlin_type_name_components, kotlin_unwrap_receiver,
+    kotlin_navigation_links_are_dots, kotlin_navigation_member, kotlin_navigation_receiver,
+    kotlin_owner_label_matches, kotlin_type_name_components, kotlin_unwrap_receiver,
 };
-use crate::kotlin::types::KotlinTypeName;
 use brokk_bifrost_core::analyzer::fq_name::{SegmentKind, segment_interner};
 use brokk_bifrost_core::analyzer::memo_attribution::CaptureScopedMemo;
 use brokk_bifrost_core::analyzer::model::{CallableArity, ImportInfo, SignatureMetadata};
@@ -291,7 +291,7 @@ pub fn extension_receiver_fq_name(
                 .map(|name| name.path().to_vec())
         })?;
     let byte = graph.index.ranges(unit).into_iter().min()?.start_byte;
-    KotlinNameResolver::for_declaration(graph, token, unit)
+    KotlinNameResolver::for_declaration(graph, token, unit)?
         .resolve_type_components(&components, byte)
 }
 
@@ -348,7 +348,7 @@ pub trait KotlinResolutionCtx {
     /// The type each declaration declares, memoized for the duration of one file
     /// scan: a chain expression asks the same question of the same callee once
     /// per link.
-    fn declared_type_cache(&mut self) -> &mut HashMap<String, Option<String>>;
+    fn declared_type_cache(&mut self) -> &mut HashMap<CodeUnit, Option<String>>;
 }
 
 /// Whether a reference through `receiver` names the target.
@@ -589,8 +589,25 @@ fn navigation_type_fq_name(
     navigation: Node<'_>,
     ctx: &mut impl KotlinResolutionCtx,
 ) -> Option<String> {
-    let segments = kotlin_dotted_navigation_components(navigation, ctx.source())?;
+    let segments =
+        kotlin_qualifier_navigation_components(navigation, ctx.source(), ctx.bindings())?;
     ctx.resolve_type_components(&segments, navigation.start_byte())
+}
+
+/// The components of a navigation that can spell a qualified *type* name: every
+/// link is a plain `.`-joined name and no local value binding claims the leading
+/// one. `p.Outer` with a local `p` selects a member of that value; the
+/// package `p` it hides is never consulted.
+pub fn kotlin_qualifier_navigation_components(
+    navigation: Node<'_>,
+    source: &str,
+    bindings: &LocalInferenceEngine<String>,
+) -> Option<Vec<String>> {
+    if !kotlin_navigation_links_are_dots(navigation) {
+        return None;
+    }
+    let components = kotlin_dotted_navigation_components(navigation, source)?;
+    (!bindings.is_shadowed(components.first()?)).then_some(components)
 }
 
 /// The type a call evaluates to: the constructed type for a constructor call,
@@ -831,12 +848,12 @@ pub fn declared_type_of(
     token: QueryToken<'_>,
     ctx: &mut impl KotlinResolutionCtx,
 ) -> Option<String> {
-    let key = unit.fq_name();
-    if let Some(cached) = ctx.declared_type_cache().get(&key) {
+    if let Some(cached) = ctx.declared_type_cache().get(unit) {
         return cached.clone();
     }
     let resolved = declared_type_of_uncached(unit, token, ctx.graph());
-    ctx.declared_type_cache().insert(key, resolved.clone());
+    ctx.declared_type_cache()
+        .insert(unit.clone(), resolved.clone());
     resolved
 }
 
@@ -852,14 +869,9 @@ fn declared_type_of_uncached(
     if name.is_absolute() {
         return type_unit(graph, &name.path().join(".")).map(|owner| owner.fq_name());
     }
-    if brokk_bifrost_core::analyzer::common::language_for_file(unit.source())
-        == brokk_bifrost_core::analyzer::Language::Java
-    {
-        return None;
-    }
     let components = name.path();
     let byte = graph.index.ranges(unit).into_iter().min()?.start_byte;
-    KotlinNameResolver::for_declaration(graph, token, unit)
+    KotlinNameResolver::for_declaration(graph, token, unit)?
         .resolve_type_components(components, byte)
 }
 
@@ -920,9 +932,9 @@ impl<'a> KotlinNameResolver<'a> {
         components: &[String],
         byte: usize,
         accepts: impl Fn(&CodeUnit) -> bool,
-    ) -> KotlinTypeName {
+    ) -> UsageTypeResolution {
         let Some(head) = components.first() else {
-            return KotlinTypeName::Unresolved;
+            return UsageTypeResolution::Missing;
         };
         let lookup = |candidate: &[String]| {
             self.graph
@@ -947,10 +959,10 @@ impl<'a> KotlinNameResolver<'a> {
                     continue;
                 }
                 let Some(path) = import.path.as_ref() else {
-                    return KotlinTypeName::Unresolved;
+                    return UsageTypeResolution::Missing;
                 };
                 let Some(unit) = lookup(&path.segments) else {
-                    return KotlinTypeName::Unresolved;
+                    return UsageTypeResolution::Missing;
                 };
                 resolved_head = Some(unit);
                 break;
@@ -963,8 +975,12 @@ impl<'a> KotlinNameResolver<'a> {
             resolved_head = lookup(&candidate);
         }
 
+        // The star-import tier decides when nothing above it binds the head.
+        // Every distinct match is kept: two packages that both declare the head
+        // leave the reference ambiguous, and a usage scan must count it as
+        // unproven evidence for each of them rather than drop it.
+        let mut star_heads: Vec<CodeUnit> = Vec::new();
         if resolved_head.is_none() {
-            let mut star_match: Option<CodeUnit> = None;
             for import in &self.facts.imports {
                 if !import.is_wildcard {
                     continue;
@@ -974,18 +990,23 @@ impl<'a> KotlinNameResolver<'a> {
                 };
                 let mut candidate = path.segments.clone();
                 candidate.push(head.clone());
-                let Some(found) = lookup(&candidate) else {
-                    continue;
-                };
-                if star_match
-                    .as_ref()
-                    .is_some_and(|existing| existing.fq() != found.fq())
+                if let Some(found) = lookup(&candidate)
+                    && !star_heads.iter().any(|known| known.fq() == found.fq())
                 {
-                    return KotlinTypeName::Ambiguous;
+                    star_heads.push(found);
                 }
-                star_match = Some(found);
             }
-            resolved_head = star_match;
+            if star_heads.len() > 1 {
+                return extend_ambiguous_heads(star_heads, &components[1..], |head, rest| {
+                    let mut candidate = Self::unit_components(head);
+                    candidate.extend_from_slice(rest);
+                    self.graph
+                        .definitions_by_components(&candidate)
+                        .into_iter()
+                        .find(&accepts)
+                });
+            }
+            resolved_head = star_heads.pop();
         }
 
         if resolved_head.is_none() {
@@ -1005,18 +1026,16 @@ impl<'a> KotlinNameResolver<'a> {
 
         if let Some(head_unit) = resolved_head {
             if components.len() == 1 {
-                return KotlinTypeName::Resolved(head_unit.fq_name());
+                return UsageTypeResolution::Unique(head_unit);
             }
             let mut candidate = Self::unit_components(&head_unit);
             candidate.extend_from_slice(&components[1..]);
             if let Some(unit) = lookup(&candidate) {
-                return KotlinTypeName::Resolved(unit.fq_name());
+                return UsageTypeResolution::Unique(unit);
             }
         }
 
-        lookup(components).map_or(KotlinTypeName::Unresolved, |unit| {
-            KotlinTypeName::Resolved(unit.fq_name())
-        })
+        lookup(components).map_or(UsageTypeResolution::Missing, UsageTypeResolution::Unique)
     }
 
     pub fn explicit_import_competes(&self, target: &TargetSpec) -> bool {
@@ -1033,13 +1052,37 @@ impl<'a> KotlinNameResolver<'a> {
         })
     }
 
+    /// Without an expected signature, first-match member lookup cannot
+    /// eliminate inherited overloads or extensions. Keep the selected name
+    /// and any extension imported under that alias as possible targets.
+    pub(super) fn callable_reference_names<'s>(
+        &'s self,
+        name: &'s str,
+    ) -> impl Iterator<Item = &'s str> {
+        std::iter::once(name).chain(self.facts.imports.iter().filter_map(move |import| {
+            (import.alias.as_deref() == Some(name)).then_some(())?;
+            import.path.as_ref()?.segments.last().map(String::as_str)
+        }))
+    }
+
     pub fn resolve_type_components(&self, components: &[String], byte: usize) -> Option<String> {
+        self.resolve_type_resolution(components, byte)
+            .into_unique()
+            .map(|unit| unit.fq_name())
+    }
+
+    /// What a spelled type name denotes, keeping the competing declarations of
+    /// an ambiguous star-import tier for callers that must not lose a reference.
+    pub fn resolve_type_resolution(
+        &self,
+        components: &[String],
+        byte: usize,
+    ) -> UsageTypeResolution {
         // A spelled type name can denote a `typealias`, which is a `Class` unit
         // like every other Kotlin type declaration since #2892.
         self.resolve_components(components, byte, |unit| {
             !unit.is_synthetic() && unit.is_class()
         })
-        .resolved()
     }
 
     pub fn resolve_callable_components(
@@ -1048,7 +1091,8 @@ impl<'a> KotlinNameResolver<'a> {
         byte: usize,
     ) -> Option<String> {
         self.resolve_components(components, byte, |unit| ordinary_callable(self.graph, unit))
-            .resolved()
+            .into_unique()
+            .map(|unit| unit.fq_name())
     }
 
     pub fn new(
@@ -1083,12 +1127,23 @@ impl<'a> KotlinNameResolver<'a> {
     /// receiver, a callee's return type — in the scope of the file that wrote it
     /// costs no parse. That is what makes issue #1345's published facts a
     /// saving rather than a reordering.
+    ///
+    /// `None` when `unit` is not a Kotlin declaration (#22246). A relative name
+    /// that Java or Scala published means what that language's scope rules say,
+    /// and Kotlin's ladder (default imports, import precedence, a package read
+    /// from the declaration's name) can pick a different type. Neither rule set
+    /// is available here, so the caller fails closed.
     pub fn for_declaration(
         graph: &'a KotlinGraphSource<'a>,
         token: QueryToken<'_>,
         unit: &'a CodeUnit,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if brokk_bifrost_core::analyzer::common::language_for_target(unit)
+            != brokk_bifrost_core::analyzer::Language::Kotlin
+        {
+            return None;
+        }
+        Some(Self {
             graph,
             file: unit.source(),
             facts: KotlinFileFacts {
@@ -1106,7 +1161,7 @@ impl<'a> KotlinNameResolver<'a> {
                     .unwrap_or_default(),
             },
             owners_at: CaptureScopedMemo::default(),
-        }
+        })
     }
 
     /// The fully-qualified name the type `spelled` at `byte` denotes.

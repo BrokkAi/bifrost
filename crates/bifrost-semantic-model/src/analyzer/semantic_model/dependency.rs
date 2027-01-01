@@ -438,6 +438,11 @@ mod external_discovery_read_tests {
         // A tool appearing in any searched directory breaks that directory's
         // receipt, even one searched before the directory a tool was once in.
         std::fs::write(first.join("go"), b"").unwrap();
+        std::fs::set_permissions(
+            first.join("go"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         assert!(!stats[0].still_matches());
         assert!(stats[1].still_matches());
         assert!(matches!(
@@ -509,6 +514,14 @@ mod external_discovery_read_tests {
         };
 
         std::fs::write(bin.join("go.exe"), b"launcher").unwrap();
+        // The runnability check asks this host, so the file needs the execute
+        // bit even under the Windows model.
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            bin.join("go.exe"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         let HostToolLookup::Present(found) =
             observe_host_tool_with(Path::new("go"), Some(&path), windows)
         else {
@@ -547,12 +560,131 @@ mod external_discovery_read_tests {
             bare_name_search_is_path_only: true,
         };
         std::fs::write(bin.join("go"), b"launcher").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            bin.join("go"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         let HostToolLookup::Present(found) =
             observe_host_tool_with(Path::new("go"), Some(&path), unix)
         else {
             panic!("a Unix bare name must resolve the bare file");
         };
         assert_eq!(found.path(), bin.join("go").as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23305: non-absolute PATH entry after the found executable refused host-tool receipts"
+    )]
+    fn host_tool_lookup_ignores_non_absolute_entries_after_the_found_tool() {
+        use super::{HostToolLookup, observe_host_tool};
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let host = tempfile::tempdir().unwrap();
+        let (first, bin) = (host.path().join("first"), host.path().join("bin"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let go = bin.join("go");
+        std::fs::write(&go, b"launcher").unwrap();
+        set_mode(&go, 0o755);
+        let empty = OsString::new();
+        let relative = OsString::from("bin");
+
+        // The search stops at bin/go, so a later empty or relative entry never
+        // takes part and the receipts stay complete.
+        for trailing in [&empty, &relative] {
+            let path =
+                std::env::join_paths([first.as_os_str(), bin.as_os_str(), trailing.as_os_str()])
+                    .unwrap();
+            let HostToolLookup::Present(found) = observe_host_tool(Path::new("go"), Some(&path))
+            else {
+                panic!("go in bin must be found before the trailing {trailing:?} entry");
+            };
+            assert_eq!(found.path(), go.as_path());
+            let [
+                ExternalDiscoveryRead::Environment { name, value, .. },
+                first_absent,
+                found_present,
+            ] = found.receipts()
+            else {
+                panic!("{:?}", found.receipts());
+            };
+            assert_eq!(
+                (&**name, value.as_deref()),
+                ("PATH", Some(path.as_os_str()))
+            );
+            assert!(first_absent.still_matches() && found_present.still_matches());
+            // An earlier directory gaining the tool breaks its absence receipt.
+            std::fs::write(first.join("go"), b"shadow").unwrap();
+            assert!(!first_absent.still_matches());
+            std::fs::remove_file(first.join("go")).unwrap();
+            // Losing execute permission breaks the found tool's receipt: the
+            // child would skip it and reach the non-absolute entry.
+            set_mode(&go, 0o644);
+            assert!(!found_present.still_matches());
+            set_mode(&go, 0o755);
+            assert!(found_present.still_matches());
+            // So does removing it, and the search then stays unknown.
+            std::fs::remove_file(&go).unwrap();
+            assert!(!found_present.still_matches());
+            assert!(matches!(
+                observe_host_tool(Path::new("go"), Some(&path)),
+                HostToolLookup::Unknown
+            ));
+            std::fs::write(&go, b"launcher").unwrap();
+            set_mode(&go, 0o755);
+        }
+
+        // An existing first candidate the child would skip, a file without
+        // execute permission or a directory, leaves the lookup unknown, with
+        // or without a later non-absolute entry.
+        let skipped = first.join("go");
+        let assert_skipped_first_is_unknown = || {
+            for trailing in [None, Some(&empty), Some(&relative)] {
+                let mut entries = vec![first.as_os_str(), bin.as_os_str()];
+                entries.extend(trailing.map(OsString::as_os_str));
+                let path = std::env::join_paths(entries).unwrap();
+                assert!(matches!(
+                    observe_host_tool(Path::new("go"), Some(&path)),
+                    HostToolLookup::Unknown
+                ));
+            }
+        };
+        std::fs::write(&skipped, b"data").unwrap();
+        set_mode(&skipped, 0o644);
+        assert_skipped_first_is_unknown();
+        std::fs::remove_file(&skipped).unwrap();
+        std::fs::create_dir(&skipped).unwrap();
+        assert_skipped_first_is_unknown();
+        std::fs::remove_dir(&skipped).unwrap();
+
+        // A non-absolute entry searched before the tool, or a search that ends
+        // without finding it, still leaves the lookup unknown.
+        for entries in [
+            [empty.as_os_str(), bin.as_os_str()],
+            [relative.as_os_str(), bin.as_os_str()],
+        ] {
+            let path = std::env::join_paths(entries).unwrap();
+            assert!(matches!(
+                observe_host_tool(Path::new("go"), Some(&path)),
+                HostToolLookup::Unknown
+            ));
+        }
+        for trailing in [&empty, &relative] {
+            let path = std::env::join_paths([first.as_os_str(), trailing.as_os_str()]).unwrap();
+            assert!(matches!(
+                observe_host_tool(Path::new("go"), Some(&path)),
+                HostToolLookup::Unknown
+            ));
+        }
     }
 
     #[cfg(windows)]
@@ -587,8 +719,11 @@ mod external_discovery_read_tests {
         std::fs::create_dir_all(&targets).unwrap();
         let real_a = targets.join("go-a");
         let real_b = targets.join("go-b");
-        std::fs::write(&real_a, b"a").unwrap();
-        std::fs::write(&real_b, b"b").unwrap();
+        for (target, bytes) in [(&real_a, b"a"), (&real_b, b"b")] {
+            std::fs::write(target, bytes).unwrap();
+            std::fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
         let second_go = second.join("go");
         std::os::unix::fs::symlink(&real_a, &second_go).unwrap();
 
@@ -3070,16 +3205,19 @@ pub enum HostToolLookup {
     /// No candidate path exists. The receipts reproduce the absence and
     /// verify again that each candidate resolves outside /proc and /dev.
     Absent(MissingHostTool),
-    /// Some candidate exists. The receipts reproduce PATH, every earlier
-    /// missing candidate, and the resolved candidate's canonical path outside
-    /// /proc and /dev. Whether it runs, and what it prints, is not observed
+    /// The first existing candidate is a regular file this process may run,
+    /// so the child's search stops there. The receipts reproduce PATH, every
+    /// earlier missing candidate, and that candidate's runnability and
+    /// canonical path outside /proc and /dev. What it prints is not observed
     /// here.
     Present(FoundHostTool),
-    /// Absence cannot be shown from host-controlled paths: PATH is unset or
-    /// has an empty or relative entry, the executable is a relative path, a
-    /// candidate lies under /proc or /dev (which can resolve through the
-    /// observing process), a stat failed for a reason other than absence, or
-    /// the platform's program search is not modeled (Windows).
+    /// The child's choice cannot be shown from host-controlled paths: PATH is
+    /// unset, the search reaches an empty or relative entry before a runnable
+    /// candidate, the executable is a relative path, a candidate lies under
+    /// /proc or /dev (which can resolve through the observing process), the
+    /// first existing candidate is not a regular file this process may run
+    /// (the child would skip it), a stat failed for a reason other than
+    /// absence, or the platform's program search is not modeled (Windows).
     Unknown,
 }
 
@@ -3182,9 +3320,10 @@ impl ProgramSearch {
 /// Looks up `executable` the way the executed child's program search would,
 /// but only with stat calls. An absolute executable is its own candidate. A
 /// bare name is joined to each PATH entry as the platform spells an executable
-/// with that name; an empty or relative entry, or a relative executable with a
-/// separator, would resolve against the child's working directory, which is
-/// the analyzed repository, so the lookup is [`HostToolLookup::Unknown`].
+/// with that name. Candidates are checked in search order and the first
+/// runnable one ends the search. An empty or relative entry reached before
+/// it, or a relative executable with a separator, would resolve against the
+/// child's working directory, so the lookup is [`HostToolLookup::Unknown`].
 ///
 /// Windows search also consults the application, system and Windows
 /// directories, which this lookup does not model. A Windows bare name that no
@@ -3218,9 +3357,6 @@ fn observe_host_tool_with(
             return HostToolLookup::Unknown;
         };
         let directories = std::env::split_paths(path_var).collect::<Vec<_>>();
-        if directories.iter().any(|directory| !directory.is_absolute()) {
-            return HostToolLookup::Unknown;
-        }
         receipts.push(ExternalDiscoveryRead::Environment {
             name: "PATH".into(),
             value: Some(path_var.to_os_string()),
@@ -3236,7 +3372,9 @@ fn observe_host_tool_with(
     };
     let absent = observation_digest(b"absent", |_| {});
     // Candidates are checked in search order, and the first that exists ends
-    // the lookup, as the child's own search would.
+    // the lookup. It must be a regular file this process may run: the child's
+    // search would skip any other existing candidate and continue, so the
+    // lookup cannot name the one it runs.
     //
     // Host trust: the candidates come from this process's PATH and an
     // executable that only the host configures, never from repository input.
@@ -3244,6 +3382,14 @@ fn observe_host_tool_with(
     // that the host mounts elsewhere and puts on PATH is not caught.
     // Rejecting it by filesystem type is #14791.
     for candidate in &candidates {
+        // An empty or relative PATH entry resolves against the child's working
+        // directory, so the search cannot be observed from here. The search
+        // stops at the first candidate that exists, so such an entry matters
+        // only when it is reached first: later entries never take part while
+        // the found candidate's receipt and the PATH receipt still hold.
+        if !candidate.is_absolute() {
+            return HostToolLookup::Unknown;
+        }
         // Paths under /proc and /dev can resolve through the observing
         // process (/proc/self/cwd, /dev/fd), directly or through a symlink,
         // so this process and the child it would start in another directory
@@ -3251,7 +3397,8 @@ fn observe_host_tool_with(
         if !matches!(resolves_through_process(candidate), Ok(false)) {
             return HostToolLookup::Unknown;
         }
-        match stat_observation(&std::fs::metadata(candidate)) {
+        let metadata = std::fs::metadata(candidate);
+        match stat_observation(&metadata) {
             Ok(digest) if digest == absent => {
                 receipts.push(ExternalDiscoveryRead::Observed {
                     identity: observation_digest(b"host-tool-candidate-absent", |hash| {
@@ -3263,6 +3410,9 @@ fn observe_host_tool_with(
                 });
             }
             Ok(_) => {
+                if !metadata.is_ok_and(|metadata| is_runnable_host_tool(candidate, &metadata)) {
+                    return HostToolLookup::Unknown;
+                }
                 let Ok(canonical_path) = candidate.canonicalize() else {
                     return HostToolLookup::Unknown;
                 };
@@ -3299,9 +3449,17 @@ fn observe_host_tool_with(
     })
 }
 
-/// One host-tool candidate observed present. Verification repeats both halves
+/// Whether the child's program search would stop at an existing candidate:
+/// a regular file this process may run. Exec skips a directory, or a file
+/// without execute permission for this user, and continues the search.
+fn is_runnable_host_tool(path: &std::path::Path, metadata: &std::fs::Metadata) -> bool {
+    metadata.is_file() && brokk_bifrost_core::path_utils::may_execute(path)
+}
+
+/// One host-tool candidate observed present. Verification repeats every part
 /// of the observation: the path must still resolve without passing through
-/// /proc or /dev, and canonicalizing it must still yield the same target path.
+/// /proc or /dev, still be a regular file this process may run, and
+/// canonicalizing it must still yield the same target path.
 struct PresentHostToolCandidate {
     path: std::path::PathBuf,
     canonical_path: std::path::PathBuf,
@@ -3310,6 +3468,8 @@ struct PresentHostToolCandidate {
 impl ExternalObservation for PresentHostToolCandidate {
     fn still_matches(&self) -> bool {
         matches!(resolves_through_process(&self.path), Ok(false))
+            && std::fs::metadata(&self.path)
+                .is_ok_and(|metadata| is_runnable_host_tool(&self.path, &metadata))
             && self
                 .path
                 .canonicalize()

@@ -12,7 +12,7 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
-use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshotId, WorkspaceSnapshots};
+use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
 use crate::analyzer::canonical_hash::CanonicalHasher;
 
 /// One census macro boundary as the answer queries emit it (columns 6 to 9 of a
@@ -87,19 +87,18 @@ impl RustCensusMacroBoundary {
     }
 }
 
-const CONFIGURATION_DIRECTORY_SQL: &str =
-    "SELECT walk.configuration_directory FROM selected_rust_unit_summaries AS unit
-     CROSS JOIN rust_resolution_unit_summary_walk_receipts AS walk
-       ON walk.summary_id = unit.summary_id
+const EXTERN_PRELUDE_OPEN_SQL: &str = "SELECT context.extern_prelude_open
+     FROM selected_rust_unit_summaries AS unit
+     CROSS JOIN rust_resolution_unit_summary_contexts AS context
+       ON context.summary_id = unit.summary_id
      WHERE unit.unit_key = ?1";
 
-/// Only consult the crate's selected Cargo configuration if a macro
-/// otherwise qualifies for the item-free audit. An open or unproven extern
-/// prelude can rebind both a qualified root and the implicit std prelude
-/// (#14451). Feature completeness cannot introduce new extern names.
+/// Only consult the crate's selected topology if a macro otherwise qualifies
+/// for the item-free audit. An open or unproven extern prelude can rebind both
+/// a qualified root and the implicit std prelude (#14451). Feature completeness
+/// cannot introduce new extern names.
 pub(super) fn census_item_free_macro<'a>(
     conn: &'a Connection,
-    snapshot: Option<&'a WorkspaceSnapshotId>,
     owning_unit: StableDigest,
     stdlib_revision: Option<&'a str>,
 ) -> impl FnMut(&rusqlite::Row<'_>) -> Result<bool> + 'a {
@@ -111,26 +110,11 @@ pub(super) fn census_item_free_macro<'a>(
         if let Some(closed) = extern_prelude_closed {
             return Ok(closed);
         }
-        let closed = if let Some(snapshot) = snapshot {
-            let directory: Option<String> = conn
-                .prepare_cached(CONFIGURATION_DIRECTORY_SQL)?
-                .query_row([owning_unit.as_bytes().as_slice()], |row| row.get(0))
-                .optional()?;
-            if let Some(directory) = directory {
-                let directory = std::path::Path::new(&directory);
-                super::rust_acquired_cargo_config::configuration_at_directory(
-                    conn,
-                    snapshot,
-                    &super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
-                    directory,
-                )?
-                .is_some_and(|configuration| !configuration.has_extern_flags(directory))
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let open: Option<bool> = conn
+            .prepare_cached(EXTERN_PRELUDE_OPEN_SQL)?
+            .query_row([owning_unit.as_bytes().as_slice()], |row| row.get(0))
+            .optional()?;
+        let closed = open == Some(false);
         extern_prelude_closed = Some(closed);
         Ok(closed)
     }
@@ -283,12 +267,8 @@ impl AnalyzerStore {
             let mut statement =
                 conn.prepare_cached(include_str!("rust_drop_inventory_answer.sql"))?;
             let mut rows = statement.query(params![owning_unit.as_bytes().as_slice()])?;
-            let mut item_free_macro = census_item_free_macro(
-                conn,
-                snapshots.get("rust"),
-                owning_unit,
-                selected_stdlib_revision,
-            );
+            let mut item_free_macro =
+                census_item_free_macro(conn, owning_unit, selected_stdlib_revision);
             let mut semantic_rows: Vec<[u8; 32]> = Vec::new();
             let mut placement = Vec::new();
             let mut header = 0;
@@ -728,10 +708,7 @@ mod tests {
             ("answer", include_str!("rust_drop_inventory_answer.sql")),
             ("question", include_str!("rust_drop_inventory_question.sql")),
             ("overlay", super::OVERLAY_AFFECTS_SQL),
-            (
-                "configuration directory",
-                super::CONFIGURATION_DIRECTORY_SQL,
-            ),
+            ("extern prelude", super::EXTERN_PRELUDE_OPEN_SQL),
         ];
         // The statistics-free state must be installed before ANALYZE runs.
         for state in PlannerStatisticsState::BOTH {

@@ -44,10 +44,10 @@ fn corrupt_misc_jsonb_shapes_fail_closed() {
             csharp_compilation::extent::decode_coverage_paths(s).map(drop)
         }),
         (r#"{}"#, |s| {
-            go_unit_summaries::go_provider_gap_detail(s).map(drop)
+            go_unit_summaries::go_provider_gap_codes(s).map(drop)
         }),
         (r#"[{"code":1,"evidence":{}}]"#, |s| {
-            go_unit_summaries::go_provider_gap_detail(s).map(drop)
+            go_unit_summaries::go_provider_gap_codes(s).map(drop)
         }),
     ];
     for (body, decode) in cases {

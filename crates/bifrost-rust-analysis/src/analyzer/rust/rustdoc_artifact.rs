@@ -4031,8 +4031,23 @@ fn produce_document(
         if let ItemEnum::Primitive(primitive) = &item.inner {
             let name = format!("core.primitive.{}", primitive.name);
             names.insert(item.id, name.clone());
+            // Rustdoc also lists here every impl whose trait arguments mention
+            // the primitive, such as `From<[T; N]> for Vec<T>` under `array`.
+            // Only an impl whose self type is this primitive belongs to it.
             for implementation in &primitive.impls {
-                names.insert(*implementation, name.clone());
+                if document
+                    .index
+                    .get(implementation)
+                    .and_then(|item| match &item.inner {
+                        ItemEnum::Impl(implementation) => {
+                            rustdoc_self_primitive(&implementation.for_)
+                        }
+                        _ => None,
+                    })
+                    == Some(primitive.name.as_str())
+                {
+                    names.insert(*implementation, name.clone());
+                }
             }
         }
     }
@@ -6281,6 +6296,32 @@ fn resolved_type_name(ty: &Type, document: &RustdocCrate) -> Option<String> {
         Type::Slice(_) => Some("core.primitive.slice".to_owned()),
         Type::Array { .. } => Some("core.primitive.array".to_owned()),
         _ => None,
+    }
+}
+
+/// The primitive page rustdoc files an impl under for its own self type. A
+/// reference is filed under its referent's primitive, and a reference to a
+/// generic under `reference`. A named type, a generic, `dyn`, a projection or a
+/// reference to one of them has no primitive self type.
+fn rustdoc_self_primitive(mut ty: &Type) -> Option<&str> {
+    loop {
+        return match ty {
+            Type::Primitive(name) => Some(name),
+            Type::Slice(_) => Some("slice"),
+            Type::Array { .. } => Some("array"),
+            Type::Tuple(elements) if elements.is_empty() => Some("unit"),
+            Type::Tuple(_) => Some("tuple"),
+            Type::RawPointer { .. } => Some("pointer"),
+            Type::FunctionPointer(_) => Some("fn"),
+            Type::BorrowedRef { type_, .. } => match type_.as_ref() {
+                Type::Generic(_) => Some("reference"),
+                referent => {
+                    ty = referent;
+                    continue;
+                }
+            },
+            _ => None,
+        };
     }
 }
 
@@ -11974,7 +12015,8 @@ pub(super) mod tests {
         };
         // Both the global-fence predecessor and the owner-wide predecessor
         // must miss the new generated-production key (#12425, #12484, #12733),
-        // and so must the unscoped generics predecessor (#13396).
+        // and so must the unscoped generics predecessor (#13396) and the
+        // primitive-page impl owner predecessor (#22780).
         for old_version in [
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-8"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-9"),
@@ -11982,6 +12024,7 @@ pub(super) mod tests {
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-12"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-15"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-18"),
+            concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-21"),
         ] {
             let document = known_owner_trait_gap_document();
             let input = lower_hex_string(&sha256_bytes(&serde_json::to_vec(&document).unwrap()));

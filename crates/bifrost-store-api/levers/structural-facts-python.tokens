@@ -11,3 +11,7 @@
 21654-python-body-normalized-token-count
 21881-pr2b-typed-declarations
 22384-python-f-string-parts
+# #23400: strings in annotation calls are runtime values, and non-call escapes in eagerly evaluated annotations add member operations.
+23400-python-eager-annotation-strings-escapes
+# #18508: deferred Python annotation references exclude value-position strings.
+18508-python-annotation-string-position

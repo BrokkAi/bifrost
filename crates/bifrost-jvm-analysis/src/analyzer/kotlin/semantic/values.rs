@@ -231,9 +231,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let inferred = property.and_then(property_initializer);
                 if !delegated && !is_escaped_kotlin_identifier(name, self.prepared.source()) {
                     let scalar = match written {
-                        Some(written) => {
-                            kotlin_declared_scalar_type(written, self.prepared.source())
-                        }
+                        Some(written) => self
+                            .properties
+                            .type_names
+                            .written_scalar(written, self.prepared.source()),
                         None => inferred.and_then(|initializer| {
                             kotlin_literal_scalar_type(initializer, self.prepared.source())
                         }),
@@ -405,7 +406,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if !class_property
                 && !slot.names.iter().any(|name| name.starts_with('`'))
                 && let Some(written) = kotlin_binding_type_node(binding)
-                && let Some(scalar) = kotlin_declared_scalar_type(written, self.prepared.source())
+                && let Some(scalar) = self
+                    .properties
+                    .type_names
+                    .written_scalar(written, self.prepared.source())
             {
                 self.scalar_types.insert(value, scalar);
             }

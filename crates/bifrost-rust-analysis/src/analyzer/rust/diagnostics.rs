@@ -74,6 +74,15 @@ pub(crate) fn collect_rust_semantic_diagnostics(
                 Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
                     SemanticDiagnosticIncompleteReason::Cancelled
                 }
+                Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                    cause,
+                    missing_count,
+                }) => SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                    detail: format!(
+                        "Rust placement is unavailable: {}",
+                        cause.files_message(missing_count)
+                    ),
+                },
                 Ok(other) => SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
                     detail: format!("Rust placement is unavailable: {other:?}"),
                 },

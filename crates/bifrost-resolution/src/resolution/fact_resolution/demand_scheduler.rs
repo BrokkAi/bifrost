@@ -1037,10 +1037,19 @@ pub struct ClosureDischarges {
     pub selected_external_owners: BTreeSet<SelectedExternalOwner>,
     /// The selected route may remove the listed gaps on its own empty answer.
     pub authoritative_empty_result: bool,
-    /// A type-prefix proof also closes the same exact prefix reference's gap.
-    pub prefix_reference: Option<SemanticId>,
-    pub prefix_reasons: BTreeSet<SemanticId>,
-    pub prefix_operation_local_placeholders: bool,
+    /// A type-prefix proof also closes each exact prefix reference's gap.
+    /// One route can certify several references: the named and wildcard
+    /// selectors of one Scala import clause publish distinct references for
+    /// the same qualifier occurrence (#23633).
+    pub prefixes: BTreeMap<SemanticId, PrefixDischarges>,
+}
+
+/// What a closed route's type-prefix proof retires on one prefix reference.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PrefixDischarges {
+    pub reasons: BTreeSet<SemanticId>,
+    pub operation_local_placeholders: bool,
 }
 
 impl Default for ClosureDischarges {
@@ -1059,9 +1068,7 @@ impl ClosureDischarges {
             selected_targets: None,
             selected_external_owners: BTreeSet::new(),
             authoritative_empty_result: false,
-            prefix_reference: None,
-            prefix_reasons: BTreeSet::new(),
-            prefix_operation_local_placeholders: false,
+            prefixes: BTreeMap::new(),
         }
     }
 
@@ -1076,9 +1083,7 @@ impl ClosureDischarges {
             selected_targets: None,
             selected_external_owners: BTreeSet::new(),
             authoritative_empty_result: false,
-            prefix_reference: None,
-            prefix_reasons: BTreeSet::new(),
-            prefix_operation_local_placeholders: false,
+            prefixes: BTreeMap::new(),
         }
     }
 
@@ -1117,23 +1122,20 @@ impl ClosureDischarges {
         reasons: impl IntoIterator<Item = SemanticId>,
         operation_local_placeholders: bool,
     ) -> Self {
-        assert!(
-            self.prefix_reference.is_none() || self.prefix_reference == Some(reference),
-            "one closed route has one selected prefix reference"
-        );
-        self.prefix_reference = Some(reference);
-        self.prefix_reasons.extend(reasons);
-        self.prefix_operation_local_placeholders |= operation_local_placeholders;
+        let prefix = self.prefixes.entry(reference).or_default();
+        prefix.reasons.extend(reasons);
+        prefix.operation_local_placeholders |= operation_local_placeholders;
         self
     }
 
-    pub fn for_prefix_only(&self) -> Option<(SemanticId, Self)> {
-        self.prefix_reference.map(|reference| {
+    /// The exact discharges each certified prefix reference receives.
+    pub fn prefixes_only(&self) -> impl Iterator<Item = (SemanticId, Self)> + '_ {
+        self.prefixes.iter().map(|(reference, prefix)| {
             (
-                reference,
+                *reference,
                 Self {
-                    reasons: self.prefix_reasons.clone(),
-                    operation_local_placeholders: self.prefix_operation_local_placeholders,
+                    reasons: prefix.reasons.clone(),
+                    operation_local_placeholders: prefix.operation_local_placeholders,
                     ..Self::default()
                 },
             )
@@ -1142,9 +1144,7 @@ impl ClosureDischarges {
 
     pub fn without_prefix(self) -> Self {
         Self {
-            prefix_reference: None,
-            prefix_reasons: BTreeSet::new(),
-            prefix_operation_local_placeholders: false,
+            prefixes: BTreeMap::new(),
             ..self
         }
     }
@@ -1168,15 +1168,11 @@ impl ClosureDischarges {
         self.selected_external_owners
             .extend(other.selected_external_owners);
         self.authoritative_empty_result |= other.authoritative_empty_result;
-        if let Some(reference) = other.prefix_reference {
-            assert!(
-                self.prefix_reference.is_none() || self.prefix_reference == Some(reference),
-                "merged closed routes agree on their selected prefix reference"
-            );
-            self.prefix_reference = Some(reference);
+        for (reference, prefix) in other.prefixes {
+            let merged = self.prefixes.entry(reference).or_default();
+            merged.reasons.extend(prefix.reasons);
+            merged.operation_local_placeholders |= prefix.operation_local_placeholders;
         }
-        self.prefix_reasons.extend(other.prefix_reasons);
-        self.prefix_operation_local_placeholders |= other.prefix_operation_local_placeholders;
     }
 }
 
@@ -4437,52 +4433,66 @@ fn poll_round<'a>(
         match polled {
             DemandFactEvaluationPoll::Continue => scheduler.runnable.push_back(Runnable::Task(id)),
             DemandFactEvaluationPoll::Ready(mut answer) => {
-                let prefix_scope = scheduler.tasks[id]
-                    .frame
-                    .as_ref()
-                    .and_then(|frame| frame.evaluation.as_ref())
-                    .and_then(|state| {
-                        prefix_read_scope_from_parts(
-                            scheduler.tasks[id].root.reference,
-                            &state.root_prefixes,
-                            &state.member_applicability_answers,
-                            &state.query_obligations,
-                        )
-                    });
-                if let Some(scope) = prefix_scope {
-                    answer.query_obligations.union(&scope);
-                    scheduler.tasks[id].memo_prefix_ready = true;
-                }
-                select_universe_binding(
-                    operation.session,
-                    scheduler.tasks[id]
-                        .frame
-                        .as_ref()
-                        .and_then(|frame| frame.evaluation.as_ref())
-                        .map_or(Language::None, |state| {
-                            if state.selected_route_language != Language::None {
-                                state.selected_route_language
-                            } else {
-                                state
-                                    .root_seed
-                                    .as_ref()
-                                    .map_or(Language::None, ReferenceSeed::language)
-                            }
-                        }),
-                    scheduler.tasks[id].root.reference,
-                    &mut answer,
-                )?;
                 include_fact_answer_cancellation_evidence(
                     &mut scheduler.evidence,
                     &answer,
                     cancellation,
                     &mut scheduler.work,
                 );
-                let cancelled = cancellation.is_cancelled()
+                let mut cancelled = cancellation.is_cancelled()
                     || operation.session.resolution_stopped()
+                    || scheduler.evidence.cancellation_observed()
                     || answer
                         .completion()
                         .contains_reason(ResolutionIncompleteReason::Cancelled);
+                // A cancelled evaluation can finish before registering its root prefix.
+                if !cancelled {
+                    let prefix_scope = scheduler.tasks[id]
+                        .frame
+                        .as_ref()
+                        .and_then(|frame| frame.evaluation.as_ref())
+                        .and_then(|state| {
+                            prefix_read_scope_from_parts(
+                                scheduler.tasks[id].root.reference,
+                                &state.root_prefixes,
+                                &state.member_applicability_answers,
+                                &state.query_obligations,
+                            )
+                        });
+                    if let Some(scope) = prefix_scope {
+                        answer.query_obligations.union(&scope);
+                        scheduler.tasks[id].memo_prefix_ready = true;
+                    }
+                    if select_universe_binding(
+                        operation.session,
+                        scheduler.tasks[id]
+                            .frame
+                            .as_ref()
+                            .and_then(|frame| frame.evaluation.as_ref())
+                            .map_or(Language::None, |state| {
+                                if state.selected_route_language != Language::None {
+                                    state.selected_route_language
+                                } else {
+                                    state
+                                        .root_seed
+                                        .as_ref()
+                                        .map_or(Language::None, ReferenceSeed::language)
+                                }
+                            }),
+                        scheduler.tasks[id].root.reference,
+                        &mut answer,
+                    )? {
+                        super::include_resolution_answer_cancellation_evidence(
+                            &mut scheduler.evidence,
+                            answer.binding(),
+                            cancellation,
+                            &mut scheduler.work,
+                        );
+                    }
+                    cancelled |= cancellation.is_cancelled()
+                        || operation.session.resolution_stopped()
+                        || scheduler.evidence.cancellation_observed();
+                }
                 // Claim release is cancellable work, so retire the terminal
                 // frame and retain its answer first. The cancellation drain
                 // must never cancel it twice or lose its answer's evidence.
@@ -5233,9 +5243,28 @@ pub(super) fn select_hierarchy(
     Option<HierarchyStop>,
 )> {
     let symbols = [request.root, request.shape];
-    select_with_frame(resources, provider, symbols, |resources| {
+    let selected = select_with_frame(resources, provider, symbols, |resources| {
         MemberSelectionFrame::for_hierarchy(resources, request)
-    })
+    })?;
+    // The scheduler stops as cancelled whenever the resolution session stops.
+    // Only the operation's token is cancellation: a stop with a live token,
+    // such as a request store failure, is a provider stop that keeps the
+    // walk's other evidence (#21369). Member selections keep the scheduler's
+    // completion, which is their only stop signal.
+    let cancellation = resources.session.cancellation;
+    if let (None, completion, Some(HierarchyStop::Cancelled(_))) = &selected
+        && let Some(evidence) = completion
+            .without_reasons_with_poll(&[ResolutionIncompleteReason::Cancelled], &mut || {
+                cancellation.is_cancelled()
+            })
+    {
+        return Ok((
+            None,
+            evidence.clone(),
+            Some(HierarchyStop::Provider(evidence)),
+        ));
+    }
+    Ok(selected)
 }
 
 pub(super) fn prove_guard(
@@ -5988,9 +6017,9 @@ fn select_universe_binding(
     language: Language,
     reference: SemanticId,
     answer: &mut FactResolutionAnswer,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     if session.resolution_stopped() || session.cancellation.is_cancelled() {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(binding) = super::super::batch::selected_universe_binding(
         session.lexical_source,
@@ -5999,7 +6028,7 @@ fn select_universe_binding(
         session.cancellation,
     )? {
         if !answer.binding.targets().is_empty() && answer.binding.targets() != binding.targets() {
-            return Ok(());
+            return Ok(false);
         }
         // A typed evaluation can retain unrelated runtime/type obligations on
         // the same intrinsic target. The published lexical certificate proves
@@ -6022,8 +6051,9 @@ fn select_universe_binding(
                 .collect();
         }
         answer.binding = binding;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -9328,5 +9358,34 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23708: cancelled demand before root prefix registration panicked in poll_round"
+    )]
+    fn cancellation_before_root_prefix_registration_stops_demand() {
+        use super::super::go_failure_fixture_support::{
+            go_reference_at, parsed_go_service_fixture,
+        };
+
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            Language::Go,
+        ]);
+        let source = "package main\nimport \"os\"\nfunc read(path string) string {\n f, err := os.Open(path)\n if err != nil { return \"\" }\n return f.Name()\n}";
+        let fixture = parsed_go_service_fixture(source, b"cancel-root");
+        let reference = go_reference_at(&fixture, source.find("Name").unwrap());
+        let resolve = |token: &CancellationToken| {
+            FactResolutionOperation::new(&fixture.service, &fixture.service, token)
+                .resolve_prerequisite_for_test(reference, &mut super::AssembledSource)
+                .unwrap()
+        };
+        for checks in 0..50 {
+            let result = resolve(&CancellationToken::cancel_after_checks_for_test(checks));
+            if checks < 20 {
+                assert!(result.is_none(), "unexpected answer after {checks} checks");
+            }
+        }
+        assert!(resolve(&CancellationToken::new()).is_some());
     }
 }

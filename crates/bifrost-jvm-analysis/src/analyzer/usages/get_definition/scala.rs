@@ -6105,6 +6105,7 @@ fn scala_exact_enclosing_singleton_path(
 /// owner/source identity throughout the nested-owner walk.
 fn scala_exact_exported_qualified_type(
     ctx: ScalaLookupCtx<'_>,
+    token: QueryToken<'_>,
     resolver: &ScalaNameResolver<'_>,
     node: Node<'_>,
 ) -> ScalaTypeNamespaceResolution {
@@ -6140,84 +6141,94 @@ fn scala_exact_exported_qualified_type(
             }
         };
 
-    if ctx.scala.export_infos_for_owner(&exporter).is_empty() {
+    // The explicit-import tier merges every visible import regardless of
+    // scope, so an unindexed, value or competing import of the same name in
+    // a nearer scope or a later package clause may shadow the exporter
+    // selected above. Certify the exporter only when every explicit import
+    // of its first segment binds exactly that owner.
+    let binding = owner_segments[0].as_str();
+    let shadowed = resolver
+        .visible_imports()
+        .filter(|import| !import.is_wildcard && import.local_name() == Some(binding))
+        .any(|import| {
+            !matches!(
+                resolver.resolve_explicit_owner_segments_in_imports(
+                    owner_segments,
+                    ScalaOwnerKind::SingletonObject,
+                    std::iter::once(import),
+                ),
+                ScalaNameResolution::Resolved(owner) if owner._declaration == exporter
+            )
+        });
+    if shadowed || ctx.scala.export_infos_for_owner(&exporter).is_empty() {
         return ScalaTypeNamespaceResolution::NoMatch;
     }
-    let direct_fqn = format!("{}.{member}", exporter.fq_name());
-    let mut direct = ctx
-        .support
-        .fqn(&direct_fqn)
-        .into_iter()
-        .filter(|unit| unit.fq_name() == direct_fqn)
-        .filter(|unit| unit.source() == exporter.source())
-        .filter(|unit| ctx.scala.structural_parent_of(unit).as_ref() == Some(&exporter))
-        .filter(|unit| unit.is_class() || ctx.scala.is_type_alias(unit))
-        .collect::<Vec<_>>();
-    sort_units(&mut direct);
-    direct.dedup();
-    match direct.as_slice() {
-        [declaration] => {
-            return ScalaTypeNamespaceResolution::Resolved(declaration.clone());
-        }
-        [_, _, ..] => return ScalaTypeNamespaceResolution::Ambiguous(direct),
-        [] => {}
-    }
-
+    // The walk answers only positively. It reads each source owner's direct
+    // members and exports, not inherited member types (#23490), external
+    // owners or instance paths, so a miss proves nothing and falls through to
+    // the later tiers.
     let mut declarations = Vec::new();
-    let mut matched_export = false;
-    for export in ctx.scala.export_infos_for_owner(&exporter) {
-        let named_sources = export
-            .selectors
-            .iter()
-            .filter_map(|selector| match selector {
-                ScalaExportSelector::Named { source_name, .. } => Some(source_name.clone()),
-                ScalaExportSelector::Wildcard | ScalaExportSelector::GivenWildcard => None,
-            })
-            .collect::<HashSet<_>>();
-        let Some(source_owner) =
-            scala_exact_nested_singleton_owner(ctx, &exporter, &export.owner_path)
-        else {
-            // A parser-proven export may target an external owner which is
-            // absent from this workspace. That is not evidence that a
-            // declaration behind the export is missing or ambiguous.
+    let mut pending = vec![(exporter, member.clone())];
+    let mut visited = HashSet::default();
+    let project_types = ctx.scala.project_types();
+    while let Some((exporter, member)) = pending.pop() {
+        if !visited.insert((exporter.clone(), member.clone())) {
             continue;
-        };
-        matched_export |= named_sources.contains(member);
-        for selector in export.selectors {
-            let source_name = match selector {
-                ScalaExportSelector::Wildcard if !named_sources.contains(member) => member.clone(),
-                ScalaExportSelector::Named {
-                    source_name,
-                    visible_name: Some(visible_name),
-                } if visible_name == *member => source_name,
-                ScalaExportSelector::GivenWildcard
-                | ScalaExportSelector::Wildcard
-                | ScalaExportSelector::Named {
-                    visible_name: None, ..
-                }
-                | ScalaExportSelector::Named { .. } => continue,
+        }
+        let direct_fqn = format!("{}.{member}", exporter.fq_name());
+        let direct = ctx
+            .support
+            .fqn(&direct_fqn)
+            .into_iter()
+            .filter(|unit| unit.fq_name() == direct_fqn)
+            .filter(|unit| unit.source() == exporter.source())
+            .filter(|unit| ctx.scala.structural_parent_of(unit).as_ref() == Some(&exporter))
+            .filter(|unit| unit.is_class() || ctx.scala.is_type_alias(unit));
+
+        let before = declarations.len();
+        declarations.extend(direct);
+        if declarations.len() != before {
+            continue;
+        }
+        for export in ctx.scala.export_infos_for_owner(&exporter) {
+            let named = export.selectors.iter().any(|selector| {
+                matches!(selector, ScalaExportSelector::Named { source_name, .. } if source_name == &member)
+            });
+            let sources = export
+                .selectors
+                .iter()
+                .filter_map(|selector| match selector {
+                    ScalaExportSelector::Wildcard if !named => Some(&member),
+                    ScalaExportSelector::Named {
+                        source_name,
+                        visible_name: Some(visible),
+                    } if visible == &member => Some(source_name),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if sources.is_empty() {
+                continue;
+            }
+            let Some(owner) =
+                project_types.export_source_owner(ctx.scala, token, &exporter, &export)
+            else {
+                continue;
             };
-            matched_export = true;
-            let target_fqn = format!("{}.{source_name}", source_owner.fq_name());
-            declarations.extend(
-                ctx.support
-                    .fqn(&target_fqn)
+            pending.extend(
+                sources
                     .into_iter()
-                    .filter(|unit| unit.fq_name() == target_fqn)
-                    .filter(|unit| unit.source() == source_owner.source())
-                    .filter(|unit| {
-                        ctx.scala.structural_parent_of(unit).as_ref() == Some(&source_owner)
-                    })
-                    .filter(|unit| unit.is_class() || ctx.scala.is_type_alias(unit)),
+                    .map(|name| (owner.clone(), name.clone())),
             );
         }
     }
     sort_units(&mut declarations);
     declarations.dedup();
     match declarations.as_slice() {
+        // An unresolved export cannot also supply this name: two exports of
+        // one type name in a template do not compile (dotty E161). Export
+        // eligibility filtering is tracked in #23482.
         [declaration] => ScalaTypeNamespaceResolution::Resolved(declaration.clone()),
         [_, _, ..] => ScalaTypeNamespaceResolution::Ambiguous(declarations),
-        [] if matched_export => ScalaTypeNamespaceResolution::AuthoritativeMiss,
         [] => ScalaTypeNamespaceResolution::NoMatch,
     }
 }
@@ -7970,6 +7981,7 @@ fn resolve_scala_type(
             UnindexedClaim::external_boundary(text, ClaimSubjectRole::Type),
         );
     }
+    let mut missing_explicit = false;
     if !type_segments.is_empty() {
         match resolver
             .resolve_explicit_owner_segments(&type_segments, scala_type_node_owner_kind(node))
@@ -7979,12 +7991,7 @@ fn resolve_scala_type(
             }
             // gated upstream: resolver-verdict arm (workspace check is the resolver's).
             ScalaNameResolution::MissingExplicitImport => {
-                return boundary_unchecked(
-                    format!(
-                        "`{text}` is bound by an explicit Scala import whose declaration is not indexed in this workspace"
-                    ),
-                    UnindexedClaim::external_boundary(text, ClaimSubjectRole::Type),
-                );
+                missing_explicit = true;
             }
             ScalaNameResolution::Ambiguous(_) => {
                 return no_definition(
@@ -7995,17 +8002,9 @@ fn resolve_scala_type(
             ScalaNameResolution::Unresolved => {}
         }
     }
-    match scala_exact_exported_qualified_type(ctx, resolver, node) {
+    match scala_exact_exported_qualified_type(ctx, token, resolver, node) {
         ScalaTypeNamespaceResolution::Resolved(declaration) => {
             return candidates_outcome(vec![declaration]);
-        }
-        ScalaTypeNamespaceResolution::AuthoritativeMiss => {
-            return no_definition(
-                "unresolved_scala_export",
-                format!(
-                    "`{text}` is exported by an indexed Scala owner, but its source type is unavailable"
-                ),
-            );
         }
         ScalaTypeNamespaceResolution::Ambiguous(contenders) => {
             return scala_ambiguous_outcome(
@@ -8014,7 +8013,18 @@ fn resolve_scala_type(
                 format!("`{text}` resolves through multiple Scala export targets"),
             );
         }
-        ScalaTypeNamespaceResolution::NoMatch => {}
+        // The export walk is positive-only; a miss continues to later tiers.
+        ScalaTypeNamespaceResolution::AuthoritativeMiss | ScalaTypeNamespaceResolution::NoMatch => {
+        }
+    }
+    // An imported singleton may expose the terminal type through an export.
+    if missing_explicit {
+        return boundary_unchecked(
+            format!(
+                "`{text}` is bound by an explicit Scala import whose declaration is not indexed in this workspace"
+            ),
+            UnindexedClaim::external_boundary(text, ClaimSubjectRole::Type),
+        );
     }
     if let Some(intrinsic) = scala_compiler_intrinsic_type_reference(&type_segments) {
         if type_segments.len() == 1 {
@@ -11849,6 +11859,18 @@ fn scala_wildcard_singleton_term_members(
         .into_iter()
         .filter(|unit| unit.is_class() && unit.fq_name() == singleton_fqn)
     {
+        // A direct declaration does not close the name: a same-named type
+        // lives in the other namespace, and a direct method overloads with an
+        // exported one. The bindings include the owner's own members.
+        if !scala.export_infos_for_owner(&owner).is_empty() {
+            for (visible, target) in project_types.exported_member_bindings(scala, token, &owner) {
+                if visible == member {
+                    candidates.extend(support.fqn(&target).into_iter().filter(|unit| {
+                        unit.fq_name() == target && (unit.is_function() || unit.is_field())
+                    }));
+                }
+            }
+        }
         candidates.extend(
             project_types
                 .wildcard_member_declarations(scala, token, &owner)
@@ -13040,7 +13062,7 @@ fn scala_early_visible_type_resolution(
         ScalaTypeNamespaceResolution::NoMatch => {}
         resolution => return resolution,
     }
-    scala_exact_exported_qualified_type(ctx, resolver, node)
+    scala_exact_exported_qualified_type(ctx, token, resolver, node)
 }
 
 fn scala_resolve_visible_type_node_after_lexical_miss(

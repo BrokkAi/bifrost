@@ -10289,13 +10289,59 @@ impl JvmExternalDeclarationIndex {
         &self,
         owner_fqn: &str,
         member_name: &str,
-    ) -> (Option<&JvmExternalMember>, OwnerWalkCompletion) {
+    ) -> (
+        Option<JvmExternalMember>,
+        OwnerWalkCompletion,
+        Vec<Vec<String>>,
+    ) {
+        let mut selected: Option<JvmExternalMember> = None;
         let walk = self.walk_owner_surfaces(
             owner_fqn,
             |surface| surface.supertypes.iter().map(String::as_str).collect(),
-            |_, surface| surface.members.get(member_name),
+            |declaring, surface| {
+                let member = surface.members.get(member_name)?;
+                let Some(found) = &mut selected else {
+                    let mut hit = member.clone();
+                    hit.declared_on_receiver = declaring == owner_fqn;
+                    selected = Some(hit);
+                    return (!member.is_callable()).then_some(());
+                };
+                found.inherited_rivals_unreadable |= member.call_shapes_incomplete;
+                let kind = self.get(declaring).map(|ty| ty.kind);
+                for shape in &member.call_shapes {
+                    if shape.visibility == JvmVisibility::Private
+                        || (shape.is_static && kind == Some(JvmExternalTypeKind::Interface))
+                    {
+                        continue;
+                    }
+                    let package_access = (shape.visibility == JvmVisibility::PackagePrivate)
+                        .then(|| RivalPackage::Declared(member.declaring_package.clone()));
+                    if let Some(package) = &package_access
+                        && self
+                            .get(owner_fqn)
+                            .is_some_and(|ty| !package.admits(ty.package_name()))
+                    {
+                        continue;
+                    }
+                    found.record_inherited_rival(
+                        &shape.parameters,
+                        shape.has_type_parameters,
+                        shape.is_static,
+                        |_| false,
+                        InheritedArity {
+                            count: shape.parameter_count,
+                            variadic: shape.variadic,
+                            package_access,
+                        },
+                    );
+                }
+                None
+            },
         );
-        (walk.selected.map(|(member, _)| member), walk.completion)
+        if let Some(found) = &mut selected {
+            found.inherited_rivals_unreadable |= walk.completion != OwnerWalkCompletion::Complete;
+        }
+        (selected, walk.completion, walk.unread)
     }
 
     /// Walk the read surfaces breadth first from `owner_fqn`, following the
@@ -13659,8 +13705,28 @@ impl<'a> JvmExternalDeclarations<'a> {
         match owner.source {
             JvmExternalDeclarationSource::SourceJar { .. }
             | JvmExternalDeclarationSource::ClassFile { .. } => {
-                let (member, completion) = self.artifacts.member(&owner.fqn, member_name);
-                if completion == OwnerWalkCompletion::FixedLimit {
+                let (mut member, completion, unread) =
+                    self.artifacts.member(&owner.fqn, member_name);
+                if let Some(found) = member.as_mut().filter(|m| m.is_callable()) {
+                    for path in unread {
+                        let ancestor = path.last().expect("owner path");
+                        // A pack with the same spelling cannot establish artifact
+                        // precedence, except for a `java.*` type no jar can define.
+                        // Only a receiver declaration is known to win over that
+                        // type's methods: an inherited interface hit loses to a
+                        // superclass method with its signature (JLS 8.4.8).
+                        if brokk_bifrost_jvm::intrinsics::specified_method_inventory(ancestor)
+                            .is_some()
+                            || !found.declared_on_receiver
+                            || !self.account_jdk_ancestor(found, ancestor, member_name, owner)
+                        {
+                            self.account_unread_ancestor(found, ancestor, member_name);
+                        }
+                    }
+                }
+                // A found member's rival walk marks its own arity proof
+                // unreadable at the limit; only an unanswered lookup stops.
+                if member.is_none() && completion == OwnerWalkCompletion::FixedLimit {
                     recorder.record_reason(
                         brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
                             stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Content("fixed_limit"),
@@ -13669,9 +13735,235 @@ impl<'a> JvmExternalDeclarations<'a> {
                         },
                     );
                 }
-                member.cloned()
+                member
             }
             JvmExternalDeclarationSource::SemanticPack { .. } => None,
+        }
+    }
+
+    /// Record the rivals an unread `java.*` ancestor of the artifact type
+    /// `receiver` contributes to `found`, from the JDK pack (#23549).
+    ///
+    /// Only the platform loaders define a `java.*` class, so without a platform
+    /// override, and with no artifact declaring the name, the ancestor is the
+    /// JDK pack's type; its own supertypes are resolved by the platform too, so
+    /// its pack closure is the whole inherited surface. Returns false, leaving
+    /// the caller to fail closed, unless every owner in that closure keeps a
+    /// complete, admitted inventory of `name`.
+    fn account_jdk_ancestor(
+        &self,
+        found: &mut JvmExternalMember,
+        ancestor: &str,
+        name: &str,
+        receiver: &JvmExternalType,
+    ) -> bool {
+        // The census proves absence only for the caller's own JDK. Without a
+        // selected identity or publication every active JDK pack is admitted,
+        // so another JDK could omit an overload this one declares. Extending
+        // the certified selection of `java_invocation_surface` here is #23668.
+        if !ancestor.starts_with("java.")
+            || (self.selected_jdk_identity.is_none() && self.selected_jdk_publication.is_none())
+        {
+            return false;
+        }
+        let Some(overlay) = self.packs.as_ref() else {
+            return false;
+        };
+        let Some(owner_symbol) = self
+            .resolve_canonical_jdk_owner(ancestor)
+            .and_then(|jdk| self.pack_owner_symbol(&jdk.owner))
+        else {
+            return false;
+        };
+        let surface = overlay.owner_surface(&owner_symbol);
+        // Every closure owner must be the selected JDK's, not a dependency pack
+        // or an artifact type an edge happened to resolve to by name.
+        if owner_symbol.qualified_name != ancestor
+            || !surface.proves_absence()
+            || surface.closure.iter().any(|declaring| {
+                !self.admits_pack_symbol(declaring)
+                    || declaring.provenance.activation.matched_evidence.ecosystem != "jdk"
+                    || self.artifacts.get(&declaring.qualified_name).is_some()
+            })
+        {
+            return false;
+        }
+        let Ok(member_surfaces) = self.pack_member_surfaces(&surface.closure) else {
+            return false;
+        };
+        for (declaring, members) in member_surfaces {
+            let Ok((members, true)) = members else {
+                return false;
+            };
+            if declaring.source_completeness != Completeness::Complete
+                || !inherited_invocation::owner_inventory_intact(self, declaring, Some(name))
+                || !self.jdk_owner_callables_complete(declaring, name, receiver)
+            {
+                return false;
+            }
+            let interface = pack_type_kind(declaring.kind) == Some(JvmExternalTypeKind::Interface);
+            for symbol in members.records {
+                // JLS 8.4.8: a class inherits neither private methods, nor
+                // package-access methods of another package, nor static
+                // interface methods.
+                if symbol.name != name
+                    || (symbol.is_static && interface)
+                    || symbol.visibility == Visibility::Private
+                    || !self.admits_pack_symbol(&symbol)
+                    || !JVM_SEMANTIC_PACK_LANGUAGES.contains(&symbol.language.as_str())
+                    || !brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::symbol_kind_is_callable(symbol.kind)
+                {
+                    continue;
+                }
+                // The same family rule as a selected pack hit: a family the
+                // pack does not enumerate may omit a same-arity overload.
+                if symbol.provenance.completeness
+                    != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+                    || (!symbol.callable_family_complete && !declaring.jvm_owner_family_enumerated)
+                {
+                    return false;
+                }
+                let package_access = if symbol.visibility == Visibility::Package {
+                    if !inherited_invocation::source_owner_may_share_package(
+                        &declaring.qualified_name,
+                        receiver.package_name(),
+                    ) {
+                        continue;
+                    }
+                    Some(RivalPackage::Declared(receiver.package_name().to_owned()))
+                } else {
+                    None
+                };
+                let Some(signature) = symbol.structured_signature.as_ref() else {
+                    return false;
+                };
+                let Ok(count) = u32::try_from(signature.parameters.len()) else {
+                    return false;
+                };
+                let parameters = signature
+                    .parameters
+                    .iter()
+                    .map(|p| normalize_jvm_model_type_ref(Some(overlay), &p.r#type))
+                    .collect::<Vec<_>>();
+                found.record_inherited_rival(
+                    &parameters,
+                    !signature.type_parameters.is_empty(),
+                    symbol.is_static,
+                    |_| false,
+                    InheritedArity {
+                        count,
+                        variadic: signature.parameters.iter().any(|p| p.variadic),
+                        package_access,
+                    },
+                );
+            }
+        }
+        // JLS 4.3.2 still fixes the inventory of the closure's Object.
+        self.account_unread_ancestor(found, "java.lang.Object", name);
+        true
+    }
+
+    /// Whether the JDK owner's own declaration census lists every callable
+    /// `receiver` can inherit, so that a missing row is an absent method.
+    ///
+    /// A complete pack can still publish one owner with an open callable
+    /// inventory. This mirrors the unscoped owner census of
+    /// `inherited_invocation::complete_invocation_family`:
+    ///
+    /// - The owner is the pack's one unguarded record of that ID.
+    /// - A binary census comes from a JDK producer and closes both its
+    ///   supertypes and its callables. A same-name member kept off the
+    ///   public overlay is not absent.
+    /// - A source census comes from the exact JDK source archive and closes
+    ///   only the public and protected surface, so it also needs a receiver
+    ///   outside the owner's package.
+    ///
+    /// The rest of that census is not needed here. The source producer
+    /// certifies only classes and interfaces with a whole hierarchy, so a
+    /// special owner cannot pass; hidden owners are closure gaps; and the
+    /// named-family witness cannot prove that a name is absent.
+    fn jdk_owner_callables_complete(
+        &self,
+        declaring: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+        name: &str,
+        receiver: &JvmExternalType,
+    ) -> bool {
+        let Some(active) = self
+            .packs
+            .as_ref()
+            .and_then(|overlay| overlay.active_models())
+        else {
+            return false;
+        };
+        let answer = active.all_type_records_with_id(&declaring.id);
+        if answer.jvm_open.is_some() {
+            return false;
+        }
+        let mut records = answer.rows.filter(|record| {
+            record.shard.manifest.semantic_sha256 == declaring.provenance.pack_digest
+                && record.shard.manifest.language == declaring.language
+        });
+        let (Some(owner), None) = (records.next(), records.next()) else {
+            return false;
+        };
+        let fact = &owner.record;
+        if fact.guard.is_some() {
+            return false;
+        }
+        let producer = declaring.provenance.producer.as_str();
+        match &fact.jvm_inventory {
+            Some(inventory) => {
+                matches!(producer, "bifrost-jdk-jmods" | "bifrost-jvm-dependency")
+                    && inventory.supertypes_complete
+                    && inventory.callables_complete
+                    && !inventory.additional_members.iter().any(|member| {
+                        member.name == name
+                            && matches!(
+                                member.member_kind,
+                                MemberKind::Method | MemberKind::Function
+                            )
+                            && member.visibility != Visibility::Private
+                    })
+            }
+            None => {
+                fact.callable_surface_complete
+                    && inherited_invocation::is_exact_jdk_source_archive(
+                        producer,
+                        declaring.provenance.extraction.as_ref(),
+                    )
+                    && !inherited_invocation::source_owner_may_share_package(
+                        &declaring.qualified_name,
+                        receiver.package_name(),
+                    )
+            }
+        }
+    }
+
+    fn account_unread_ancestor(&self, found: &mut JvmExternalMember, owner: &str, name: &str) {
+        // JLS 4.3.2 fixes Object's inventory unless the platform can be replaced.
+        let Some(methods) = brokk_bifrost_jvm::intrinsics::specified_method_inventory(owner)
+            .filter(|_| !self.override_possible())
+        else {
+            found.inherited_rivals_unreadable = true;
+            return;
+        };
+        for method in methods.iter().filter(|method| method.name == name) {
+            let parameters = method
+                .parameters
+                .iter()
+                .map(|p| TypeRef::named(*p))
+                .collect::<Vec<_>>();
+            found.record_inherited_rival(
+                &parameters,
+                false,
+                false,
+                |_| false,
+                InheritedArity {
+                    count: u32::try_from(parameters.len()).expect("specified JVM method arity"),
+                    variadic: false,
+                    package_access: None,
+                },
+            );
         }
     }
 
@@ -13711,6 +14003,113 @@ impl<'a> JvmExternalDeclarations<'a> {
         declarations.next().is_none().then_some(declared)
     }
 
+    /// The admitted symbol of a pack-declared owner.
+    ///
+    /// Only a pack-declared owner has a pack member surface: an artifact owner
+    /// carries no declaration identity to look members up by.
+    fn pack_owner_symbol(
+        &self,
+        owner: &JvmExternalType,
+    ) -> Option<std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol>>
+    {
+        let overlay = self.packs.as_ref()?;
+        let JvmExternalDeclarationSource::SemanticPack { declaration_id, .. } = &owner.source
+        else {
+            return None;
+        };
+        let matched = overlay.symbols_with_id(declaration_id);
+        if matches!(
+            matched.disposition,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(
+                _
+            )
+        ) {
+            return None;
+        }
+        matched
+            .records
+            .into_iter()
+            .find(|symbol| self.admits_pack_symbol(symbol))
+    }
+
+    /// The member inventory of each admitted owner in a pack closure, in
+    /// closure order. An authored joined owner is read through its model; a
+    /// failed read is kept as that owner's error. `Err` is a read that cannot
+    /// continue, with the partial path the lookup reports.
+    fn pack_member_surfaces<'c>(
+        &self,
+        closure: &'c [std::sync::Arc<
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+        >],
+    ) -> Result<Vec<PackMemberSurface<'c>>, PartialPath> {
+        let Some(overlay) = self.packs.as_ref() else {
+            return Err(PartialPath::default());
+        };
+        let mut member_surfaces = Vec::new();
+        for declaring in closure
+            .iter()
+            .filter(|declaring| self.admits_pack_symbol(declaring))
+        {
+            if !declaring.is_authored_joined_owner() {
+                member_surfaces.push((declaring, Ok((overlay.members_of(&declaring.id), true))));
+                continue;
+            }
+            use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
+                ModelOwnerAnswer, ModelRefMapping, SemanticModelOverlayDisposition,
+                SemanticModelOverlayMatch,
+            };
+            let Some(active) = overlay.active_models() else {
+                return Err(PartialPath::default());
+            };
+            let cancellation =
+                brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                    .unwrap_or_default();
+            let selection = active.model_provider_selection();
+            let reference = declaring.composed_identity().representative;
+            let selected = overlay
+                .model_canonical_ref(&reference, &selection, &cancellation)
+                .and_then(|mapping| match mapping {
+                    ModelRefMapping::Mapped(owner) => {
+                        overlay.model_member_declarations(&owner, &selection, &cancellation)
+                    }
+                    _ => Ok(None),
+                });
+            let answer = match selected {
+                Ok(Some(ModelOwnerAnswer::Declared(answer))) => answer,
+                Err(brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayBuildError::Cancelled) => {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                    );
+                    return Err(PartialPath { before_declaring: true, through_declaring: true });
+                }
+                other => {
+                    member_surfaces.push((declaring, Err(format!("JVM joined owner member read incomplete: {other:?}"))));
+                    continue;
+                }
+            };
+            let complete = answer.joined_member_inventory_complete();
+            let records = answer
+                .members
+                .into_iter()
+                .map(|member| std::sync::Arc::new(member.declaration))
+                .collect();
+            member_surfaces.push((
+                declaring,
+                Ok((
+                    SemanticModelOverlayMatch {
+                        records,
+                        disposition: SemanticModelOverlayDisposition::Unique,
+                    },
+                    complete,
+                )),
+            ));
+        }
+        if member_surfaces.iter().any(|(_, surface)| matches!(surface, Ok((members, _)) if matches!(members.disposition, brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(_)))) {
+            return Err(PartialPath::default());
+        }
+        Ok(member_surfaces)
+    }
+
     /// The member an activated pack publishes on `owner`, searched over the
     /// owner's whole inherited surface.
     ///
@@ -13748,26 +14147,7 @@ impl<'a> JvmExternalDeclarations<'a> {
         let Some(overlay) = self.packs.as_ref() else {
             return (None, PartialPath::default());
         };
-        // Only a pack-declared owner has a pack member surface: an artifact
-        // owner carries no declaration identity to look members up by.
-        let JvmExternalDeclarationSource::SemanticPack { declaration_id, .. } = &owner.source
-        else {
-            return (None, PartialPath::default());
-        };
-        let matched = overlay.symbols_with_id(declaration_id);
-        if matches!(
-            matched.disposition,
-            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(
-                _
-            )
-        ) {
-            return (None, PartialPath::default());
-        }
-        let Some(owner_symbol) = matched
-            .records
-            .into_iter()
-            .find(|symbol| self.admits_pack_symbol(symbol))
-        else {
+        let Some(owner_symbol) = self.pack_owner_symbol(owner) else {
             return (None, PartialPath::default());
         };
         let surface = overlay.owner_surface(&owner_symbol);
@@ -13775,74 +14155,18 @@ impl<'a> JvmExternalDeclarations<'a> {
             brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSurfaceGap::UnresolvedEdge(_)
                 | brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSurfaceGap::AmbiguousType { .. }
         )) || surface.closure.iter().any(|declaring| !self.admits_pack_symbol(declaring));
-        let mut member_surfaces = Vec::new();
-        for declaring in surface
-            .closure
-            .iter()
-            .filter(|declaring| self.admits_pack_symbol(declaring))
-        {
-            if !declaring.is_authored_joined_owner() {
-                member_surfaces.push((declaring, Ok((overlay.members_of(&declaring.id), true))));
-                continue;
-            }
-            use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
-                ModelOwnerAnswer, ModelRefMapping, SemanticModelOverlayDisposition,
-                SemanticModelOverlayMatch,
-            };
-            let Some(active) = overlay.active_models() else {
-                return (None, PartialPath::default());
-            };
-            let cancellation =
-                brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
-                    .unwrap_or_default();
-            let selection = active.model_provider_selection();
-            let reference = declaring.composed_identity().representative;
-            let selected = overlay
-                .model_canonical_ref(&reference, &selection, &cancellation)
-                .and_then(|mapping| match mapping {
-                    ModelRefMapping::Mapped(owner) => {
-                        overlay.model_member_declarations(&owner, &selection, &cancellation)
-                    }
-                    _ => Ok(None),
-                });
-            let answer = match selected {
-                Ok(Some(ModelOwnerAnswer::Declared(answer))) => answer,
-                Err(brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayBuildError::Cancelled) => {
-                    brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
-                        brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
-                    );
-                    return (None, PartialPath { before_declaring: true, through_declaring: true });
-                }
-                other => {
-                    member_surfaces.push((declaring, Err(format!("JVM joined owner member read incomplete: {other:?}"))));
-                    continue;
-                }
-            };
-            let complete = answer.joined_member_inventory_complete();
-            let records = answer
-                .members
-                .into_iter()
-                .map(|member| std::sync::Arc::new(member.declaration))
-                .collect();
-            member_surfaces.push((
-                declaring,
-                Ok((
-                    SemanticModelOverlayMatch {
-                        records,
-                        disposition: SemanticModelOverlayDisposition::Unique,
-                    },
-                    complete,
-                )),
-            ));
-        }
-        if member_surfaces.iter().any(|(_, surface)| matches!(surface, Ok((members, _)) if matches!(members.disposition, brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(_)))) {
-            return (None, PartialPath::default());
-        }
+        let member_surfaces = match self.pack_member_surfaces(&surface.closure) {
+            Ok(member_surfaces) => member_surfaces,
+            Err(path) => return (None, path),
+        };
         let mut path = PartialPath::default();
         let mut selected_local = false;
         let mut selected_declaring = None;
+        let joined_incomplete = member_surfaces
+            .iter()
+            .any(|(_, surface)| matches!(surface, Ok((_, false))));
         let mut remaining_surfaces = member_surfaces.into_iter();
-        let member = remaining_surfaces.by_ref().find_map(|(declaring, surface)| {
+        let mut member = remaining_surfaces.by_ref().find_map(|(declaring, surface)| {
                 let (members, complete) = match surface {
                     Ok(surface) => surface,
                     Err(reason) => {
@@ -14004,15 +14328,99 @@ impl<'a> JvmExternalDeclarations<'a> {
                     unshaped_model_records,
                     call_shapes,
                     call_shapes_incomplete,
+                    inherited_rivals: Vec::new(),
+                    inherited_rivals_unreadable: false,
+                    declared_on_receiver: selected_local,
                 }))
             }).flatten();
         // Only a declaration on a subtype hides a failed owner's field.
         // Sibling interfaces can each declare the name, and methods also need
         // the inherited overload surface.
-        if let Some(found) = &member {
-            let failures: Vec<_> = remaining_surfaces
-                .filter_map(|(owner, surface)| surface.err().map(|reason| (owner, reason)))
-                .collect();
+        if let Some(found) = &mut member {
+            if found.is_callable() {
+                found.inherited_rivals_unreadable |= joined_incomplete || !surface.proves_absence();
+                for ancestor in &surface.closure {
+                    if self.admits_pack_symbol(ancestor) {
+                        found.inherited_rivals_unreadable |=
+                            !inherited_invocation::owner_inventory_intact(
+                                self,
+                                ancestor,
+                                Some(member_name),
+                            );
+                    } else {
+                        self.account_unread_ancestor(found, &ancestor.qualified_name, member_name);
+                    }
+                }
+            }
+            let mut failures = Vec::new();
+            for (owner, surface) in remaining_surfaces {
+                let (members, _) = match surface {
+                    Ok(surface) => surface,
+                    Err(reason) => {
+                        // An unread later owner may declare a rival overload.
+                        found.inherited_rivals_unreadable |= found.is_callable();
+                        failures.push((owner, reason));
+                        continue;
+                    }
+                };
+                if !found.is_callable() {
+                    continue;
+                }
+                for symbol in members.records {
+                    if symbol.name != member_name
+                        || (symbol.is_static && pack_type_kind(owner.kind) == Some(JvmExternalTypeKind::Interface))
+                        || symbol.visibility == Visibility::Private
+                        || !self.admits_pack_symbol(&symbol)
+                        || !JVM_SEMANTIC_PACK_LANGUAGES.contains(&symbol.language.as_str())
+                        || !brokk_bifrost_semantic_model::analyzer::semantic_model::overlay::symbol_kind_is_callable(symbol.kind)
+                    {
+                        continue;
+                    }
+                    let package_access = (symbol.visibility == Visibility::Package).then(|| {
+                        RivalPackage::Projected {
+                            declaring: owner.qualified_name.clone(),
+                            receiver: owner_symbol.qualified_name.clone(),
+                        }
+                    });
+                    let Some(signature) = symbol.structured_signature.as_ref() else {
+                        found.inherited_rivals_unreadable = true;
+                        continue;
+                    };
+                    let Ok(count) = u32::try_from(signature.parameters.len()) else {
+                        found.inherited_rivals_unreadable = true;
+                        continue;
+                    };
+                    let parameters = signature
+                        .parameters
+                        .iter()
+                        .map(|p| normalize_jvm_model_type_ref(Some(overlay), &p.r#type))
+                        .collect::<Vec<_>>();
+                    found.record_inherited_rival(
+                        &parameters,
+                        !signature.type_parameters.is_empty(),
+                        symbol.is_static,
+                        |own| {
+                            let (Some(selected), Some(record)) =
+                                (selected_declaring, own.model_record.as_ref())
+                            else {
+                                return false;
+                            };
+                            inherited_invocation::same_certified_erasure(
+                                overlay,
+                                selected,
+                                &record.declaration,
+                                owner,
+                                &symbol,
+                            )
+                        },
+                        InheritedArity {
+                            count,
+                            variadic: signature.parameters.iter().any(|p| p.variadic),
+                            package_access,
+                        },
+                    );
+                }
+            }
             if !failures.is_empty() {
                 let declaring =
                     selected_declaring.expect("a selected member has a declaring owner");
@@ -14057,6 +14465,22 @@ impl<'a> JvmExternalDeclarations<'a> {
         (member, path)
     }
 }
+
+/// One admitted owner of a pack closure and its member inventory read: the
+/// members and whether a joined owner's inventory is complete, or why the read
+/// failed.
+type PackMemberSurface<'c> = (
+    &'c std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol>,
+    Result<
+        (
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayMatch<
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+            >,
+            bool,
+        ),
+        String,
+    >,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JvmMemberKind {
@@ -14164,6 +14588,43 @@ pub(crate) struct JvmExternalMember {
     /// certify that its overload family is complete. Applicability then stays
     /// unknown instead of treating the recorded shapes as exhaustive.
     call_shapes_incomplete: bool,
+    // Only the first declaring owner supplies selectable shapes. Later owners
+    // can disprove uniqueness at a particular arity without supplying a target
+    // (#21905). Unknown ancestors block nonzero arities even on local hits (#23444).
+    inherited_rivals: Vec<InheritedArity>,
+    inherited_rivals_unreadable: bool,
+    declared_on_receiver: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InheritedArity {
+    count: u32,
+    variadic: bool,
+    // Only package access can rule out an otherwise inheritable rival.
+    package_access: Option<RivalPackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RivalPackage {
+    Declared(String),
+    // Dotted model names can contain enclosing types. Compare both owners
+    // with the known call-site package instead of guessing a nesting boundary.
+    Projected { declaring: String, receiver: String },
+}
+
+impl RivalPackage {
+    fn admits(&self, package: &str) -> bool {
+        match self {
+            Self::Declared(declared) => declared == package,
+            Self::Projected {
+                declaring,
+                receiver,
+            } => {
+                inherited_invocation::source_owner_may_share_package(declaring, package)
+                    && inherited_invocation::source_owner_may_share_package(receiver, package)
+            }
+        }
+    }
 }
 
 /// One callable overload retained beside the collapsed member name.
@@ -14222,6 +14683,47 @@ fn java_potential_polymorphic_shape(shape: &JvmExternalCallShape) -> bool {
 }
 
 impl JvmExternalMember {
+    fn record_inherited_rival(
+        &mut self,
+        parameters: &[TypeRef],
+        generic: bool,
+        is_static: bool,
+        same_erasure: impl Fn(&JvmExternalCallShape) -> bool,
+        arity: InheritedArity,
+    ) {
+        // JLS 4.6: a type's erasure is decided by its head class or, through
+        // array element types, by a type variable's leftmost bound. Variables
+        // inside type arguments or wildcard bounds erase away, so equal
+        // spellings there give equal erasures (or a name clash, JLS 8.4.8.3).
+        // Any other form is not known to erase to a fixed class.
+        fn erasure_is_type_variable_free(mut ty: &TypeRef) -> bool {
+            loop {
+                match ty {
+                    TypeRef::Named { .. } | TypeRef::Declared { .. } => return true,
+                    TypeRef::Array { element } => ty = element,
+                    _ => return false,
+                }
+            }
+        }
+        // A non-generic override (or static hiding) adds no overload.
+        if !generic
+            && parameters.len() == arity.count as usize
+            && !parameters.iter().any(TypeRef::contains_unknown)
+            && self.call_shapes.iter().any(|own| {
+                own.is_static == is_static
+                    && !own.has_type_parameters
+                    && own.parameter_count == arity.count
+                    && own.parameters == parameters
+                    // Class variables with identical names can have different bounds.
+                    && (parameters.iter().all(erasure_is_type_variable_free)
+                        || same_erasure(own))
+            })
+        {
+            return;
+        }
+        self.inherited_rivals.push(arity);
+    }
+
     // Native flags are not carried by this surface. An open family on either
     // special owner cannot disprove the signature-polymorphic declaration.
     pub(crate) fn may_be_signature_polymorphic(&self) -> bool {
@@ -14295,6 +14797,12 @@ impl JvmExternalMember {
     fn accessible_from_package(mut self, package_name: &str) -> Option<Self> {
         // Access is a property of each declaration, not the first overload in
         // a name group. It is independent of the family's enumeration claim.
+        self.inherited_rivals.retain(|rival| {
+            rival
+                .package_access
+                .as_ref()
+                .is_none_or(|access| access.admits(package_name))
+        });
         let declaring_package = &self.declaring_package;
         self.call_shapes.retain(|shape| {
             is_visible_from_package(shape.visibility, declaring_package, package_name)
@@ -14531,27 +15039,37 @@ impl JvmExternalMember {
         instance_receiver: bool,
         arity: usize,
     ) -> Option<&JvmExternalCallShape> {
-        if self.call_shapes_incomplete {
+        // A local fixed zero-argument method overrides or hides any inherited
+        // fixed match, and phase 1 selects it before variable arity is
+        // considered (JLS 8.4.8.3, 15.12.2). So no inherited rival, read or
+        // unread, competes with it. Local shapes are still checked below.
+        let local_zero = arity == 0 && self.declared_on_receiver;
+        if self.call_shapes_incomplete || (self.inherited_rivals_unreadable && !local_zero) {
             return None;
         }
         let arity = u32::try_from(arity).ok()?;
-        let wants_static = !instance_receiver;
+        let accepts = |count: u32, variadic: bool| {
+            if variadic {
+                arity >= count.saturating_sub(1)
+            } else {
+                arity == count
+            }
+        };
+        // Overload ranking precedes rejection of the wrong receiver form.
+        if !local_zero
+            && self
+                .inherited_rivals
+                .iter()
+                .any(|rival| accepts(rival.count, rival.variadic))
+        {
+            return None;
+        }
         let mut matched = None;
         for shape in &self.call_shapes {
-            if shape.is_static != wants_static {
+            if !accepts(shape.parameter_count, shape.variadic) {
                 continue;
             }
-            if shape.variadic {
-                let minimum = shape.parameter_count.saturating_sub(1);
-                if arity >= minimum {
-                    return None;
-                }
-                continue;
-            }
-            if shape.parameter_count != arity {
-                continue;
-            }
-            if matched.is_some() {
+            if shape.variadic || shape.is_static == instance_receiver || matched.is_some() {
                 return None;
             }
             matched = Some(shape);
@@ -15833,6 +16351,9 @@ fn retain_external_member(
                 unshaped_model_records: Vec::new(),
                 call_shapes: retained.shape.into_iter().collect(),
                 call_shapes_incomplete: retained.shapes_incomplete,
+                inherited_rivals: Vec::new(),
+                inherited_rivals_unreadable: false,
+                declared_on_receiver: false,
             });
         }
         std::collections::hash_map::Entry::Occupied(mut slot) => {
@@ -22234,6 +22755,9 @@ verified_raw_artifacts: Vec::new(),
                 .expect("call shape"),
             ],
             call_shapes_incomplete: false,
+            inherited_rivals: Vec::new(),
+            inherited_rivals_unreadable: false,
+            declared_on_receiver: false,
         };
         for actuals in [
             vec![],
@@ -22598,6 +23122,9 @@ verified_raw_artifacts: Vec::new(),
                 })
                 .collect(),
             call_shapes_incomplete: true,
+            inherited_rivals: Vec::new(),
+            inherited_rivals_unreadable: false,
+            declared_on_receiver: false,
         };
         assert_eq!(
             member.applicable_parameter_count_for_argument_types(
@@ -22670,6 +23197,9 @@ verified_raw_artifacts: Vec::new(),
                 returns: Some(returned.clone()),
             }],
             call_shapes_incomplete: false,
+            inherited_rivals: Vec::new(),
+            inherited_rivals_unreadable: false,
+            declared_on_receiver: false,
         };
         assert_eq!(member.applicable_return_type(false, 0), Some(&returned));
         assert_eq!(
@@ -23570,6 +24100,7 @@ verified_raw_artifacts: Vec::new(),
                 ("serial", &[]),
             ],
             &["string", "chars", "serial"],
+            &[],
         );
         let index = JvmExternalDeclarationIndex::default();
         let surface = JvmExternalDeclarations::new(&index, None);
@@ -23649,6 +24180,7 @@ verified_raw_artifacts: Vec::new(),
                 ("iterable", &[]),
             ],
             &["concrete", "mid", "list", "iterable"],
+            &[],
         );
         let scoped = surface.with_invocation_conversion_graph(graph);
         let string = TypeRef::named("java.lang.String");
@@ -24248,12 +24780,56 @@ verified_raw_artifacts: Vec::new(),
         brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog,
         brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest,
     ) {
-        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
-            SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
-        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             CatalogCoordinate, CatalogOptions, SemanticModelActivationEvidence,
             SemanticModelActivationRequest, SemanticModelRuntimeLimits,
+        };
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
+            .expect("fixture catalog");
+        register_model_types(
+            &catalog,
+            types,
+            open_receipt,
+            completeness,
+            "test.issue-10194-jdk",
+        );
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: Vec::new(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
+                .expect("crate version"),
+            evidence: vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "java".into(),
+                ecosystem: "jdk".into(),
+                package: None,
+                module: None,
+                toolchain: Some(CatalogCoordinate {
+                    name: "jdk".into(),
+                    version: Some(semver::Version::new(21, 0, 0)),
+                }),
+                target: Some("jvm".into()),
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        (catalog, request)
+    }
+
+    fn register_model_types(
+        catalog: &brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog,
+        types: Vec<serde_json::Value>,
+        open_receipt: bool,
+        completeness: &str,
+        pack_id: &str,
+    ) {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SessionPackSource, SessionPackSourceKind,
         };
         use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::{
             CompilerOptions, compile_source,
@@ -24270,7 +24846,7 @@ verified_raw_artifacts: Vec::new(),
             43
         };
         let mut document = serde_json::json!({
-            "schema_version": schema_version, "pack_id": "test.issue-10194-jdk", "version": "1.0.0",
+            "schema_version": schema_version, "pack_id": pack_id, "version": "1.0.0",
             "producer": {"name": "bifrost-test", "version": "1.0.0"},
             "language": "java", "ecosystem": "jdk",
             "compatibility": {"toolchains": [{
@@ -24315,42 +24891,15 @@ verified_raw_artifacts: Vec::new(),
             )
         }
         .expect("compile test-only declarations");
-        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
-            .expect("fixture catalog");
         catalog
             .register_session_pack(
                 &pack,
                 &SessionPackSource {
                     kind: SessionPackSourceKind::Embedded,
-                    source_id: "test:issue-10194".into(),
+                    source_id: pack_id.into(),
                 },
             )
             .expect("register declarations");
-        let request = SemanticModelActivationRequest {
-            release_selection: Default::default(),
-            host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
-            approximate_standard_libraries: Vec::new(),
-            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
-                .expect("crate version"),
-            evidence: vec![SemanticModelActivationEvidence {
-            authored_block: None,
-                language: "java".into(),
-                ecosystem: "jdk".into(),
-                package: None,
-                module: None,
-                toolchain: Some(CatalogCoordinate {
-                    name: "jdk".into(),
-                    version: Some(semver::Version::new(21, 0, 0)),
-                }),
-                target: Some("jvm".into()),
-                configuration: None,
-                production_input_digest: None,
-                verified_raw_artifacts: Vec::new(),
-            }],
-            controls: Vec::new(),
-            limits: SemanticModelRuntimeLimits::default(),
-        };
-        (catalog, request)
     }
 
     #[test]
@@ -24922,10 +25471,283 @@ verified_raw_artifacts: Vec::new(),
     }
 
     #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#16723: ambiguous joined JVM member fell through to an inherited member"
-    )]
-    fn joined_conflicting_member_stops_before_superclass() {
+    #[hardwon("#23444: arity ignored pack ancestors, open surfaces and rebound class variables")]
+    fn external_arity_rivals_cross_surfaces() {
+        let generic = |name, bound, parents: &[TypeRef]| {
+            let mut ty = model_type(name, &["T"], parents);
+            ty["type_parameter_constraints"] = serde_json::json!([{"parameter":"T","constraint":{"display":bound,"referenced_types":[named(bound)]}}]);
+            ty
+        };
+        let types = vec![
+            model_type("a.Parent", &[], &[]),
+            model_type("a.PartialChild", &[], &[named("a.Partial")]),
+            model_type("a.OpenChild", &[], &[named("a.Missing")]),
+            generic("a.Base", "java.lang.Number", &[]),
+            generic(
+                "a.Sub",
+                "java.lang.CharSequence",
+                &[applied("a.Base", &[named("java.lang.Integer")])],
+            ),
+            generic(
+                "a.Pass",
+                "java.lang.Number",
+                &[applied(
+                    "a.Base",
+                    &[TypeRef::TypeParameter { name: "T".into() }],
+                )],
+            ),
+        ];
+        let providers = ["fixture.jvm.cross.a", "fixture.jvm.cross.b"].map(|id| {
+            let members = ["parent", "partialchild", "openchild", "base", "sub", "pass"].map(|owner| {
+                let formal = if matches!(owner, "base" | "sub" | "pass") {
+                    TypeRef::TypeParameter { name: "T".into() }
+                } else {
+                    named("java.lang.String")
+                };
+                serde_json::json!({
+                    "id":format!("{owner}.pick"),"owner":format!("type.a.{owner}"),"name":"pick",
+                    "member_kind":"method","visibility":"public","callable_family_complete":true,
+                    "signature":{"parameters":[{"type":formal}],"returns":named("void")},
+                    "locator":{"kind":"artifact","path":"Example.class","symbol":"pick"}
+                })
+            });
+            (id, serde_json::json!(members))
+        });
+        with_joined_member_packs(
+            types,
+            providers,
+            vec![model_type("a.Partial", &[], &[])],
+            |analyzer, packs| {
+                let root = tempfile::tempdir().unwrap();
+                let jar = root.path().join("classes.jar");
+                let class = |internal_name,
+                             super_internal_name,
+                             name,
+                             descriptor,
+                             signature: Option<(&str, &str)>| {
+                    test_class_file_bytes_with_signatures(
+                        &TestClassFile {
+                            internal_name,
+                            super_internal_name,
+                            methods: &[TestClassMethod {
+                                name,
+                                descriptor,
+                                is_static: false,
+                            }],
+                            private_nested: false,
+                        },
+                        TestClassAccess {
+                            class: 0x21,
+                            methods: &[1],
+                            interfaces: &[],
+                        },
+                        signature.map(|(class, _)| class),
+                        signature
+                            .as_ref()
+                            .map_or(&[][..], |(_, method)| std::slice::from_ref(method)),
+                    )
+                };
+                write_zip_entries(
+                    &jar,
+                    &[
+                        (
+                            "b/Exact.class",
+                            &class(
+                                "b/Exact",
+                                "java/lang/Object",
+                                "equals",
+                                "(Ljava/lang/Object;)Z",
+                                None,
+                            ),
+                        ),
+                        (
+                            "b/Over.class",
+                            &class("b/Over", "java/lang/Object", "equals", "(Lb/Over;)Z", None),
+                        ),
+                        (
+                            "b/Zero.class",
+                            &class("b/Zero", "b/Missing", "pick", "()V", None),
+                        ),
+                        (
+                            "b/Child.class",
+                            &class("b/Child", "a/Parent", "pick", "(Ljava/lang/Object;)V", None),
+                        ),
+                        (
+                            "b/Override.class",
+                            &class(
+                                "b/Override",
+                                "a/Parent",
+                                "pick",
+                                "(Ljava/lang/String;)V",
+                                None,
+                            ),
+                        ),
+                        (
+                            "b/Base.class",
+                            &class(
+                                "b/Base",
+                                "java/lang/Object",
+                                "pick",
+                                "(Ljava/lang/Number;)V",
+                                Some(("<T:Ljava/lang/Number;>Ljava/lang/Object;", "(TT;)V")),
+                            ),
+                        ),
+                        (
+                            "b/Sub.class",
+                            &class(
+                                "b/Sub",
+                                "b/Base",
+                                "pick",
+                                "(Ljava/lang/CharSequence;)V",
+                                Some((
+                                    "<T::Ljava/lang/CharSequence;>Lb/Base<Ljava/lang/Integer;>;",
+                                    "(TT;)V",
+                                )),
+                            ),
+                        ),
+                        // Variables inside type arguments erase away (JLS 4.6).
+                        (
+                            "b/ListBase.class",
+                            &class(
+                                "b/ListBase",
+                                "java/lang/Object",
+                                "pick",
+                                "(Ljava/util/List;)V",
+                                Some((
+                                    "<T:Ljava/lang/Object;>Ljava/lang/Object;",
+                                    "(Ljava/util/List<TT;>;)V",
+                                )),
+                            ),
+                        ),
+                        (
+                            "b/ListChild.class",
+                            &class(
+                                "b/ListChild",
+                                "b/ListBase",
+                                "pick",
+                                "(Ljava/util/List;)V",
+                                Some((
+                                    "<T:Ljava/lang/Object;>Lb/ListBase<TT;>;",
+                                    "(Ljava/util/List<TT;>;)V",
+                                )),
+                            ),
+                        ),
+                        (
+                            "b/ListArrayBase.class",
+                            &class(
+                                "b/ListArrayBase",
+                                "java/lang/Object",
+                                "pick",
+                                "([Ljava/util/List;)V",
+                                Some((
+                                    "<T:Ljava/lang/Object;>Ljava/lang/Object;",
+                                    "([Ljava/util/List<TT;>;)V",
+                                )),
+                            ),
+                        ),
+                        (
+                            "b/ListArrayChild.class",
+                            &class(
+                                "b/ListArrayChild",
+                                "b/ListArrayBase",
+                                "pick",
+                                "([Ljava/util/List;)V",
+                                Some((
+                                    "<T:Ljava/lang/Object;>Lb/ListArrayBase<TT;>;",
+                                    "([Ljava/util/List<TT;>;)V",
+                                )),
+                            ),
+                        ),
+                        // An array element variable is erased to its own bound.
+                        (
+                            "b/ArrayBase.class",
+                            &class(
+                                "b/ArrayBase",
+                                "java/lang/Object",
+                                "pick",
+                                "([Ljava/lang/Number;)V",
+                                Some(("<T:Ljava/lang/Number;>Ljava/lang/Object;", "([TT;)V")),
+                            ),
+                        ),
+                        (
+                            "b/ArraySub.class",
+                            &class(
+                                "b/ArraySub",
+                                "b/ArrayBase",
+                                "pick",
+                                "([Ljava/lang/CharSequence;)V",
+                                Some((
+                                    "<T::Ljava/lang/CharSequence;>Lb/ArrayBase<Ljava/lang/Integer;>;",
+                                    "([TT;)V",
+                                )),
+                            ),
+                        ),
+                    ],
+                );
+                let index = probe_index(&jar);
+                let declarations = JvmExternalDeclarations::new(&index, packs.packs.clone());
+                let answers = [
+                    "b.Child",
+                    "a.PartialChild",
+                    "a.OpenChild",
+                    "a.Sub",
+                    "b.Sub",
+                    // Authored packs do not certify erasure, even for pass-through T.
+                    "a.Pass",
+                    "b.Override",
+                ]
+                .map(|name| {
+                    let recorder = QueryGapRecorder::new(analyzer);
+                    let member = if let Some(owner) = index.get(name) {
+                        declarations.artifact_member(&recorder, owner, "pick")
+                    } else {
+                        let owner = packs.pack_declaration(name).unwrap();
+                        packs.resolve_member_of_owner(
+                            &recorder,
+                            &owner,
+                            "pick",
+                            "a",
+                            JvmMemberKind::Method,
+                        )
+                    }
+                    .unwrap();
+                    assert_eq!(member.fqn(), format!("{name}.pick"));
+                    member.applicable_parameter_count(true, 1)
+                });
+                // Even the apparent b.Override cannot establish the provider of a.Parent.
+                assert_eq!(answers, [None; 7]);
+                let rows = [
+                    ("b.Exact", "equals", 1, Some(1)),
+                    ("b.Over", "equals", 1, None),
+                    ("b.Zero", "pick", 0, Some(0)),
+                    ("b.ListChild", "pick", 1, Some(1)),
+                    ("b.ListArrayChild", "pick", 1, Some(1)),
+                    ("b.ArraySub", "pick", 1, None),
+                ];
+                let actual = rows.map(|(owner, method, arity, _)| {
+                    let member = declarations
+                        .artifact_member(
+                            &QueryGapRecorder::new(analyzer),
+                            index.get(owner).unwrap(),
+                            method,
+                        )
+                        .unwrap();
+                    (owner, member.applicable_parameter_count(true, arity))
+                });
+                assert_eq!(
+                    actual,
+                    rows.map(|(owner, _, _, expected)| (owner, expected))
+                );
+            },
+        );
+    }
+
+    fn with_joined_member_packs(
+        mut types: Vec<serde_json::Value>,
+        providers: [(&str, serde_json::Value); 2],
+        partial: Vec<serde_json::Value>,
+        check: impl FnOnce(&crate::analyzer::java::JavaAnalyzer, &JvmExternalDeclarations<'_>),
+    ) {
         use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
             SessionPackSource, SessionPackSourceKind,
         };
@@ -24933,7 +25755,6 @@ verified_raw_artifacts: Vec::new(),
         use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
             SemanticModelResolutionOutcome, resolve_active_semantic_models,
         };
-        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
         use brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::{
             CompilerOptions, compile_source,
         };
@@ -24941,28 +25762,24 @@ verified_raw_artifacts: Vec::new(),
 
         let (catalog, request) =
             model_types_activation_fixture(vec![model_type("java.lang.Object", &[], &[])]);
-        let mut child = model_type("java.lang.Child", &[], &[named("java.lang.Parent")]);
-        let mut parent = model_type("java.lang.Parent", &[], &[]);
-        for owner in [&mut child, &mut parent] {
+
+        if !partial.is_empty() {
+            register_model_types(&catalog, partial, false, "partial", "fixture.jvm.partial");
+        }
+        for owner in &mut types {
             owner["jvm_inventory"]["callables_complete"] = true.into();
             owner["jvm_inventory"]["values_complete"] = true.into();
             owner["jvm_inventory"]["types_complete"] = true.into();
         }
-        for (pack_id, return_type) in [
-            ("fixture.jvm.conflict.a", "java.lang.String"),
-            ("fixture.jvm.conflict.b", "java.lang.Integer"),
-        ] {
+        for (pack_id, members) in providers {
             let document = serde_json::json!({
                 "schema_version": 43, "pack_id": pack_id, "version": "1.0.0",
                 "producer": {"name":"bifrost-test", "version":"1.0.0"},
                 "language":"java", "ecosystem":"jdk", "compatibility":{"toolchains":[{"name":"jdk", "requirement":">=17.0.0"}]},
-                "provenance":{"source":"test:inline", "revision":"16723"}, "license":"Apache-2.0", "completeness":"complete",
+                "provenance":{"source":"test:inline", "revision":"fixture"}, "license":"Apache-2.0", "completeness":"complete",
                 "safety":{"generated_code_only":false,"review_required":false},
                 "shards":[{"id":"decls", "activation":[{"toolchain":{"name":"jdk","version":">=17.0.0"},"targets":["jvm"],"configurations":[]}],
-                    "payload":{"kind":"declaration_facts", "types":[child, parent], "relations":[], "members":[
-                        {"id":"child.m", "owner":"type.java.lang.child", "name":"m", "member_kind":"method", "visibility":"public", "callable_family_complete":true, "signature":{"parameters":[],"returns":{"kind":"named","name":return_type}}, "locator":{"kind":"artifact","path":"Child.class","symbol":"m"}},
-                        {"id":"parent.m", "owner":"type.java.lang.parent", "name":"m", "member_kind":"method", "visibility":"public", "callable_family_complete":true, "signature":{"parameters":[],"returns":{"kind":"named","name":"java.lang.Object"}}, "locator":{"kind":"artifact","path":"Parent.class","symbol":"m"}}
-                    ]}}]
+                    "payload":{"kind":"declaration_facts","types":types,"relations":[],"members":members}}]
             });
             let pack = compile_source(
                 SourceFormat::Json,
@@ -25002,20 +25819,125 @@ verified_raw_artifacts: Vec::new(),
             )
             .unwrap(),
         );
-        let child_symbol = overlay.symbols_with_id("type.java.lang.child").records[0].clone();
-        assert!(child_symbol.is_authored_joined_owner());
         let artifacts = JvmExternalDeclarationIndex::default();
         let declarations = JvmExternalDeclarations::new(&artifacts, Some(overlay))
             .with_active_models(Some(active));
-        let owner = declarations.pack_declaration("java.lang.Child").unwrap();
-        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        let (member, path) = declarations.pack_member(&owner, "m", JvmMemberKind::Unknown);
-        assert!(member.is_none());
-        assert!(path.hides(None));
-        assert!(scope.captured_read_incompleteness().iter().any(|reason| {
-            matches!(reason, QueryReadIncomplete::SemanticEvidenceGap(message)
+        check(&analyzer, &declarations);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16723: ambiguous joined JVM member fell through to an inherited member"
+    )]
+    fn joined_conflicting_member_stops_before_superclass() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+
+        let types = vec![
+            model_type("java.lang.Child", &[], &[named("java.lang.Parent")]),
+            model_type("java.lang.Parent", &[], &[]),
+        ];
+        let providers = [
+            ("fixture.jvm.conflict.a", "java.lang.String"),
+            ("fixture.jvm.conflict.b", "java.lang.Integer"),
+        ].map(|(pack_id, return_type)| {
+            let members = serde_json::json!([
+                {"id":"child.m", "owner":"type.java.lang.child", "name":"m", "member_kind":"method",
+                 "visibility":"public", "callable_family_complete":true,
+                 "signature":{"parameters":[],"returns":{"kind":"named","name":return_type}},
+                 "locator":{"kind":"artifact","path":"Child.class","symbol":"m"}},
+                {"id":"parent.m", "owner":"type.java.lang.parent", "name":"m", "member_kind":"method",
+                 "visibility":"public", "callable_family_complete":true,
+                 "signature":{"parameters":[],"returns":{"kind":"named","name":"java.lang.Object"}},
+                 "locator":{"kind":"artifact","path":"Parent.class","symbol":"m"}}
+            ]);
+            (pack_id, members)
+        });
+        with_joined_member_packs(types, providers, vec![], |analyzer, declarations| {
+            let overlay = declarations.packs.as_ref().unwrap();
+            let child_symbol = overlay.symbols_with_id("type.java.lang.child").records[0].clone();
+            assert!(child_symbol.is_authored_joined_owner());
+            let owner = declarations.pack_declaration("java.lang.Child").unwrap();
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let (member, path) = declarations.pack_member(&owner, "m", JvmMemberKind::Unknown);
+            assert!(member.is_none());
+            assert!(path.hides(None));
+            assert!(scope.captured_read_incompleteness().iter().any(|reason| {
+                matches!(reason, QueryReadIncomplete::SemanticEvidenceGap(message)
                 if message.contains("conflicting declarations of member m"))
-        }));
+            }));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "2f1025e161e0: inherited arity proof ignored incomplete joined inventory and package access"
+    )]
+    fn joined_arity_rivals_require_inventory_and_package_access() {
+        // Two complete providers disagree about an unrelated member of Open.
+        // Its joined inventory cannot prove absence of another pick overload.
+        let types = vec![
+            model_type("a.Parent", &[], &[]),
+            model_type("a.Child", &[], &[named("a.Parent")]),
+            model_type("b.Child", &[], &[named("a.Parent")]),
+            model_type("a.Outer.Nested", &[], &[named("a.Parent")]),
+            model_type("a.Open", &[], &[]),
+            model_type("a.Leaf", &[], &[named("a.Open")]),
+        ];
+        let providers = ["fixture.jvm.rivals.a", "fixture.jvm.rivals.b"].map(|pack_id| {
+            let mut members = Vec::new();
+            for (owner, visibility, formal) in [
+                ("a.parent", "package", "java.lang.String"),
+                ("a.child", "public", "java.lang.Object"),
+                ("b.child", "public", "java.lang.Object"),
+                ("a.outer.nested", "public", "java.lang.Object"),
+                ("a.leaf", "public", "java.lang.Object"),
+            ] {
+                members.push(serde_json::json!({
+                    "id":format!("{owner}.pick"),"owner":format!("type.{owner}"),"name":"pick",
+                    "member_kind":"method","visibility":visibility,"callable_family_complete":true,
+                    "signature":{"parameters":[{"type":named(formal)}],"returns":named("void")},
+                    "locator":{"kind":"artifact","path":"Example.class","symbol":"pick"}
+                }));
+            }
+            if pack_id == "fixture.jvm.rivals.a" {
+                members.push(serde_json::json!({
+                    "id":"open.extra","owner":"type.a.open","name":"extra","member_kind":"method",
+                    "visibility":"public","signature":{"parameters":[],"returns":named("void")},
+                    "locator":{"kind":"artifact","path":"Open.class","symbol":"extra"}
+                }));
+            }
+            (pack_id, serde_json::Value::Array(members))
+        });
+        with_joined_member_packs(types, providers, vec![], |analyzer, declarations| {
+            let overlay = declarations.packs.as_ref().unwrap();
+            let open = overlay.symbols_with_id("type.a.open").records[0].clone();
+            assert!(open.is_authored_joined_owner());
+            assert!(!overlay.joined_member_inventory_complete(&open));
+            for (receiver, caller, expected) in [
+                ("a.Child", "a", None),
+                ("a.Child", "b", Some(1)),
+                ("b.Child", "a", Some(1)),
+                ("a.Outer.Nested", "a", None),
+                ("a.Leaf", "b", None),
+            ] {
+                let owner = declarations.pack_declaration(receiver).unwrap();
+                let member = declarations
+                    .resolve_member_of_owner(
+                        &QueryGapRecorder::new(analyzer),
+                        &owner,
+                        "pick",
+                        caller,
+                        JvmMemberKind::Method,
+                    )
+                    .unwrap();
+                assert_eq!(member.fqn(), format!("{receiver}.pick"));
+                assert_eq!(
+                    member.applicable_parameter_count(true, 1),
+                    expected,
+                    "{receiver} from {caller}: {member:?}"
+                );
+            }
+        });
     }
 
     #[test]
@@ -25800,6 +26722,98 @@ verified_raw_artifacts: Vec::new(),
             )
             .is_none(),
             "the other JDK's divergent Middle must not feed ranker selection"
+        );
+    }
+
+    #[test]
+    fn certified_conversion_keeps_partial_witness_open() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::ExternalArtifactKind;
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyArtifactRole;
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, VerifiedRawArtifact, resolve_active_semantic_models,
+        };
+        let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let types = vec![
+            model_type("java.lang.Object", &[], &[]),
+            model_type("java.lang.Target", &[], &[named("java.lang.Object")]),
+            model_type("java.lang.Other", &[], &[named("java.lang.Object")]),
+        ];
+        let (catalog, mut request) = model_types_activation_fixture(types);
+        let arg = model_type("java.lang.Arg", &[], &[named("java.lang.Target")]);
+        let mut broken = model_type("java.lang.BrokenArg", &[], &[named("java.lang.Target")]);
+        broken["jvm_inventory"]["supertypes_complete"] = serde_json::json!(false);
+        register_model_types(
+            &catalog,
+            vec![arg, broken],
+            false,
+            "partial",
+            "test.issue-21900-arg",
+        );
+        request.evidence[0].verified_raw_artifacts = vec![VerifiedRawArtifact::from_sha256(
+            DependencyArtifactRole::Reference,
+            ExternalArtifactKind::JdkSourceZip,
+            digest,
+        )];
+        let cancel = CancellationToken::default();
+        let active = match resolve_active_semantic_models(&catalog, &request, &cancel) {
+            SemanticModelResolutionOutcome::Ready(active) => Arc::new(active),
+            other => panic!("fixture activation: {other:#?}"),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::TestProject::new(
+                directory.path(),
+                brokk_bifrost_core::analyzer::model::Language::Java,
+            ),
+        );
+        let overlay = Arc::new(
+            SemanticModelOverlay::build(
+                &analyzer,
+                &active,
+                &cancel,
+                64 << 20,
+                &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap(),
+        );
+        let empty = JvmExternalDeclarationIndex::default();
+        let clean = JvmExternalDeclarations::new(&empty, Some(overlay))
+            .with_active_models(Some(active))
+            .select_jdk_artifact(digest);
+        let recorder = QueryGapRecorder::new(&analyzer);
+        let actual = named("java.lang.Arg");
+        let target = named("java.lang.Target");
+        let other = named("java.lang.Other");
+        let roots = [actual.clone(), target.clone(), other.clone()];
+        assert_eq!(
+            java_external_conversion_in(&actual, &target, Some(&clean)),
+            JavaExternalConversion::Strict
+        );
+        let graph = inherited_invocation::certify_conversion_ancestry(
+            &clean, &recorder, "client", &roots, None,
+        )
+        .expect("accounted partial argument");
+        assert_eq!(graph.nominal_widening(&actual, &target), Some(true));
+        assert_eq!(graph.nominal_widening(&actual, &other), None);
+        assert_eq!(graph.nominal_widening(&other, &actual), Some(false));
+        assert!(!graph.public_closure_certified(&actual));
+        assert!(graph.public_closure_certified(&target));
+        let scoped = clean.with_invocation_conversion_graph(graph);
+        assert_eq!(
+            java_external_conversion_in(&actual, &target, Some(&scoped)),
+            JavaExternalConversion::Strict
+        );
+        for (name, expected) in [("java.lang.Arg", None), ("java.lang.Target", Some(false))] {
+            let closure = clean
+                .certify_external_source_closure(&recorder, "client", name, None)
+                .unwrap();
+            assert_eq!(closure.excludes_workspace_name("app.Absent"), expected);
+        }
+        assert!(
+            clean
+                .certify_external_source_closure(&recorder, "client", "java.lang.BrokenArg", None)
+                .is_none()
         );
     }
 
@@ -34046,6 +35060,95 @@ verified_raw_artifacts: Vec::new(),
     }
 
     #[test]
+    #[hardwon("#20708: partial Kotlin dependency production collapsed named losses into Unscoped")]
+    fn kotlin_source_dependency_loss_admission() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::{
+            catalog::validate_pack_for_admission,
+            dependency::{
+                DependencyPackLimits, compile_exact_dependency_production,
+                decide_release_pack_admission,
+            },
+            producer::{generated_requires_loss_receipt, read_exact_artifact},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("kotlin-stdlib-2.2.0-sources.jar");
+        write_zip_entries(&source, &[
+            ("demo/Good.kt", b"package demo\nclass Outer<T : Any> {\n inner class Inner\n}\nclass Child : Unavailable()\n"),
+            ("demo/Bad.kt", b"package demo\nclass {"),
+            ("demo/Encoding.kt", b"\xff"),
+        ]);
+        let dependency = resolved_semantic_pack_dependency(ResolvedJvmArtifact {
+            artifact_path: temp.path().join("kotlin-stdlib-2.2.0.jar"),
+            source_artifact_path: Some(source.clone()),
+            coordinate: Some(JvmMavenCoordinate::new(
+                "org.jetbrains.kotlin",
+                "kotlin-stdlib",
+                "2.2.0",
+            )),
+            origin: JvmDependencyOrigin::MavenRepository,
+        });
+        let exact = [ExactDependencyArtifact::from_exact(
+            DependencyArtifactRole::Sources,
+            ExternalArtifactKind::KotlinSourceJar,
+            None,
+            read_exact_artifact(&source, &ArtifactProducerLimits::default()).unwrap(),
+        )];
+        let limits = DependencyPackLimits::default();
+        let raw = JvmDependencyPackAdapter.produce(&dependency, &exact, &limits.producer, None);
+        let authored = raw.pack.unwrap();
+        let minimum = brokk_bifrost_semantic_model::analyzer::semantic_model::compiler::lowest_schema_version(&authored, &limits.compiler).unwrap();
+        assert!(!generated_requires_loss_receipt(
+            &authored.language,
+            authored.schema_version
+        ));
+        assert!(!generated_requires_loss_receipt(
+            &authored.language,
+            minimum
+        ));
+        let result = compile_exact_dependency_production(
+            &JvmDependencyPackAdapter,
+            &dependency,
+            &exact,
+            &limits,
+            None,
+        )
+        .unwrap();
+        let manifest = &result.compiled.manifest;
+        assert_eq!(manifest.language, "kotlin");
+        assert!(generated_requires_loss_receipt(
+            &manifest.language,
+            manifest.schema_version
+        ));
+        assert_eq!(manifest.completeness, Completeness::Partial);
+        let witness = validate_pack_for_admission(&result.compiled, &Default::default()).unwrap();
+        let receipt = decide_release_pack_admission(
+            manifest,
+            Some(&witness),
+            Some(&result.loss_report),
+            None,
+            0,
+            0,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "authored={} minimum={minimum} compiled={} {:?}: {error}",
+                authored.schema_version, manifest.schema_version, result.loss_report
+            )
+        })
+        .unwrap();
+        assert_eq!(receipt.reject_count, 3);
+        assert_eq!(receipt.gaps[0].declaration, "demo.Child");
+        assert_eq!(
+            receipt
+                .source_entries
+                .iter()
+                .map(|entry| entry.source_entry.as_str())
+                .collect::<Vec<_>>(),
+            ["demo/Encoding.kt", "demo/Bad.kt"]
+        );
+    }
+
+    #[test]
     fn kotlin_library_dependency_uses_source_pack_and_exact_toolchain_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let (dependency, prepared) = prepare_source_dependency_pack(
@@ -34774,6 +35877,72 @@ verified_raw_artifacts: Vec::new(),
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21399: one noncanonical source entry blocked publication of unrelated Java owners"
+    )]
+    fn noncanonical_entry_allows_publication_of_other_source_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mixed-sources.jar");
+        write_zip_entries(
+            &path,
+            &[
+                ("p/Good.java", b"package p; public class Good {}"),
+                ("../Bad.java", b"public class Bad {}"),
+            ],
+        );
+        let mut stopped = false;
+        let production = JavaJarPackProducer.produce_with_source_loss_stop(
+            &local_jvm_artifact_production_request(
+                &path,
+                ExternalArtifactKind::JavaSourceJar,
+                "test.entry-path",
+            ),
+            &ArtifactProducerLimits::default(),
+            None,
+            &mut stopped,
+        );
+        assert!(!stopped);
+        assert!(production.pack.is_some());
+        assert_eq!(
+            production.diagnostics.len(),
+            1,
+            "{:?}",
+            production.diagnostics
+        );
+        assert_eq!(production.diagnostics[0].code, "java.archive.entry_path");
+        let digest = production.artifact_sha256.clone().unwrap();
+        let provider = jvm_external_provider_id(&digest);
+        let store = brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let result = publish_java_inventory_production(
+            &store,
+            &digest,
+            ExternalArtifactKind::JavaSourceJar,
+            stopped,
+            production,
+        )
+        .unwrap();
+        assert!(
+            store.jvm_inventory_provider_exists(&provider).unwrap(),
+            "source inventory was not published: {result:?}"
+        );
+        assert!(
+            store
+                .jvm_external_source_certificates(std::slice::from_ref(&provider))
+                .unwrap()
+                .is_empty()
+        );
+        let mut index = JvmExternalDeclarationIndex::default();
+        index.index_source_jar(&path, MAX_TOTAL_INDEX_BYTES);
+        assert!(index.memo_reusable());
+        assert!(
+            index
+                .production_diagnostics
+                .iter()
+                .any(|gap| gap.code == "java.archive.entry_path" && gap.is_recorded())
+        );
+    }
+
+    #[test]
     fn index_fill_records_only_unscoped_execution_dependent_gaps() {
         use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
         let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
@@ -34786,7 +35955,9 @@ verified_raw_artifacts: Vec::new(),
         index.production_diagnostics.push(
             ProducerDiagnostic {
                 severity: ProducerDiagnosticSeverity::Warning,
-                code: "java.class.unrecognized_test_warning".to_owned(),
+                code: super::super::producer_codes::JAVA_CLASS_UNRESOLVED_TYPE_PARAMETER
+                    .code
+                    .to_owned(),
                 location: None,
                 source_entry: None,
                 declaration: Some("dep.Unrelated".to_owned()),

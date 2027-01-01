@@ -674,19 +674,47 @@ enum DirectorySource {
 }
 
 impl WorkspaceDirectory {
-    /// Read at most `maximum` immediate entries from this directory.
-    ///
-    /// `None` means the directory contains more entries than the caller's
-    /// remaining traversal budget. The budget counts observed entries even if
-    /// they disappear before classification. The scan stops before retaining
-    /// the excess entry. Returned entries retain their parent directory handle, so
-    /// opening one remains capability-relative.
-    pub fn entries_up_to(
+    /// Read one file by native filesystem lookup without listing siblings or
+    /// following links. The caller must supply a single filename component.
+    /// Only an absent name at lookup returns `None`. Like directory traversal,
+    /// this does not apply workspace source ownership rules: an installed pack
+    /// may live inside the analyzer's own download cache.
+    pub fn read_document(
         &self,
-        maximum: usize,
-    ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
-        let mut remaining = maximum;
-        self.entries_within_budget(&mut remaining)
+        name: &str,
+        allowed_extensions: &[&str],
+        max_bytes: u64,
+    ) -> Result<Option<WorkspaceDocument>, WorkspaceDocumentError> {
+        assert_eq!(
+            Path::new(name).file_name(),
+            Some(std::ffi::OsStr::new(name))
+        );
+        let path = self.relative_path.join(name);
+        validate_extension(&path, allowed_extensions)?;
+        match &self.source {
+            DirectorySource::Disk(directory) => {
+                let Some(kind) =
+                    classify_disk_entry(directory, name, &path, cap_std::fs::FileType::unknown())?
+                else {
+                    return Ok(None);
+                };
+                require_document_file(kind, &path)?;
+                read_disk_document(path, max_bytes, |options| {
+                    directory.open_with(name, options)
+                })
+                .map(Some)
+            }
+            DirectorySource::Tree(project) => {
+                match read_tree_member(project.as_ref(), path.clone(), max_bytes)? {
+                    TreeMember::Present(document) => Ok(Some(document)),
+                    TreeMember::Absent => Ok(None),
+                    TreeMember::Indeterminate => Err(WorkspaceDocumentError::OpenFile {
+                        path,
+                        source: io::Error::other("the pinned tree cannot say whether it exists"),
+                    }),
+                }
+            }
+        }
     }
 
     /// List immediate entries, debiting every observed entry from the shared
@@ -940,16 +968,7 @@ impl WorkspaceDirectoryEntry {
         max_bytes: u64,
     ) -> Result<WorkspaceDocument, WorkspaceDocumentError> {
         validate_extension(&self.relative_path, allowed_extensions)?;
-        if self.kind == WorkspaceDirectoryEntryKind::Symlink {
-            return Err(WorkspaceDocumentError::SymlinkNotAllowed {
-                path: self.relative_path,
-            });
-        }
-        if self.kind != WorkspaceDirectoryEntryKind::File {
-            return Err(WorkspaceDocumentError::NotRegularFile {
-                path: self.relative_path,
-            });
-        }
+        require_document_file(self.kind, &self.relative_path)?;
         let entry = match &self.entry {
             EntrySource::Disk(entry) => entry,
             EntrySource::Tree(project) => {
@@ -967,22 +986,45 @@ impl WorkspaceDirectoryEntry {
                 };
             }
         };
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        // `O_NOFOLLOW` closes symlink replacement, while `O_NONBLOCK`
-        // prevents a concurrently substituted FIFO from stalling before the
-        // opened-handle regular-file check below.
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NONBLOCK);
-        let file =
-            entry
-                .open_with(&options)
-                .map_err(|source| WorkspaceDocumentError::OpenFile {
-                    path: self.relative_path.clone(),
-                    source,
-                })?;
-        read_opened_workspace_document(file, self.relative_path, max_bytes)
+        read_disk_document(self.relative_path, max_bytes, |options| {
+            entry.open_with(options)
+        })
     }
+}
+
+fn require_document_file(
+    kind: WorkspaceDirectoryEntryKind,
+    path: &Path,
+) -> Result<(), WorkspaceDocumentError> {
+    match kind {
+        WorkspaceDirectoryEntryKind::File => Ok(()),
+        WorkspaceDirectoryEntryKind::Symlink => Err(WorkspaceDocumentError::SymlinkNotAllowed {
+            path: path.to_path_buf(),
+        }),
+        WorkspaceDirectoryEntryKind::Directory | WorkspaceDirectoryEntryKind::Other => {
+            Err(WorkspaceDocumentError::NotRegularFile {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+}
+
+fn read_disk_document(
+    path: PathBuf,
+    max_bytes: u64,
+    open: impl FnOnce(&OpenOptions) -> io::Result<File>,
+) -> Result<WorkspaceDocument, WorkspaceDocumentError> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    // Refuse a replacement link and avoid blocking if a FIFO replaces the
+    // file before the opened-handle regular-file check.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = open(&options).map_err(|source| WorkspaceDocumentError::OpenFile {
+        path: path.clone(),
+        source,
+    })?;
+    read_opened_workspace_document(file, path, max_bytes)
 }
 
 /// Atomically refuse a symlink in the final directory-entry component, then
@@ -1514,6 +1556,37 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
+
+    impl WorkspaceDirectory {
+        fn entries_up_to(
+            &self,
+            mut maximum: usize,
+        ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
+            self.entries_within_budget(&mut maximum)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_document_distinguishes_absence_from_a_dangling_link_and_fifo() {
+        let workspace = TempDir::new().unwrap();
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        let directory = root.root_directory().unwrap();
+        let read = || directory.read_document("models.json", &["json"], 64);
+        assert!(read().unwrap().is_none());
+        let path = workspace.path().join("models.json");
+        symlink("absent.json", &path).unwrap();
+        assert!(matches!(
+            read(),
+            Err(WorkspaceDocumentError::SymlinkNotAllowed { .. })
+        ));
+        fs::remove_file(&path).unwrap();
+        create_fifo(&path);
+        assert!(matches!(
+            assert_fifo_operations_return_promptly(vec![path], read),
+            Err(WorkspaceDocumentError::NotRegularFile { .. })
+        ));
+    }
 
     fn unknown_entry(directory: &WorkspaceDirectory, name: &str) -> WorkspaceDirectoryEntry {
         let mut remaining = usize::MAX;

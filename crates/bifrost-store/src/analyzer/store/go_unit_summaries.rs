@@ -82,38 +82,43 @@ pub fn go_unit_summary_derivation_identity() -> [u8; 32] {
     *IDENTITY
 }
 
-pub(super) fn go_provider_gap_detail(gaps_json: &str) -> Result<Option<String>> {
-    let mut gaps: Value =
+// A Go unit summary sees only the gap codes. The package context keeps the
+// evidence for diagnostics, and that evidence names checkout paths and quotes
+// `go list` text, so hashing or storing it here would tie a summary to one root.
+pub(super) fn go_provider_gap_codes(gaps_json: &str) -> Result<Vec<String>> {
+    let gaps: Value =
         serde_json::from_str(gaps_json).map_err(|error| StoreError::corrupt(error.to_string()))?;
     let entries = gaps
-        .as_array_mut()
+        .as_array()
         .ok_or_else(|| StoreError::corrupt("Go provider gaps must be an array"))?;
-    for gap in entries.iter() {
-        if gap.get("code").and_then(Value::as_str).is_none() || gap.get("evidence").is_none() {
+    let mut codes = Vec::with_capacity(entries.len());
+    for gap in entries {
+        let (Some(code), Some(_)) = (gap.get("code").and_then(Value::as_str), gap.get("evidence"))
+        else {
             return Err(StoreError::corrupt(format!(
                 "invalid Go provider gap: {gap}"
             )));
-        }
+        };
+        codes.push(code.to_owned());
     }
-    if entries.is_empty() {
-        return Ok(Some("[]".to_owned()));
-    }
-    entries.retain(|gap| {
-        !matches!(
-            gap.get("code").and_then(Value::as_str),
-            Some(
+    codes.sort_unstable();
+    codes.dedup();
+    Ok(codes)
+}
+
+fn go_provider_gap_detail_from_codes(codes: &[String]) -> Option<String> {
+    let entries: Vec<_> = codes
+        .iter()
+        .filter(|code| {
+            !matches!(
+                code.as_str(),
                 "source_file_build_selection_unavailable"
                     | "source_build_constraint_facts_unavailable"
             )
-        )
-    });
-    if entries.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(
-            serde_json::to_string(&gaps).expect("Go provider gaps serialize"),
-        ))
-    }
+        })
+        .map(|code| serde_json::json!({"code": code}))
+        .collect();
+    (codes.is_empty() || !entries.is_empty()).then(|| Value::Array(entries).to_string())
 }
 
 /// The Go unit definition over one published context: the tool profile or the
@@ -368,6 +373,8 @@ pub(crate) const UNIT_EXPORTS_SQL: &str =
 // target identity. An alias whose RHS has no named identity remains an ordinary
 // declaration export. The target path is selected from sealed source
 // occurrences and resolution rows; no source text is inspected.
+// The alias lookup comes from a Go type member. Match its identity domain
+// and namespace, then rank named paths by stable content, never by store IDs.
 // The target-site bridge already proves that its occurrence exists in the
 // surface, so a separate occurrence LEFT JOIN cannot add a matching site.
 pub(crate) const UNIT_ALIAS_EXPORTS_SQL: &str = concat!(
@@ -396,7 +403,7 @@ pub(crate) const UNIT_ALIAS_EXPORTS_SQL: &str = concat!(
     selected_blobs_cte!("surface_go_imports"),
     "
      SELECT DISTINCT blobs.id, members.source_site, aliases.name,
-       CASE WHEN terminal_name.name IS NOT NULL THEN qualifier.name END,
+       CASE WHEN terminal_name.name IS NOT NULL THEN qualifier.name END AS target_qualifier,
        target_identity.id, target_identity.identity_digest,
        imported.import_id, target_type.kind
      FROM temp.go_summary_source_files AS files
@@ -431,6 +438,8 @@ pub(crate) const UNIT_ALIAS_EXPORTS_SQL: &str = concat!(
        ON target_identity.id = CASE WHEN target_path.end_node = -1
                                     THEN target_path.root_terminal
                                     ELSE target_path.end_lead_identity END
+      AND target_identity.semantic_language = alias_identity.semantic_language
+      AND target_identity.namespace = alias_identity.namespace
       AND target_identity.spelling = COALESCE(terminal_name.name, qualifier.name)
      LEFT JOIN surface_go_imports AS imported
        ON imported.blob_id = blobs.id
@@ -461,7 +470,8 @@ pub(crate) const UNIT_ALIAS_EXPORTS_SQL: &str = concat!(
             OR (imported.alias IS NULL AND target_package.package_name = qualifier.name))
       )
      WHERE files.context_id = ?1 AND files.package_id = ?2 AND files.source_role IN ('go', ?3)
-     ORDER BY blobs.id, members.source_site, (target_identity.id IS NULL), target_path.root_terminal"
+     ORDER BY blobs.id, members.source_site, (target_identity.id IS NULL),
+              target_identity.identity_digest, imported.import_id, aliases.name, target_qualifier, target_type.kind"
     );
 
 // One row per path segment of every import declaration, in declaration order.
@@ -687,15 +697,10 @@ pub(crate) const READINESS_PROVIDERS_SQL: &str = "SELECT DISTINCT targets.tool_i
                  OR (files.source_role IN ('test','xtest') AND source.for_test<>'')
                  OR (files.source_role IN ('test','xtest') AND source.provider_provenance='source_inventory')))";
 
-fn has_conflicting_source_package_names(gaps_json: &str) -> Result<bool> {
-    let gaps: Value =
-        serde_json::from_str(gaps_json).map_err(|error| StoreError::corrupt(error.to_string()))?;
-    let entries = gaps
-        .as_array()
-        .ok_or_else(|| StoreError::corrupt("Go provider gaps must be an array"))?;
-    Ok(entries.iter().any(|gap| {
-        gap.get("code").and_then(Value::as_str) == Some("conflicting_source_package_names")
-    }))
+fn has_conflicting_source_package_names(codes: &[String]) -> bool {
+    codes
+        .iter()
+        .any(|code| code == "conflicting_source_package_names")
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -765,7 +770,7 @@ fn go_context_summaries_ready_in_transaction(
             && instance.for_test.is_empty()
             && instance.package_name.is_empty()
             && !instance.complete
-            && has_conflicting_source_package_names(&instance.gaps)?
+            && has_conflicting_source_package_names(&instance.gap_codes)
         {
             conflicting_plain.insert(key, (instance.package_id, directory.clone()));
         }
@@ -1023,7 +1028,7 @@ struct UnitInstance {
     for_test: String,
     provider_digest: [u8; 32],
     complete: bool,
-    gaps: String,
+    gap_codes: Vec<String>,
 }
 
 impl UnitInstance {
@@ -1039,7 +1044,10 @@ impl UnitInstance {
                 .try_into()
                 .expect("schema checks provider digest width"),
             complete: row.get(6)?,
-            gaps: crate::analyzer::store::stored_json_column(row, 7)?,
+            gap_codes: go_provider_gap_codes(&crate::analyzer::store::stored_json_column::<
+                _,
+                String,
+            >(row, 7)?)?,
         })
     }
 }
@@ -1078,14 +1086,16 @@ impl ContextImport {
 // The single existing Go context-slice recipe. Both full and retained passes
 // compute it once per package-role, before any per-unit work.
 fn context_slice(instance: &UnitInstance, imports: &[ContextImport]) -> [u8; 32] {
-    let mut slice = CanonicalHasher::new(b"bifrost-go-unit-context-slice:v1");
+    let mut slice = CanonicalHasher::new(b"bifrost-go-unit-context-slice:v2");
     slice.field("tool-import-path", instance.tool_import_path.as_bytes());
     slice.field("for-test", instance.for_test.as_bytes());
     slice.field("package-name", instance.package_name.as_bytes());
     slice.field("source-role", instance.source_role.as_bytes());
     slice.field("provider", &instance.provider_digest);
     slice.field("complete", &[u8::from(instance.complete)]);
-    slice.field("gaps", instance.gaps.as_bytes());
+    for code in &instance.gap_codes {
+        slice.field("gap-code", code.as_bytes());
+    }
     for import in imports {
         slice.field("import-role", import.role.as_bytes());
         slice.field("import-spelling", import.spelling.as_bytes());
@@ -1829,7 +1839,7 @@ fn go_outputs(
     let instance = &rows.instance;
     let mut gaps = Vec::new();
     if !instance.complete
-        && let Some(detail) = go_provider_gap_detail(&instance.gaps)?
+        && let Some(detail) = go_provider_gap_detail_from_codes(&instance.gap_codes)
     {
         gaps.push(UnitGap {
             kind: "incomplete_provider",
@@ -2289,7 +2299,9 @@ pub(crate) fn install_go_summary_sources(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::go_provider_gap_detail;
+    use super::{
+        UnitInstance, context_slice, go_provider_gap_codes, go_provider_gap_detail_from_codes,
+    };
 
     #[test]
     fn withdrawn_go_surface_reports_missing_bundle_and_hides_exports() {
@@ -2436,21 +2448,49 @@ mod tests {
         "6f2e89eab80f: build-selection gaps falsely marked Go unit summaries incomplete"
     )]
     fn build_selection_gaps_do_not_mark_go_unit_summaries_incomplete() {
+        let mut codes = vec![
+            "source_build_constraint_facts_unavailable".to_owned(),
+            "source_file_build_selection_unavailable".to_owned(),
+        ];
+        assert_eq!(go_provider_gap_detail_from_codes(&codes), None);
+        codes.insert(0, "missing_provider".to_owned());
         assert_eq!(
-            go_provider_gap_detail(
-                r#"[{"code":"source_file_build_selection_unavailable","evidence":{"path":"pkg/symlink_other.go"}},{"code":"source_build_constraint_facts_unavailable","evidence":{"path":"pkg/symlink_windows.go"}}]"#
-            ).unwrap(),
-            None
+            go_provider_gap_detail_from_codes(&codes).as_deref(),
+            Some(r#"[{"code":"missing_provider"}]"#)
         );
         assert_eq!(
-            go_provider_gap_detail(
-                r#"[{"code":"source_file_build_selection_unavailable","evidence":{"path":"pkg/symlink_other.go"}},{"code":"missing_provider","evidence":{"path":"pkg/provider.go"}}]"#
-            ).unwrap(),
-            Some(
-                r#"[{"code":"missing_provider","evidence":{"path":"pkg/provider.go"}}]"#.to_owned()
-            )
+            go_provider_gap_detail_from_codes(&[]).as_deref(),
+            Some("[]")
         );
-        assert_eq!(go_provider_gap_detail("[]").unwrap(), Some("[]".to_owned()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23150: checkout-specific package gap evidence changed the Go context slice"
+    )]
+    fn go_context_slice_tracks_gap_codes_across_checkouts() {
+        let instance = |json| UnitInstance {
+            package_id: 1,
+            source_role: "go".to_owned(),
+            tool_import_path: "example.test/p".to_owned(),
+            package_name: "p".to_owned(),
+            for_test: String::new(),
+            provider_digest: [0; 32],
+            complete: false,
+            gap_codes: go_provider_gap_codes(json).unwrap(),
+        };
+        let missing = instance(
+            r#"[{"code":"missing_provider","evidence":{"path":"/a/p","error":"cannot load /a/p"}}]"#,
+        );
+        let moved = instance(
+            r#"[{"code":"missing_provider","evidence":{"path":"/b/p","error":"package missing in /b/p"}},{"code":"missing_provider","evidence":{}}]"#,
+        );
+        let selection =
+            instance(r#"[{"code":"source_file_build_selection_unavailable","evidence":{}}]"#);
+        assert_eq!(context_slice(&missing, &[]), context_slice(&moved, &[]));
+        assert_ne!(context_slice(&missing, &[]), context_slice(&selection, &[]));
+        assert!(go_provider_gap_detail_from_codes(&missing.gap_codes).is_some());
+        assert!(go_provider_gap_detail_from_codes(&selection.gap_codes).is_none());
     }
 }
 

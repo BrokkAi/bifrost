@@ -25,9 +25,9 @@ pub struct BoundedProcessRequest {
 }
 
 #[derive(Debug)]
-pub struct BoundedProcessOutput {
+pub struct BoundedProcessOutput<Stdout = Vec<u8>> {
     pub status: ExitStatus,
-    pub stdout: Vec<u8>,
+    pub stdout: Stdout,
     pub stderr: Vec<u8>,
     pub stdin_broken_pipe: bool,
 }
@@ -36,6 +36,25 @@ pub fn run_bounded_process(
     request: &BoundedProcessRequest,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<BoundedProcessOutput, String> {
+    let stdout_limit = request.stdout_limit;
+    run_bounded_process_with_stdout(request, is_cancelled, move |stdout| {
+        read_pipe_limited(stdout, stdout_limit)
+    })
+}
+
+/// [`run_bounded_process`] with a caller-supplied stdout consumer, for output
+/// too large to buffer that the caller folds as it streams.
+///
+/// `read_stdout` runs on its own thread while the process runs and owns the
+/// bound on what it retains; `request.stdout_limit` is not applied. The
+/// timeout, cancellation, process-tree termination and stderr limit are the
+/// same as [`run_bounded_process`]. A consumer that returns early closes the
+/// pipe, so a child still writing fails rather than blocking.
+pub fn run_bounded_process_with_stdout<Stdout: Send + 'static>(
+    request: &BoundedProcessRequest,
+    is_cancelled: impl Fn() -> bool,
+    read_stdout: impl FnOnce(ChildStdout) -> Result<Stdout, String> + Send + 'static,
+) -> Result<BoundedProcessOutput<Stdout>, String> {
     if is_cancelled() {
         return Err(format!("{} was cancelled", request.description));
     }
@@ -55,8 +74,9 @@ pub fn run_bounded_process(
     let stderr = child
         .take_stderr()
         .ok_or_else(|| format!("failed to open stderr for {}", request.description))?;
-    let stdout_reader = spawn_pipe_reader(stdout, request.stdout_limit);
-    let stderr_reader = spawn_pipe_reader(stderr, request.stderr_limit);
+    let stdout_reader = thread::spawn(move || read_stdout(stdout));
+    let stderr_limit = request.stderr_limit;
+    let stderr_reader = thread::spawn(move || read_pipe_limited(stderr, stderr_limit));
     let status = wait_for_process(&mut child, request, &is_cancelled);
 
     // Always join all pipe workers. Callers may hold concurrency or lifecycle
@@ -551,16 +571,12 @@ fn collect_stdin_writer(
     }
 }
 
-fn spawn_pipe_reader(pipe: impl Read + Send + 'static, limit: usize) -> JoinHandle<PipeReadResult> {
-    thread::spawn(move || read_pipe_limited(pipe, limit))
-}
-
-fn collect_pipe(
+fn collect_pipe<T>(
     name: &str,
-    worker: JoinHandle<PipeReadResult>,
+    worker: JoinHandle<Result<T, String>>,
     request: &BoundedProcessRequest,
     child: &mut OwnedProcess,
-) -> Result<Vec<u8>, String> {
+) -> Result<T, String> {
     let timed_out = worker_outlived_grace(&worker, child);
     let cleanup = timed_out.then(|| child.terminate_tree_and_wait());
     match worker.join() {
@@ -1377,6 +1393,43 @@ mod tests {
                 run_bounded_process(&shell_request("exit 0", None, temporary.path()), || false)
                     .unwrap();
             assert!(output.status.success());
+        }
+
+        #[test]
+        fn streamed_stdout_skips_the_byte_limit_and_an_early_return_ends_the_writer() {
+            let temporary = tempfile::tempdir().unwrap();
+            let mut request = shell_request("head -c 1048576 /dev/zero", None, temporary.path());
+            request.stdout_limit = 1;
+            let output = run_bounded_process_with_stdout(
+                &request,
+                || false,
+                |mut stdout| {
+                    std::io::copy(&mut stdout, &mut std::io::sink()).map_err(|e| e.to_string())
+                },
+            )
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, 1 << 20);
+
+            // `yes` writes until its pipe closes; a consumer that stops early
+            // must end it rather than leave it blocked until the timeout.
+            let request = shell_request("exec yes", None, temporary.path());
+            let started = Instant::now();
+            let output = run_bounded_process_with_stdout(
+                &request,
+                || false,
+                |stdout| {
+                    let mut line = String::new();
+                    std::io::BufReader::new(stdout)
+                        .read_line(&mut line)
+                        .map_err(|e| e.to_string())?;
+                    Ok(line)
+                },
+            )
+            .unwrap();
+            assert_eq!(output.stdout, "y\n");
+            assert!(!output.status.success(), "{output:?}");
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
 
         #[test]

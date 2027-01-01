@@ -3288,9 +3288,9 @@ fn execute_seed_in_scope(
         let local_value_oracle = local_value_oracle
             .as_deref()
             .map(|oracle| oracle as &dyn super::super::matcher::LocalValueOracle);
-        // A selection whose call-ness resolution decides (#9479) is a
-        // `field_access` fact, so `call` postings never select it: add the
-        // file's candidates to the verified set and let the matcher decide.
+        // Call postings include resolution-decided selections as possible calls.
+        // Keep every such selection in a visited file in the verified set for
+        // nested patterns and gap reporting (#9479, #22850).
         let owned_calls = state.scope.owned_call_anchors().cloned();
         #[cfg(any(test, feature = "test-support"))]
         let candidate_probe = state.scope.binding_candidate_probe();

@@ -115,7 +115,11 @@ struct PackageScope {
     dir: PathBuf,
     name: Option<String>,
     exports: Option<HashMap<String, MapTarget>>,
-    root_fallback_groups: Vec<(PathBuf, usize)>,
+    /// `(path, array, position, selectable)`: the path is reachable from item
+    /// `position` of fallback array `array` in the root `exports` value, and
+    /// `selectable` says that occurrence has the best rank the package root
+    /// gives the path, so it may be the one the resolver selects.
+    root_fallback_groups: Vec<(PathBuf, usize, usize, bool)>,
     imports: HashMap<String, MapTarget>,
 }
 
@@ -147,7 +151,13 @@ fn parse_map(value: Option<&Value>, exports: bool) -> HashMap<String, MapTarget>
                 MapTarget::Blocked
             } else {
                 let mut ranked = Vec::new();
-                collect_condition_targets(value, EntryRank::ExportsUnconditioned, 0, &mut ranked);
+                collect_condition_targets(
+                    value,
+                    EntryRank::ExportsUnconditioned,
+                    0,
+                    &mut ArrayChain::default(),
+                    &mut |rank, target, _| ranked.push((rank, target.to_owned())),
+                );
                 ranked.sort_by_key(|(rank, _)| *rank);
                 MapTarget::Targets(ranked.into_iter().map(|(_, target)| target).collect())
             };
@@ -294,11 +304,11 @@ impl WorkspacePackageIndex {
                 .map(|scope| {
                     scope.dir.capacity()
                         + scope.root_fallback_groups.capacity()
-                            * std::mem::size_of::<(PathBuf, usize)>()
+                            * std::mem::size_of::<(PathBuf, usize, usize, bool)>()
                         + scope
                             .root_fallback_groups
                             .iter()
-                            .map(|(path, _)| path.capacity())
+                            .map(|(path, _, _, _)| path.capacity())
                             .sum::<usize>()
                         + scope.name.as_ref().map_or(0, String::capacity)
                         + [scope.exports.as_ref(), Some(&scope.imports)]
@@ -575,12 +585,14 @@ impl WorkspacePackageIndex {
                 hash.sequence(
                     "root-fallback-groups",
                     root_fallback_groups,
-                    |hash, (path, group)| {
+                    |hash, (path, array, position, selectable)| {
                         hash.value(
                             brokk_bifrost_core::path_utils::workspace_relative_slash_path(path)
                                 .as_bytes(),
                         );
-                        hash.value(&(*group as u64).to_le_bytes());
+                        hash.value(&(*array as u64).to_le_bytes());
+                        hash.value(&(*position as u64).to_le_bytes());
+                        hash.value(&[u8::from(*selectable)]);
                     },
                 );
             }
@@ -773,13 +785,22 @@ impl WorkspacePackageIndex {
         if specifier.len() != name.len() {
             return scope.exports.is_some();
         }
-        let find = |path: &Path| {
-            scope
-                .root_fallback_groups
-                .iter()
-                .find_map(|(candidate, group)| (candidate == path).then_some(*group))
-        };
-        matches!((find(earlier), find(later)), (Some(left), Some(right)) if left < right)
+        // Alternatives compete only within one fallback array, so targets of
+        // different conditions never order each other. Only an occurrence of
+        // `later` the resolver may select can be preceded.
+        let groups = &scope.root_fallback_groups;
+        let later_positions = groups
+            .iter()
+            .filter(|(path, _, _, selectable)| *selectable && path == later)
+            .map(|(_, array, position, _)| (*array, *position))
+            .collect::<HashMap<_, _>>();
+        !later_positions.is_empty()
+            && groups.iter().any(|(path, array, position, _)| {
+                path == earlier
+                    && later_positions
+                        .get(array)
+                        .is_some_and(|later_position| position < later_position)
+            })
     }
 
     fn relative_target(&self, dir: &Path, target: &str) -> Option<PathBuf> {
@@ -978,33 +999,30 @@ pub fn manifest_wildcard_prefixes(manifest: &Value, package_dir: &Path) -> Vec<P
     prefixes.into_iter().collect()
 }
 
-fn root_fallback_groups(manifest: &Value, root: &Path, dir: &Path) -> Vec<(PathBuf, usize)> {
-    let Some(items) = manifest
-        .get("exports")
-        .and_then(exports_root_value)
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    if items.len() < 2 {
-        return Vec::new();
-    }
+/// The ordered fallback arrays of the root `exports` value, including arrays
+/// nested under conditions or inside other arrays. Each array has its own
+/// index, so a target only precedes targets of later items in the same array.
+/// Every occurrence of a path can precede, but only the occurrence that
+/// `entry_targets` keeps for the path is selectable: the others are dropped
+/// there and never decide which file the package root names.
+fn root_fallback_groups(
+    manifest: &Value,
+    root: &Path,
+    dir: &Path,
+) -> Vec<(PathBuf, usize, usize, bool)> {
     let mut groups = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let mut ranked = Vec::new();
-        collect_condition_targets(item, EntryRank::ExportsUnconditioned, 0, &mut ranked);
-        for (_, target) in ranked {
-            if target.is_empty() {
-                continue;
-            }
-            let absolute = root.join(dir).join(target).normalize();
-            let Ok(path) = absolute.strip_prefix(root) else {
-                continue;
-            };
-            let path = path.to_path_buf();
-            if !groups.iter().any(|(existing, _)| existing == &path) {
-                groups.push((path, index));
-            }
+    let mut retained = HashSet::default();
+    for (_, target, arrays) in root_entry_leaves(manifest) {
+        if target.is_empty() {
+            continue;
+        }
+        let absolute = root.join(dir).join(target).normalize();
+        let Ok(path) = absolute.strip_prefix(root) else {
+            continue;
+        };
+        let selectable = retained.insert(path.to_path_buf());
+        for (array, position) in arrays {
+            groups.push((path.to_path_buf(), array, position, selectable));
         }
     }
     groups
@@ -1020,21 +1038,38 @@ fn entry_targets(manifest: &Value) -> Vec<String> {
         .collect()
 }
 
-fn entry_targets_with_kinds(manifest: &Value) -> Vec<(String, PackageTargetKind)> {
-    let mut ranked: Vec<(EntryRank, String)> = Vec::new();
+/// `(rank, target, enclosing (array, position) chain)`.
+type RootEntryLeaf = (EntryRank, String, Vec<(usize, usize)>);
+
+/// The package root's entry targets in selection order: the `exports` leaves,
+/// then `main` and `module`, stably sorted by rank. Each leaf carries the
+/// fallback arrays that enclose it, as `collect_condition_targets` reports them.
+fn root_entry_leaves(manifest: &Value) -> Vec<RootEntryLeaf> {
+    let mut leaves = Vec::new();
     if let Some(root_export) = manifest.get("exports").and_then(exports_root_value) {
         // The seed is the best `exports` rank, so every target's rank is decided
         // by the conditions actually on its path and nothing else.
-        collect_condition_targets(root_export, EntryRank::ExportsUnconditioned, 0, &mut ranked);
+        collect_condition_targets(
+            root_export,
+            EntryRank::ExportsUnconditioned,
+            0,
+            &mut ArrayChain::default(),
+            &mut |rank, target, arrays| leaves.push((rank, target.to_owned(), arrays.to_vec())),
+        );
     }
     for (field, rank) in [("main", EntryRank::Main), ("module", EntryRank::Module)] {
         if let Some(target) = manifest.get(field).and_then(Value::as_str) {
-            ranked.push((rank, target.to_string()));
+            leaves.push((rank, target.to_string(), Vec::new()));
         }
     }
-    ranked.sort_by_key(|(rank, _)| *rank);
-    let mut targets = Vec::with_capacity(ranked.len());
-    for (rank, target) in ranked {
+    leaves.sort_by_key(|(rank, _, _)| *rank);
+    leaves
+}
+
+fn entry_targets_with_kinds(manifest: &Value) -> Vec<(String, PackageTargetKind)> {
+    let leaves = root_entry_leaves(manifest);
+    let mut targets = Vec::with_capacity(leaves.len());
+    for (rank, target, _) in leaves {
         let kind = if matches!(rank, EntryRank::Main | EntryRank::Module) {
             PackageTargetKind::LegacyEntry
         } else {
@@ -1067,25 +1102,45 @@ fn exports_root_value(exports: &Value) -> Option<&Value> {
     }
 }
 
-/// Flatten one `exports` entry into ranked targets. A string is a target, an
-/// array is an ordered fallback list, and an object conditions its values;
-/// nested conditions carry the strictest (highest) rank on their path, so
-/// `{"import": {"types": ...}}` is ranked as a declaration file rather than as
-/// a runtime entry.
+/// The fallback arrays enclosing the value being flattened: `open` holds the
+/// `(array, position)` of each enclosing array of two or more items, outermost
+/// first, and `next` numbers arrays in visiting order.
+#[derive(Default)]
+struct ArrayChain {
+    next: usize,
+    open: Vec<(usize, usize)>,
+}
+
+/// Flatten one `exports` entry into ranked targets, visited in order. A string
+/// is a target, an array is an ordered fallback list, and an object conditions
+/// its values; nested conditions carry the strictest (highest) rank on their
+/// path, so `{"import": {"types": ...}}` is ranked as a declaration file rather
+/// than as a runtime entry. `visit` also receives the enclosing fallback arrays.
 fn collect_condition_targets(
     value: &Value,
     rank: EntryRank,
     depth: u8,
-    out: &mut Vec<(EntryRank, String)>,
+    arrays: &mut ArrayChain,
+    visit: &mut impl FnMut(EntryRank, &str, &[(usize, usize)]),
 ) {
     if depth > MAX_CONDITION_DEPTH {
         return;
     }
     match value {
-        Value::String(target) => out.push((rank, target.clone())),
+        Value::String(target) => visit(rank, target, &arrays.open),
         Value::Array(items) => {
-            for item in items {
-                collect_condition_targets(item, rank, depth + 1, out);
+            let array = (items.len() >= 2).then(|| {
+                arrays.next += 1;
+                arrays.next - 1
+            });
+            for (position, item) in items.iter().enumerate() {
+                if let Some(array) = array {
+                    arrays.open.push((array, position));
+                }
+                collect_condition_targets(item, rank, depth + 1, arrays, visit);
+                if array.is_some() {
+                    arrays.open.pop();
+                }
             }
         }
         Value::Object(map) => {
@@ -1095,7 +1150,13 @@ fn collect_condition_targets(
                 if key.starts_with('.') {
                     continue;
                 }
-                collect_condition_targets(nested, rank.max(condition_rank(key)), depth + 1, out);
+                collect_condition_targets(
+                    nested,
+                    rank.max(condition_rank(key)),
+                    depth + 1,
+                    arrays,
+                    visit,
+                );
             }
         }
         _ => {}
@@ -1141,14 +1202,17 @@ mod tests {
             serde_json::from_str(r#"{"exports":{".":["./first.mjs","./fallback.ts"]}}"#).unwrap();
         assert_eq!(
             root_fallback_groups(&manifest, Path::new("/workspace"), dir),
-            vec![(dir.join("first.mjs"), 0), (dir.join("fallback.ts"), 1)]
+            vec![
+                (dir.join("first.mjs"), 0, 0, true),
+                (dir.join("fallback.ts"), 0, 1, true)
+            ]
         );
         let escaped =
             serde_json::from_str(r#"{"exports":{".":["","../../outside.ts","./inside.ts"]}}"#)
                 .unwrap();
         assert_eq!(
             root_fallback_groups(&escaped, Path::new("/workspace"), dir),
-            vec![(dir.join("inside.ts"), 2)]
+            vec![(dir.join("inside.ts"), 0, 2, true)]
         );
     }
 

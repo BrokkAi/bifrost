@@ -172,20 +172,12 @@ impl<'a> KindRoleFeatureEvaluator<'a> {
             let Some(table) = self.table else {
                 return true;
             };
-            if !brokk_bifrost_analysis::analyzer::languages::language_knowledge(self.language)
-                .is_some_and(|k| k.has_resolution_decided_applications())
-            {
+            if !brokk_bifrost_analysis::analyzer::languages::has_resolution_decided_applications(
+                self.language,
+            ) {
                 return true;
             }
-            let backing = match role {
-                brokk_bifrost_core::analyzer::structural::kinds::Role::Callee => {
-                    brokk_bifrost_core::analyzer::structural::kinds::Role::Field
-                }
-                brokk_bifrost_core::analyzer::structural::kinds::Role::Receiver => {
-                    brokk_bifrost_core::analyzer::structural::kinds::Role::Object
-                }
-                _ => unreachable!(),
-            };
+            let backing = role.selection_backing_role().expect("selection call role");
             return !self
                 .reachable
                 .get_or_init(self.emitted)

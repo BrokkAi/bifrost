@@ -11,31 +11,10 @@ fn corrupt_provider_gap_fails_summary_derivation() {
         CREATE TEMP TABLE go_unit_summary_units(unit_id INTEGER, package_id INTEGER, source_role TEXT);
         INSERT INTO go_unit_summary_units VALUES(1,1,'go');
     "#).unwrap();
-    let instance = conn
+    let Err(error) = conn
         .query_row(UNIT_INSTANCE_SQL, [1], |row| Ok(UnitInstance::read(row)))
         .unwrap()
-        .unwrap();
-    let rows = GoWorkerRows {
-        instance,
-        members_without_bundle: vec![],
-        exports: vec![],
-        import_targets: vec![],
-        imports: vec![],
-        alias_exports: vec![],
-    };
-    let inputs = UnitInputs {
-        unit_id: 1,
-        unit_key: [0; 32],
-        label: String::new(),
-        members: vec![],
-        input_files: vec![],
-        reads: vec![],
-        dependencies: vec![],
-        dependency_names: vec![],
-        containers: vec![],
-        placements: vec![],
-    };
-    let Err(error) = go_outputs(&inputs, &[], &rows) else {
+    else {
         panic!("corrupt gap fails");
     };
     assert!(error.is_corrupt(), "{error:?}");

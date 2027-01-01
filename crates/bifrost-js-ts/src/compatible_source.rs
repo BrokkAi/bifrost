@@ -43,7 +43,7 @@ pub fn read_compatible_source(
 /// A file the generation indexed is held to [`read_compatible_source`]: the
 /// text must be the indexed blob. A file the generation never indexed has no
 /// indexed identity, byte ranges or facts to disagree with the selected text,
-/// so a usage scan may read it (an unsaved editor buffer is the ordinary case),
+/// so a usage scan may read it (for example, a newly added or unindexed file),
 /// but only when the analyzer holds nothing at all for it. A file with
 /// analyzer-side state yet no indexed identity is still an acquisition failure.
 pub fn read_scan_candidate_source(

@@ -1899,21 +1899,34 @@ impl<'activation, 'owner> SelectedCatalogRefreshPlan<'activation, 'owner> {
                         handoff: None,
                     }
                 } else {
-                    match catalog.with_activation_publication(|receipt| self.source.with_workspace_operation(|config, sources, evidence| activate_selected_installed_workspace_semantic_sources_in_catalog_owned(receipt,
-                        self.transaction.workspace(),
+                    match with_workspace_publication_retry(
                         self.transaction,
-                        config,
                         &catalog,
-                        sources,
-                        evidence,
-                        self.source.workspace_release_selection(),
                         &self.transaction.cancellation(),
                         &scope,
-                    ))).map_err(WorkspaceActivationError::from)?? {
+                        None,
+                        |receipt, _| {
+                            self.source.with_workspace_operation(|config, sources, evidence| {
+                                activate_selected_installed_workspace_semantic_sources_in_catalog_owned(
+                                    receipt,
+                                    self.transaction.workspace(),
+                                    self.transaction,
+                                    config,
+                                    &catalog,
+                                    sources,
+                                    evidence,
+                                    self.source.workspace_release_selection(),
+                                    &self.transaction.cancellation(),
+                                    &scope,
+                                )
+                            })
+                        },
+                    )? {
                         None => RefreshCompletion::Settled(None),
                         Some(installed) => {
-                            jdk_alias_outcomes =
-                                extract_jdk_alias_outcomes(&installed.activation.outcome.ecosystems);
+                            jdk_alias_outcomes = extract_jdk_alias_outcomes(
+                                &installed.activation.outcome.ecosystems,
+                            );
                             registration_evidence =
                                 installed.activation.registration_evidence.clone();
                             release_selection = installed.activation.release_selection.clone();
@@ -2033,12 +2046,14 @@ impl InstalledSelectedCatalogRefresh<'_, '_> {
             RefreshCompletion::Legacy(selection) => {
                 (Some(selection.activate(transaction, &self.catalog)?), None)
             }
-            RefreshCompletion::Workspace {
-                scope,
-                handoff,
-            } => (
-                self.catalog
-                    .with_activation_publication(|receipt| {
+            RefreshCompletion::Workspace { scope, handoff } => (
+                with_workspace_publication_retry(
+                    transaction,
+                    &self.catalog,
+                    &transaction.cancellation(),
+                    &scope,
+                    handoff,
+                    |receipt, handoff| {
                         self.plan.source.with_workspace_operation(|config, sources, evidence| {
                             activate_selected_workspace_semantic_sources_in_catalog_with_handoff_owned(
                                 receipt,
@@ -2054,8 +2069,8 @@ impl InstalledSelectedCatalogRefresh<'_, '_> {
                                 handoff,
                             )
                         })
-                    })
-                    .map_err(WorkspaceActivationError::from)??,
+                    },
+                )?,
                 None,
             ),
             RefreshCompletion::Dependencies {

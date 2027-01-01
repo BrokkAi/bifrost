@@ -598,4 +598,63 @@ void Call() { this.Touch(); }
             "{report:#?}"
         );
     }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "b04a1f5854e1: synthetic receiver read at implicit-this field token polluted source_value_candidates with current_receiver (#23729)"
+    )]
+    #[test]
+    fn csharp_field_receiver_excludes_synthetic_this_but_keeps_explicit_this() {
+        let source = r#"
+namespace Demo;
+class Service { public void Run() {} }
+class Caller {
+    private readonly Service field = new Service();
+    void Run() {}
+    void Call() {
+        field.Run();
+        this.Run();
+    }
+}
+"#;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::CSharp)
+            .file("Receiver.cs", source)
+            .build();
+        let file = project.file("Receiver.cs");
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let service = ReceiverQueryService::from_workspace(&workspace);
+        let facts = csharp_structural_facts(&workspace, &file);
+        let receivers = |marker| {
+            service
+                .analyze_with_structural_facts(
+                    ReceiverQueryOperation::ReceiverTargets,
+                    &file,
+                    marker_range(source, marker),
+                    ReceiverQueryInput::ContainingSite,
+                    &facts,
+                    ReceiverAnalysisBudget::default(),
+                    None,
+                )
+                .expect("C# receiver query")
+                .analysis
+        };
+
+        let field = receivers("field.Run");
+        assert!(
+            matches!(
+                field,
+                ReceiverQueryAnalysis::Values(ReceiverAnalysisOutcome::Ambiguous(ref values))
+                    if matches!(values.as_slice(), [ReceiverValue::InstanceType(ty)] if ty.fq_name() == "Demo.Service")
+            ),
+            "{field:#?}"
+        );
+        let explicit = receivers("this.Run");
+        assert!(
+            matches!(
+                explicit,
+                ReceiverQueryAnalysis::Values(ReceiverAnalysisOutcome::Precise(ref values))
+                    if matches!(values.as_slice(), [ReceiverValue::CurrentReceiver(ty)] if ty.fq_name() == "Demo.Caller")
+            ),
+            "{explicit:#?}"
+        );
+    }
 }

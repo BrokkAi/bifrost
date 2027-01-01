@@ -1492,8 +1492,9 @@ fn dynamic_call_write_for_field(
             .is_some_and(|function| {
                 function.kind() == "identifier"
                     && function.utf8_text(source.as_bytes()) == Ok("vars")
+                    // An interrupted proof cannot exclude a write through vars(obj).
                     && indexed_builtin_is_unshadowed(python_analyzer(workspace), function, prepared)
-                        == Some(true)
+                        != Some(false)
             });
     if !dictionary && !vars_call {
         return None;
@@ -2105,6 +2106,9 @@ fn expression_dynamic_receiver_bounds(
         } else {
             resolve_class_at_span(workspace, file.clone(), span_for_node(node), prepared)
         };
+        if let ClassSeed::Unknown(UnknownReason::SemanticBudget) = seed {
+            return Err(UnknownReason::SemanticBudget);
+        }
         if let Some(classes) = resolved_class_bounds(seed) {
             return require_complete_dynamic_receiver_bounds(adapter, workspace, classes);
         }
@@ -3092,7 +3096,7 @@ fn imported_external_callable_binding(
     file: &ProjectFile,
     prepared: &PreparedSyntaxTree,
     reference: Node<'_>,
-) -> Option<(String, String)> {
+) -> Option<Result<(String, String), UnknownReason>> {
     // The builtin fallback needs the lookup's own decided NotBound plus the syntactic
     // unshadowed check. An open lookup (stopped, unavailable, ambiguous), a workspace
     // binding and a class member give no builtin.
@@ -3102,7 +3106,7 @@ fn imported_external_callable_binding(
             member,
             class_member: false,
             ..
-        } => return Some((module, member)),
+        } => return Some(Ok((module, member))),
         NativeImportedSymbol::NotBound => {}
         NativeImportedSymbol::External { .. }
         | NativeImportedSymbol::Workspace(_)
@@ -3112,9 +3116,11 @@ fn imported_external_callable_binding(
         return None;
     }
     let member = reference.utf8_text(prepared.source().as_bytes()).ok()?;
-    indexed_builtin_is_unshadowed(python, reference, prepared)
-        .is_some_and(|unshadowed| unshadowed)
-        .then(|| ("builtins".to_owned(), member.to_owned()))
+    match indexed_builtin_is_unshadowed(python, reference, prepared) {
+        Some(true) => Some(Ok(("builtins".to_owned(), member.to_owned()))),
+        Some(false) => None,
+        None => Some(Err(UnknownReason::SemanticBudget)),
+    }
 }
 
 /// Resolve an imported external function's return. An explicit exact class
@@ -3128,7 +3134,11 @@ fn imported_external_function_result_seed(
     expression: Node<'_>,
 ) -> Option<ClassSeed> {
     let python = python_analyzer(workspace);
-    let (module, member) = imported_external_callable_binding(python, file, prepared, expression)?;
+    let (module, member) =
+        match imported_external_callable_binding(python, file, prepared, expression)? {
+            Ok(pair) => pair,
+            Err(reason) => return Some(ClassSeed::Unknown(reason)),
+        };
     let canonical = format!("{module}.{member}");
     let overlay = workspace
         .analyzer()
@@ -3901,8 +3911,6 @@ fn guard_class_identity(
     workspace: &WorkspaceAnalyzer,
     file: &ProjectFile,
     prepared: &PreparedSyntaxTree,
-    overlay: Option<&SemanticModelOverlay>,
-    cache: &mut ExternalClassCache,
     class: Node<'_>,
 ) -> Result<ClassIdentity, UnknownReason> {
     let unmodeled = || UnknownReason::UnmodeledGuard {
@@ -3914,45 +3922,13 @@ fn guard_class_identity(
     match resolve_class_at_span(workspace, file.clone(), span_for_node(class), prepared) {
         ClassSeed::Class(identity) => Ok(identity),
         ClassSeed::Unknown(UnknownReason::SemanticBudget) => Err(UnknownReason::SemanticBudget),
-        // A builtin name has no workspace declaration for the type lookup to
-        // return, so `isinstance(value, dict)` resolves to nothing through that
-        // route and is modeled here.
-        ClassSeed::NotApplicable => {
-            exact_builtin_class(python_analyzer(workspace), class, prepared, overlay, cache)
-                .ok_or_else(unmodeled)
-        }
-        ClassSeed::Classes(_)
+        // The span lookup already tried builtin_class_reference on this identifier.
+        ClassSeed::NotApplicable
+        | ClassSeed::Classes(_)
         | ClassSeed::ClassWithOpenBound(_)
         | ClassSeed::ClassesWithOpenBound(_)
         | ClassSeed::Unknown(_) => Err(unmodeled()),
     }
-}
-
-/// The builtin class a bare unshadowed builtin name denotes.
-///
-/// A builtin has no workspace declaration, so a type lookup answers nothing
-/// for `dict` in `isinstance(value, dict)`. The name is only that class when
-/// no lexical or module binding competes with it, which is the same proof a
-/// builtin base spelling needs.
-fn exact_builtin_class(
-    python: &PythonAnalyzer,
-    reference: Node<'_>,
-    prepared: &PreparedSyntaxTree,
-    overlay: Option<&SemanticModelOverlay>,
-    cache: &mut ExternalClassCache,
-) -> Option<ClassIdentity> {
-    if reference.kind() != "identifier" {
-        return None;
-    }
-    let name = reference.utf8_text(prepared.source().as_bytes()).ok()?;
-    if !is_python_builtin_or_constant(name) {
-        return None;
-    }
-    let identity = external_class_identity(overlay, Language::Python, name, None, cache)?;
-    if identity.qualified_name() != format!("builtins.{name}") {
-        return None;
-    }
-    indexed_builtin_is_unshadowed(python, reference, prepared)?.then_some(identity)
 }
 
 brokk_bifrost_core::domain_memo_set! {
@@ -5355,23 +5331,9 @@ impl PythonTypeFlowAdapter {
         if nodes.is_empty() {
             return Err(unmodeled(node));
         }
-        let overlay = workspace
-            .analyzer()
-            .semantic_model_overlay_read()
-            .published();
-        let mut cache = ExternalClassCache::default();
         nodes
             .into_iter()
-            .map(|class| {
-                guard_class_identity(
-                    workspace,
-                    &file,
-                    &prepared,
-                    overlay.as_deref(),
-                    &mut cache,
-                    class,
-                )
-            })
+            .map(|class| guard_class_identity(workspace, &file, &prepared, class))
             .collect()
     }
 
@@ -5385,18 +5347,7 @@ impl PythonTypeFlowAdapter {
         prepared: &PreparedSyntaxTree,
         class: Node<'_>,
     ) -> Result<ClassIdentity, UnknownReason> {
-        let overlay = workspace
-            .analyzer()
-            .semantic_model_overlay_read()
-            .published();
-        guard_class_identity(
-            workspace,
-            file,
-            prepared,
-            overlay.as_deref(),
-            &mut ExternalClassCache::default(),
-            class,
-        )
+        guard_class_identity(workspace, file, prepared, class)
     }
 
     pub(crate) fn guard_classes_have_supported_instance_checks(
@@ -6711,7 +6662,7 @@ fn python_exact_result_origin_classes_in_query<'a>(
             if origin.source.kind == SourceSiteKind::ExactCallResult {
                 query.exact_call_classes(call)
             } else {
-                match python_constructed_class(&mut query.native, workspace, procedure, call) {
+                match query.constructed_seed(workspace, procedure, call)? {
                     ClassSeed::Class(class) => Some(vec![class].into_boxed_slice()),
                     _ => None,
                 }
@@ -7306,20 +7257,19 @@ fn python_exact_result_origin_for_value_in_query<'a>(
         // Preserve the constructor provenance used by the class-set solver,
         // including workspace constructors. Imported result models can also
         // describe a constructor, but must not change that origin's kind.
-        let (classes, kind) = if let ClassSeed::Class(class) =
-            python_constructed_class(&mut query.native, workspace, procedure, call)
-        {
-            (
-                vec![class].into_boxed_slice(),
-                SourceSiteKind::ConstructorCall,
-            )
-        } else {
-            let result_value = query.call_result(call)?;
-            let PythonExactResultValue::Classes(classes) = result_value.value else {
-                return None;
+        let (classes, kind) =
+            if let ClassSeed::Class(class) = query.constructed_seed(workspace, procedure, call)? {
+                (
+                    vec![class].into_boxed_slice(),
+                    SourceSiteKind::ConstructorCall,
+                )
+            } else {
+                let result_value = query.call_result(call)?;
+                let PythonExactResultValue::Classes(classes) = result_value.value else {
+                    return None;
+                };
+                (classes, result_value.kind)
             };
-            (classes, result_value.kind)
-        };
         let results = call.normal_result_values().collect::<Vec<_>>();
         let [only_result] = results.as_slice() else {
             return None;
@@ -7906,6 +7856,7 @@ fn python_type_object_argument_bound_seed(
     let (base, argument) = python_first_generic_type_argument(annotation)?;
     let base = match resolve_class_at_span(workspace, file.clone(), span_for_node(base), prepared) {
         ClassSeed::Class(class) | ClassSeed::ClassWithOpenBound(class) => class,
+        seed @ ClassSeed::Unknown(UnknownReason::SemanticBudget) => return Some(seed),
         _ => return None,
     };
     if base.qualified_name() != "builtins.type" {
@@ -8760,6 +8711,9 @@ fn python_constructed_class(
     } else {
         seed
     };
+    if seed == ClassSeed::Unknown(UnknownReason::SemanticBudget) {
+        return seed;
+    }
     let seed = if matches!(&seed, ClassSeed::NotApplicable | ClassSeed::Unknown(_))
         && let Some(reference) = node_at_span(&prepared, span)
         && let Some(external_return_seed) =
@@ -9103,6 +9057,7 @@ struct PythonExactResultQuery<'a> {
     native: PythonDefinitionBatchOperation<'a>,
     calls: HashMap<CallSiteId, Option<PythonExactCallResult>>,
     pending: Option<CallSiteId>,
+    refusal: Option<UnknownReason>,
 }
 
 impl<'a> PythonExactResultQuery<'a> {
@@ -9111,7 +9066,28 @@ impl<'a> PythonExactResultQuery<'a> {
             native: PythonDefinitionBatchOperation::new(python_analyzer(workspace)),
             calls: HashMap::default(),
             pending: None,
+            refusal: None,
         }
+    }
+
+    // A refused dependency invalidates the whole proof, even if another
+    // origin or an already memoized call could otherwise supply a class.
+    fn admitted_seed(&mut self, seed: ClassSeed) -> Option<ClassSeed> {
+        if let ClassSeed::Unknown(UnknownReason::SemanticBudget) = seed {
+            self.refusal = Some(UnknownReason::SemanticBudget);
+            return None;
+        }
+        Some(seed)
+    }
+
+    fn constructed_seed(
+        &mut self,
+        workspace: &'a WorkspaceAnalyzer,
+        procedure: &ProcedureHandle,
+        call: &SemanticCallSite,
+    ) -> Option<ClassSeed> {
+        let seed = python_constructed_class(&mut self.native, workspace, procedure, call);
+        self.admitted_seed(seed)
     }
 
     fn call_result(&mut self, call: &SemanticCallSite) -> Option<PythonExactCallResult> {
@@ -9138,7 +9114,7 @@ impl<'a> PythonExactResultQuery<'a> {
         workspace: &'a WorkspaceAnalyzer,
         procedure: &ProcedureHandle,
         mut root: impl FnMut(&mut Self) -> Option<T>,
-    ) -> Option<T> {
+    ) -> Option<Result<T, UnknownReason>> {
         let mut pending = Vec::new();
         loop {
             if let Some(&call_id) = pending.last() {
@@ -9148,14 +9124,20 @@ impl<'a> PythonExactResultQuery<'a> {
                     .iter()
                     .find(|call| call.id == call_id)?;
                 let result = python_exact_call_result_value(workspace, procedure, call, self);
+                if let Some(reason) = self.refusal.take() {
+                    return Some(Err(reason));
+                }
                 if self.pending.is_none() {
                     self.calls.insert(call_id, result);
                     pending.pop();
                 }
             } else {
                 let result = root(self);
+                if let Some(reason) = self.refusal.take() {
+                    return Some(Err(reason));
+                }
                 if self.pending.is_none() {
-                    return result;
+                    return result.map(Ok);
                 }
             }
             if let Some(dependency) = self.pending.take() {
@@ -9170,11 +9152,11 @@ impl<'a> PythonExactResultQuery<'a> {
     }
 }
 
-fn python_exact_imported_call_result_classes(
+fn python_imported_call_seed(
     workspace: &WorkspaceAnalyzer,
     procedure: &ProcedureHandle,
     call: &SemanticCallSite,
-) -> Option<Box<[ClassIdentity]>> {
+) -> Option<ClassSeed> {
     let semantics = procedure.semantics();
     let callee = semantics.value(call.callee)?;
     let mapping = semantics.source_mapping(callee.source)?;
@@ -9184,18 +9166,7 @@ fn python_exact_imported_call_result_classes(
     let file = file_for_locator(workspace, &mapping.locator)?;
     let prepared = prepared_for_procedure(workspace, procedure, &file).ok()?;
     let reference = node_at_span(&prepared, mapping.locator.anchor().span())?;
-    let ClassSeed::Classes(classes) =
-        imported_external_function_result_seed(workspace, &file, &prepared, reference)?
-    else {
-        return None;
-    };
-    if classes
-        .iter()
-        .any(|class| matches!(class.qualified_name(), "builtins.type" | "builtins.super"))
-    {
-        return None;
-    }
-    Some(classes)
+    imported_external_function_result_seed(workspace, &file, &prepared, reference)
 }
 
 /// Whether a load reads a module-global slot. The Python lowering emits a
@@ -9252,9 +9223,16 @@ pub(crate) fn python_exact_external_receiver_identities(
     procedure: &ProcedureHandle,
     method_call: &SemanticCallSite,
 ) -> Option<Vec<brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity>>{
-    PythonExactResultQuery::new(workspace).resolve(workspace, procedure, |query| {
-        python_exact_external_receiver_identities_in_query(workspace, procedure, method_call, query)
-    })
+    PythonExactResultQuery::new(workspace)
+        .resolve(workspace, procedure, |query| {
+            python_exact_external_receiver_identities_in_query(
+                workspace,
+                procedure,
+                method_call,
+                query,
+            )
+        })
+        .and_then(Result::ok)
 }
 
 #[derive(Debug)]
@@ -9507,14 +9485,19 @@ fn python_exact_call_result_value<'a>(
     call: &SemanticCallSite,
     query: &mut PythonExactResultQuery<'a>,
 ) -> Option<PythonExactCallResult> {
-    if let Some(classes) = python_exact_imported_call_result_classes(workspace, procedure, call) {
+    if let Some(seed) = python_imported_call_seed(workspace, procedure, call)
+        && let ClassSeed::Classes(classes) = query.admitted_seed(seed)?
+        && !classes
+            .iter()
+            .any(|class| matches!(class.qualified_name(), "builtins.type" | "builtins.super"))
+    {
         return Some(PythonExactCallResult {
             value: PythonExactResultValue::Classes(classes),
             kind: SourceSiteKind::ExactCallResult,
         });
     }
     if let ClassSeed::Class(class @ ClassIdentity::External { .. }) =
-        python_constructed_class(&mut query.native, workspace, procedure, call)
+        query.constructed_seed(workspace, procedure, call)?
     {
         return Some(PythonExactCallResult {
             value: PythonExactResultValue::Classes(vec![class].into_boxed_slice()),
@@ -10036,9 +10019,13 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         // the native engine, so seeded class sets change for unchanged bytes.
         // #3283: every unmodeled call that is handed a value constrains it, and a guard remainder
         // outlives a guard whose other arm throws, diverges or loops back.
+        // #22758: saved predicate results constrain surviving argument bindings.
+        // #23469: guard actuals that copy from several reads constrain every binding a path keeps.
+        // #23474: spread arguments hand over a literal display's contents, and any other spread
+        // constrains every binding that survives from the call to the decision.
         AdapterSemanticsVersion::hash_bytes(
             "python-type-flow",
-            b"python-type-flow-unmodeled-guards-scoped-dynamic-writes-dict-read-methods-bounded-receiver-scopes-subscripted-annotation-outer-class-class-object-reference-imports-unmodeled-predicate-type-is-guard-exact-binding-replacement-stable-receiver-entry-implicit-tuples-closed-native-members-sequence-initializers-module-binding-reuse-comprehension-scope-closed-sequence-loads-implicit-none-returns-returned-sequence-loads-arm-proven-classes-reach-joins-class-body-member-binding-import-bound-bases-importing-source-root-established-source-root-modules-declared-project-root-authority-package-path-extension-executed-typed-numeric-literals-partial-modeled-surface-hook-safety-variadic-container-classes-dynamic-write-name-sets-structured-dynamic-receiver-type-parameter-bounds-dynamic-type-write-bounds-nonescaping-nested-write-bounds-runtime-created-class-exclusion-loop-name-list-bounds-postponed-and-type-checking-annotation-bounds-field-slot-class-value-bounds-quoted-receiver-annotation-name-resolution-field-content-deletion-receivers-declared-parameter-conditional-closed-world-property-descriptor-field-slots-v82-same-name-external-class-records-external-module-value-types-exact-constructor-instance-dispatch-python-c3-class-member-replacement-scan-rql-inherited-external-member-exact-factory-and-access-return-class-sets-stable-local-multi-target-flow-dynamic-any-is-not-a-runtime-class-uncertain-constructor-call-shapes-once-bound-module-global-initializer-class-seeds-exact-partial-field-values-workspace-receiver-and-proxy-access-calls-trivia-covered-reference-sites-exact-method-result-origins-shared-direct-receiver-proof-5511-lexical-class-object-bindings-5721-bounded-local-import-bases-5738-intrinsic-root-evidence-5745-runtime-class-binding-mutation-5751-module-class-object-aliases-3488-module-field-value-receivers-3800-module-global-name-loads-5658-native-point-lookups-5658-legacy-attribute-callee-kinds-5658-classmethod-receiver-gaps-5658-annotation-application-heads-5658-callee-callable-result-only-5658-native-type-switch-18304-module-variable-slots-5658-r1-native-guards-5658-r3-type-flow-probes-5658-c-open-constructor-seeds-5658-r4-type-fallback-removal-20665-preserve-open-constructor-reason-5658-r3b-type-checking-open-21150-reader-typed-hierarchy-21006-open-hierarchy-assertion-uncertainty-10484-decorated-class-constructors-3283-unmodeled-predicate-guard-join",
+            b"python-type-flow-unmodeled-guards-scoped-dynamic-writes-dict-read-methods-bounded-receiver-scopes-subscripted-annotation-outer-class-class-object-reference-imports-unmodeled-predicate-type-is-guard-exact-binding-replacement-stable-receiver-entry-implicit-tuples-closed-native-members-sequence-initializers-module-binding-reuse-comprehension-scope-closed-sequence-loads-implicit-none-returns-returned-sequence-loads-arm-proven-classes-reach-joins-class-body-member-binding-import-bound-bases-importing-source-root-established-source-root-modules-declared-project-root-authority-package-path-extension-executed-typed-numeric-literals-partial-modeled-surface-hook-safety-variadic-container-classes-dynamic-write-name-sets-structured-dynamic-receiver-type-parameter-bounds-dynamic-type-write-bounds-nonescaping-nested-write-bounds-runtime-created-class-exclusion-loop-name-list-bounds-postponed-and-type-checking-annotation-bounds-field-slot-class-value-bounds-quoted-receiver-annotation-name-resolution-field-content-deletion-receivers-declared-parameter-conditional-closed-world-property-descriptor-field-slots-v82-same-name-external-class-records-external-module-value-types-exact-constructor-instance-dispatch-python-c3-class-member-replacement-scan-rql-inherited-external-member-exact-factory-and-access-return-class-sets-stable-local-multi-target-flow-dynamic-any-is-not-a-runtime-class-uncertain-constructor-call-shapes-once-bound-module-global-initializer-class-seeds-exact-partial-field-values-workspace-receiver-and-proxy-access-calls-trivia-covered-reference-sites-exact-method-result-origins-shared-direct-receiver-proof-5511-lexical-class-object-bindings-5721-bounded-local-import-bases-5738-intrinsic-root-evidence-5745-runtime-class-binding-mutation-5751-module-class-object-aliases-3488-module-field-value-receivers-3800-module-global-name-loads-5658-native-point-lookups-5658-legacy-attribute-callee-kinds-5658-classmethod-receiver-gaps-5658-annotation-application-heads-5658-callee-callable-result-only-5658-native-type-switch-18304-module-variable-slots-5658-r1-native-guards-5658-r3-type-flow-probes-5658-c-open-constructor-seeds-5658-r4-type-fallback-removal-20665-preserve-open-constructor-reason-5658-r3b-type-checking-open-21150-reader-typed-hierarchy-21006-open-hierarchy-assertion-uncertainty-10484-decorated-class-constructors-3283-unmodeled-predicate-guard-join-22758-indirect-predicate-guards-22758-saved-predicate-guards-22976-implicit-static-new-23469-joined-guard-actuals-23474-spread-guard-actuals-20815-builtin-refusals",
         )
         .expect("adapter name is non-empty")
     }
@@ -10073,16 +10060,15 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
                 };
                 let is_builtin_str = function.kind() == "identifier"
                     && function.utf8_text(prepared.source().as_bytes()).ok() == Some("str")
-                    && is_python_builtin_or_constant("str")
-                    && indexed_builtin_is_unshadowed(
-                        python_analyzer(workspace),
-                        function,
-                        &prepared,
-                    ) == Some(true);
-                if is_builtin_str {
-                    "builtins.str"
-                } else {
+                    && is_python_builtin_or_constant("str");
+                if !is_builtin_str {
                     return ClassSeed::NotApplicable;
+                }
+                match indexed_builtin_is_unshadowed(python_analyzer(workspace), function, &prepared)
+                {
+                    Some(true) => "builtins.str",
+                    Some(false) => return ClassSeed::NotApplicable,
+                    None => return ClassSeed::Unknown(UnknownReason::SemanticBudget),
                 }
             }
             "not_operator" => "builtins.bool",
@@ -10201,10 +10187,10 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
                 let Ok(name) = function.utf8_text(prepared.source().as_bytes()) else {
                     return ClassSeed::Unknown(UnknownReason::UncertainFlow);
                 };
-                if module_binding(workspace, &prepared, name, &session)
-                    != Some(Some(PythonDirectScopeBindingKind::ClassDeclaration))
-                {
-                    return ClassSeed::Unknown(UnknownReason::UncertainFlow);
+                match module_binding(workspace, &prepared, name, &session) {
+                    Some(Some(PythonDirectScopeBindingKind::ClassDeclaration)) => {}
+                    Some(_) => return ClassSeed::Unknown(UnknownReason::UncertainFlow),
+                    None => return ClassSeed::Unknown(UnknownReason::SemanticBudget),
                 }
                 let mut ancestor = node.parent();
                 let mut defining_callable_seen = false;
@@ -10231,21 +10217,28 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
                                 return ClassSeed::Unknown(UnknownReason::UncertainFlow);
                             }
                         }
-                        "class_definition"
-                            if python_module_or_class_scope_binds_name_bounded(
+                        "class_definition" => {
+                            match python_module_or_class_scope_binds_name_bounded(
                                 scope,
                                 name,
                                 prepared.source(),
                                 || session.scope_step(),
-                            ) != Some(false) =>
-                        {
-                            return ClassSeed::Unknown(UnknownReason::UncertainFlow);
+                            ) {
+                                Some(false) => {}
+                                Some(true) => {
+                                    return ClassSeed::Unknown(UnknownReason::UncertainFlow);
+                                }
+                                None => return ClassSeed::Unknown(UnknownReason::SemanticBudget),
+                            }
                         }
                         _ => {}
                     }
                     ancestor = scope.parent();
                 }
                 let seed = callee_class_at_node(workspace, &file, &prepared, function);
+                if seed == ClassSeed::Unknown(UnknownReason::SemanticBudget) {
+                    return seed;
+                }
                 if let ClassSeed::Class(class @ ClassIdentity::Workspace(owner)) = &seed {
                     let hierarchy = self.class_hierarchy(workspace, class);
                     let overlay = workspace
@@ -10311,9 +10304,10 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         workspace: &WorkspaceAnalyzer,
         procedure: &ProcedureHandle,
         call: &SemanticCallSite,
-    ) -> Option<Box<[ClassIdentity]>> {
+    ) -> Result<Option<Box<[ClassIdentity]>>, UnknownReason> {
         PythonExactResultQuery::new(workspace)
             .resolve(workspace, procedure, |query| query.exact_call_classes(call))
+            .transpose()
     }
 
     fn exact_result_receiver_is_stable(
@@ -10329,6 +10323,7 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
                 .resolve(workspace, procedure, |query| {
                     python_exact_receiver_origin_in_query(workspace, procedure, call, query)
                 })
+                .and_then(Result::ok)
                 .as_ref()
                 == Some(origin)
     }
@@ -10346,7 +10341,9 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
                     workspace, procedure, location, result, query,
                 ))
             })
-            .unwrap_or(ClassSeed::NotApplicable)
+            .map_or(ClassSeed::NotApplicable, |seed| {
+                seed.unwrap_or_else(ClassSeed::Unknown)
+            })
     }
 
     fn constant_class(
@@ -11605,6 +11602,36 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         subjects
     }
 
+    fn guard_condition_call_actuals(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &ProcedureHandle,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        Vec<brokk_bifrost_analysis::analyzer::semantic::type_flow::GuardCallActuals>,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
+        use crate::analyzer::python::guard_summary::{condition_actuals, unless_cancelled};
+        unless_cancelled(cancellation, || {
+            condition_actuals(workspace, procedure, cancellation)
+        })
+    }
+
+    fn saved_result_sites(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &ProcedureHandle,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        brokk_bifrost_analysis::analyzer::semantic::type_flow::SavedResultSites,
+        brokk_bifrost_core::analyzer::capabilities::Cancelled,
+    > {
+        use crate::analyzer::python::guard_summary::{saved_result_sites, unless_cancelled};
+        unless_cancelled(cancellation, || {
+            saved_result_sites(workspace, procedure, cancellation)
+        })
+    }
+
     fn call_guard_narrowing(
         &self,
         workspace: &WorkspaceAnalyzer,
@@ -11612,15 +11639,20 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         guard: &GuardFact,
         atoms: &[&ClassIdentity],
         member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
-    ) -> CallGuardOutcome {
-        crate::analyzer::python::guard_summary::call_guard_narrowing(
-            self,
-            workspace,
-            procedure,
-            guard,
-            atoms,
-            member_lookup,
-        )
+        cancellation: &CancellationToken,
+    ) -> Result<CallGuardOutcome, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        use crate::analyzer::python::guard_summary::{call_guard_narrowing, unless_cancelled};
+        unless_cancelled(cancellation, || {
+            Ok(call_guard_narrowing(
+                self,
+                workspace,
+                procedure,
+                guard,
+                atoms,
+                member_lookup,
+                cancellation,
+            ))
+        })
     }
 
     fn normal_return_open_subjects(
@@ -13190,7 +13222,7 @@ mod tests {
             )
         };
         let (binding, reads) = ask();
-        assert_eq!(binding, Some(("builtins".to_owned(), "len".to_owned())));
+        assert_eq!(binding, Some(Ok(("builtins".to_owned(), "len".to_owned()))));
         assert_eq!(reads.execution_dependences(), 0);
         let stop = ResolutionIncompleteReason::ReceiverBudgetExhausted(SemanticId::for_test(
             "python budget",
@@ -13207,6 +13239,34 @@ mod tests {
             reads.execution_dependences() > 0,
             "a stopped read must be execution dependent"
         );
+    }
+
+    #[test]
+    #[hardwon("#20815: a refused type[T] head cannot become an absent annotation seed")]
+    fn refused_type_argument_preserves_budget() {
+        use super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT;
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def f(x: type[int]): return x\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let file = project.file("app.py");
+        let prepared =
+            super::current_indexed_prepared(super::python_analyzer(&workspace), &file).unwrap();
+        let callable = prepared.tree().root_node().named_child(0).unwrap();
+        let annotation = callable
+            .child_by_field_name("parameters")
+            .unwrap()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("type")
+            .unwrap();
+        let _scope = super::AnalyzerQueryScope::new(workspace.analyzer());
+        let previous = MUTATION_FACTS_TEST_LIMIT.replace(Some(0));
+        let seed = PythonTypeFlowAdapter
+            .annotation_class_seed(&workspace, &file, &prepared, callable, annotation);
+        MUTATION_FACTS_TEST_LIMIT.set(previous);
+        assert_eq!(seed, ClassSeed::Unknown(UnknownReason::SemanticBudget));
     }
 
     #[test]
@@ -13249,7 +13309,175 @@ mod tests {
     }
 
     #[test]
-    fn builtin_callable_refused_mutation_facts_currently_drop_the_seed() {
+    #[hardwon("#20815: a refused vars check hid a possible dictionary write")]
+    fn refused_vars_write_is_still_a_hazard() {
+        use super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT;
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "vars(obj).update({'field': 42})\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let file = project.file("app.py");
+        let prepared =
+            super::current_indexed_prepared(super::python_analyzer(&workspace), &file).unwrap();
+        let call = prepared
+            .tree()
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .named_child(0)
+            .unwrap();
+        let _scope = super::AnalyzerQueryScope::new(workspace.analyzer());
+        let previous = MUTATION_FACTS_TEST_LIMIT.replace(Some(0));
+        let write = super::dynamic_call_write_for_field(&workspace, &file, call, &prepared);
+        MUTATION_FACTS_TEST_LIMIT.set(previous);
+        assert!(write.is_some_and(|name| super::dynamic_member_name_affects(&name, "field")));
+    }
+
+    fn fixture_function(
+        workspace: &super::WorkspaceAnalyzer,
+        file: &super::ProjectFile,
+    ) -> super::ProcedureHandle {
+        let artifact = workspace
+            .materialize_program_semantics(
+                file,
+                &mut SemanticRequest::new(
+                    &mut SemanticBudget::default(),
+                    &CancellationToken::default(),
+                ),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        artifact
+            .procedures()
+            .iter()
+            .find(|p| p.kind() == ProcedureKind::Function)
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .unwrap()
+    }
+
+    fn list_model_scope(workspace: &super::WorkspaceAnalyzer) -> super::AnalyzerQueryScope<'_> {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            ActiveSemanticModelSnapshot, SemanticModelActivationRead, SemanticModelOverlayStatus,
+            overlay::test_support,
+        };
+        let overlay =
+            test_support::overlay(vec![test_support::class("builtins.list", "python")], vec![]);
+        let snapshot =
+            ActiveSemanticModelSnapshot::for_test_with_overlay(std::sync::Arc::new(overlay));
+        super::AnalyzerQueryScope::with_semantic_model_activation_read(
+            workspace.analyzer(),
+            SemanticModelActivationRead::for_test(
+                Some(snapshot),
+                SemanticModelOverlayStatus::Ready,
+            ),
+        )
+    }
+
+    #[test]
+    #[hardwon("#20815: a stopped str admission contributed no computed class seed")]
+    fn refused_str_computation_preserves_budget() {
+        use super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT;
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def f(x): return str(x)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let file = project.file("app.py");
+        let procedure = fixture_function(&workspace, &file);
+        let semantics = procedure.semantics();
+        let prepared = prepared_for_procedure(&workspace, &procedure, &file).unwrap();
+        let value = semantics
+            .values()
+            .iter()
+            .find(|value| {
+                let mapping = semantics.source_mapping(value.source).unwrap();
+                super::node_at_span(&prepared, mapping.locator.anchor().span())
+                    .is_some_and(|node| node.kind() == "call")
+            })
+            .expect("lowered str result");
+        let _scope = super::AnalyzerQueryScope::new(workspace.analyzer());
+        let previous = MUTATION_FACTS_TEST_LIMIT.replace(Some(0));
+        let computed = PythonTypeFlowAdapter.computed_class(&workspace, &procedure, value);
+        MUTATION_FACTS_TEST_LIMIT.set(previous);
+        assert_eq!(computed, ClassSeed::Unknown(UnknownReason::SemanticBudget));
+    }
+
+    #[test]
+    #[hardwon("#20815: builtin guard refusals must preserve the semantic budget")]
+    fn builtin_guard_preserves_mutation_facts_budget_stop() {
+        use super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "isinstance(value, list)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let file = project.file("app.py");
+        let prepared = super::current_indexed_prepared(super::python_analyzer(&workspace), &file)
+            .expect("fixture syntax");
+        let class = prepared
+            .tree()
+            .root_node()
+            .named_child(0)
+            .and_then(|statement| statement.named_child(0))
+            .and_then(|call| call.child_by_field_name("arguments"))
+            .and_then(|arguments| arguments.named_child(1))
+            .expect("isinstance class argument");
+        let ask = || {
+            let _scope = list_model_scope(&workspace);
+            PythonTypeFlowAdapter.guard_class_expression(&workspace, &file, &prepared, class)
+        };
+        let previous = MUTATION_FACTS_TEST_LIMIT.replace(Some(0));
+        let stopped = ask();
+        MUTATION_FACTS_TEST_LIMIT.set(previous);
+        assert_eq!(ask().unwrap().qualified_name(), "builtins.list");
+        assert_eq!(stopped, Err(UnknownReason::SemanticBudget));
+    }
+
+    #[test]
+    #[hardwon("#20815: an interrupted callable proof must prevent exact-result fallback")]
+    fn refused_callable_exact_result_stops_before_constructor() {
+        use super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT;
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "def f(x): return list(x)\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let file = project.file("app.py");
+        let procedure = fixture_function(&workspace, &file);
+        let call = procedure
+            .semantics()
+            .call_sites()
+            .first()
+            .expect("list call");
+        let adapter: &dyn TypeFlowAdapter = &PythonTypeFlowAdapter;
+        // The shared plan and field-slot consumers may ask for a constructor
+        // only on Ok(None). Err must reach that boundary even for a callee
+        // whose constructor would otherwise give an exact class.
+        {
+            let _scope = list_model_scope(&workspace);
+            let previous = MUTATION_FACTS_TEST_LIMIT.replace(Some(0));
+            let exact = adapter.exact_call_result_class(&workspace, &procedure, call);
+            MUTATION_FACTS_TEST_LIMIT.set(previous);
+            assert_eq!(exact, Err(UnknownReason::SemanticBudget));
+        }
+        let _scope = list_model_scope(&workspace);
+        assert_eq!(
+            adapter.exact_call_result_class(&workspace, &procedure, call),
+            Ok(None)
+        );
+        assert!(matches!(
+            adapter.constructed_class(&workspace, &procedure, call),
+            ClassSeed::Class(class) if class.qualified_name() == "builtins.list"
+        ));
+    }
+
+    #[test]
+    #[hardwon("#20815: a refused builtin callable was treated as an absent seed")]
+    fn builtin_callable_refused_mutation_facts_preserve_budget() {
         let project = InlineTestProject::with_language(Language::Python)
             .file("app.py", "value = len(items)\n")
             .build();
@@ -13275,15 +13503,19 @@ mod tests {
                 brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
             assert_eq!(
                 super::imported_external_callable_binding(python, &file, &prepared, callee),
-                Some(("builtins".to_owned(), "len".to_owned()))
+                Some(Ok(("builtins".to_owned(), "len".to_owned())))
             );
         }
         let _scope =
             brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
         super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT.with(|v| v.set(Some(0)));
-        let result = super::imported_external_callable_binding(python, &file, &prepared, callee);
+        let result =
+            super::imported_external_function_result_seed(&workspace, &file, &prepared, callee);
         super::super::module_binding_mutation::MUTATION_FACTS_TEST_LIMIT.with(|v| v.set(None));
-        assert_eq!(result, None);
+        assert_eq!(
+            result,
+            Some(ClassSeed::Unknown(UnknownReason::SemanticBudget))
+        );
     }
 
     #[test]
@@ -15837,5 +16069,134 @@ mod tests {
             };
             assert_eq!(class.qualified_name(), "consumer.Target", "{label}");
         }
+    }
+
+    /// The guard-summary hooks answer a request that stops at any of their
+    /// cancellation checks with `Cancelled`, never with a partial or empty
+    /// answer that would read as complete, and answer a request that never
+    /// stops exactly as a live one. The sweep stops the request at a series
+    /// of its checks, including the checks the analyzer's own lookups make.
+    #[test]
+    fn guard_summary_hooks_report_a_stopped_request_as_cancelled() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::capabilities::Cancelled;
+        let project = InlineTestProject::with_language(Language::Python)
+            .file(
+                "app.py",
+                "def is_text(item):\n    return isinstance(item, str)\n\ndef check(value, opaque):\n    if opaque(value, *[value], **{\"k\": value}):\n        return value\n    ok = opaque(value)\n    if ok:\n        return value\n    if is_text(value):\n        return value\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let live = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(&mut budget, &live),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure
+                    .locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|segment| segment.name())
+                    == Some("check")
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("check procedure");
+        let guard = procedure
+            .semantics()
+            .guard_facts()
+            .iter()
+            .find(|guard| matches!(guard.predicate, GuardPredicate::Opaque { .. }))
+            .expect("the opaque guard");
+        let lookup =
+            |_: &ClassIdentity, _: &str| MemberLookup::Unknown(UnknownReason::UnmodeledPredicate);
+
+        // The live answers come from the production paths, not early exits.
+        let actuals = PythonTypeFlowAdapter
+            .guard_condition_call_actuals(&workspace, &procedure, &live)
+            .expect("a live request is answered");
+        let tested = &actuals
+            .iter()
+            .find(|handed| !handed.tested.is_empty())
+            .expect("the tested call's actuals");
+        assert_eq!(tested.tested.len(), 1, "{actuals:?}");
+        assert!(
+            !tested.tested_spread.is_empty() && tested.tested_open.is_none(),
+            "both displays are listed: {actuals:?}"
+        );
+        assert!(matches!(
+            PythonTypeFlowAdapter.call_guard_narrowing(
+                &workspace, &procedure, guard, &[], &lookup, &live
+            ),
+            Ok(CallGuardOutcome::Unmodeled { ref values }) if values.len() == 1
+        ));
+        let sites = PythonTypeFlowAdapter
+            .saved_result_sites(&workspace, &procedure, &live)
+            .expect("a live request is answered");
+        assert!(
+            !sites.rows.is_empty(),
+            "the saved result is a row: {sites:?}"
+        );
+
+        let sweep = |what: &str, run: &dyn Fn(&CancellationToken) -> Result<String, Cancelled>| {
+            let answer = run(&CancellationToken::default()).expect("a live request is answered");
+            let mut checks = 0;
+            loop {
+                assert!(
+                    checks < 100_000,
+                    "{what}: the sweep reaches a run that never stops"
+                );
+                let token = CancellationToken::cancel_after_checks_for_test(checks);
+                let result = {
+                    let _scope =
+                        AnalyzerQueryScope::with_cancellation(python_analyzer(&workspace), &token);
+                    run(&token)
+                };
+                if !token.cancel_after_checks_tripped_for_test() {
+                    assert_eq!(result, Ok(answer), "{what}: a run that never stopped");
+                    assert!(checks > 0, "{what}: the hook checks the token");
+                    return;
+                }
+                assert_eq!(result, Err(Cancelled), "{what}: stopped at check {checks}");
+                // A callee lookup makes thousands of checks: stop at every
+                // early one, then at doubling intervals.
+                checks = if checks < 64 { checks + 1 } else { checks * 2 };
+            }
+        };
+        sweep("guard_condition_call_actuals", &|token| {
+            PythonTypeFlowAdapter
+                .guard_condition_call_actuals(&workspace, &procedure, token)
+                .map(|answer| format!("{answer:?}"))
+        });
+        // Every opaque decision, including the call to a workspace helper,
+        // whose callee lookup checks the token.
+        for guard in procedure
+            .semantics()
+            .guard_facts()
+            .iter()
+            .filter(|guard| matches!(guard.predicate, GuardPredicate::Opaque { .. }))
+        {
+            sweep("call_guard_narrowing", &|token| {
+                PythonTypeFlowAdapter
+                    .call_guard_narrowing(&workspace, &procedure, guard, &[], &lookup, token)
+                    .map(|answer| format!("{answer:?}"))
+            });
+        }
+        sweep("saved_result_sites", &|token| {
+            PythonTypeFlowAdapter
+                .saved_result_sites(&workspace, &procedure, token)
+                .map(|answer| format!("{answer:?}"))
+        });
     }
 }

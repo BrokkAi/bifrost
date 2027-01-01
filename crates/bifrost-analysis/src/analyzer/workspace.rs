@@ -1870,6 +1870,10 @@ impl Project for SelectedConfigurationProject {
         self.project.has_exact_directory_entry(file)
     }
 
+    fn proves_opaque_gitlink(&self, rel_path: &Path) -> bool {
+        self.project.proves_opaque_gitlink(rel_path)
+    }
+
     #[cfg(windows)]
     fn watcher_path_requires_listing_refresh(&self, file: &ProjectFile) -> bool {
         self.project.watcher_path_requires_listing_refresh(file)
@@ -5150,10 +5154,37 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
     }
 
     pub(crate) fn setup_failed(&self, error: &super::packs_document::WorkspaceActivationError) {
+        use crate::analyzer::semantic_model::{CatalogError, SemanticModelOverlayStatus};
         use crate::analyzer::semantic_model::{
             SemanticModelActivationInput, SemanticModelActivationRead, SemanticModelSetupFailure,
         };
-        if matches!(error, super::packs_document::WorkspaceActivationError::Catalog(crate::analyzer::semantic_model::CatalogError::Cancelled | crate::analyzer::semantic_model::CatalogError::ConcurrentCatalogChange | crate::analyzer::semantic_model::CatalogError::CatalogChangeAfterPublication | crate::analyzer::semantic_model::CatalogError::ActivationBindingConflict { .. })
+        if matches!(
+            error,
+            super::packs_document::WorkspaceActivationError::Catalog(
+                CatalogError::ConcurrentCatalogChange
+            )
+        ) {
+            // A refused recipe must never be committed. Preserve a settled
+            // owner, but leave a fresh warm with a terminal read.
+            let current = self.restore_committed_selection();
+            let refusal = SemanticModelActivationRead::unavailable(error.to_string());
+            if current
+                && self
+                    .owner
+                    .semantic_model_activation_observation()
+                    .is_some_and(|observation| {
+                        observation.read.is_none_or(|read| {
+                            matches!(read.status(), SemanticModelOverlayStatus::Pending { .. })
+                        })
+                    })
+            {
+                self.complete_read(refusal);
+            } else {
+                self.retain_refusal_read(refusal, current);
+            }
+            return;
+        }
+        if matches!(error, super::packs_document::WorkspaceActivationError::Catalog(crate::analyzer::semantic_model::CatalogError::Cancelled | crate::analyzer::semantic_model::CatalogError::CatalogChangeAfterPublication | crate::analyzer::semantic_model::CatalogError::ActivationBindingConflict { .. })
             | super::packs_document::WorkspaceActivationError::WorkspaceModels(crate::analyzer::semantic_model::WorkspaceSemanticModelRegistrationError::RegistrationFailed { source: crate::analyzer::semantic_model::CatalogError::Cancelled, .. })) {
             self.restore_selection_after_refusal(SemanticModelActivationRead::reduce(SemanticModelActivationInput::SetupFailed(SemanticModelSetupFailure::Activation(error))));
             return;
@@ -5395,15 +5426,32 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
                     receipt, config, ecosystems, context, inputs, kind,
                 )
             })
-            .unwrap_or_else(|error| InstalledDependencyPackActivationOutcome {
-                outcome: DependencyPackActivationOutcome {
-                    ecosystems: not_attempted_dependency_ecosystems(ecosystems),
-                    runtime: Some(self.complete_selection_error(context.activation.limits, error)),
-                    diagnostic_refresh_required: false,
-                },
-                pending: vec![],
-                discovery_handoff: None,
+            .map_err(|error| DependencyActivationRefusal {
+                ecosystems: not_attempted_dependency_ecosystems(ecosystems),
+                error,
             })
+            .and_then(|result| result)
+            .unwrap_or_else(|refusal| {
+                self.installed_refusal_outcome(context.activation.limits, refusal)
+            })
+    }
+
+    /// The terminal outcome of a refused installed selection that its caller
+    /// does not replay. The ecosystem outcomes discovery produced are kept.
+    pub(crate) fn installed_refusal_outcome(
+        &self,
+        limits: crate::analyzer::semantic_model::SemanticModelRuntimeLimits,
+        refusal: DependencyActivationRefusal,
+    ) -> InstalledDependencyPackActivationOutcome {
+        InstalledDependencyPackActivationOutcome {
+            outcome: DependencyPackActivationOutcome {
+                ecosystems: refusal.ecosystems,
+                runtime: Some(self.complete_selection_error(limits, refusal.error)),
+                diagnostic_refresh_required: false,
+            },
+            pending: vec![],
+            discovery_handoff: None,
+        }
     }
 
     pub(crate) fn activate_installed_dependency_packs_with_inputs_in_publication(
@@ -5414,16 +5462,16 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
         context: DependencyPackWorkspaceContext<'_>,
         inputs: Option<&ActivationInputs>,
         kind: DependencyPackPublicationKind,
-    ) -> InstalledDependencyPackActivationOutcome {
+    ) -> Result<InstalledDependencyPackActivationOutcome, DependencyActivationRefusal> {
         if context.cancellation.is_cancelled() {
             let outcome =
                 DependencyPackActivationOutcome::cancelled(ecosystems, context.activation.limits);
             self.complete_outcome(&outcome);
-            return InstalledDependencyPackActivationOutcome {
+            return Ok(InstalledDependencyPackActivationOutcome {
                 outcome,
                 pending: vec![],
                 discovery_handoff: None,
-            };
+            });
         }
         self.begin_selection();
         if let Err(error) = self.ensure_pipeline_source(
@@ -5434,6 +5482,15 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
             context.persistence,
             Some((config, ecosystems, context.limits, kind)),
         ) {
+            if matches!(
+                error,
+                crate::analyzer::semantic_model::CatalogError::ConcurrentCatalogChange
+            ) {
+                return Err(DependencyActivationRefusal {
+                    ecosystems: not_attempted_dependency_ecosystems(ecosystems),
+                    error,
+                });
+            }
             let refused = matches!(
                 &error,
                 crate::analyzer::semantic_model::CatalogError::ActivationBindingConflict { .. }
@@ -5468,11 +5525,11 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
                     ),
                 );
             }
-            return InstalledDependencyPackActivationOutcome {
+            return Ok(InstalledDependencyPackActivationOutcome {
                 outcome,
                 pending: vec![],
                 discovery_handoff: None,
-            };
+            });
         }
         let owner_cancellation = self
             .owner
@@ -5506,17 +5563,13 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
         ) {
             Ok(outcome) => outcome,
             Err(refusal) => {
-                return InstalledDependencyPackActivationOutcome {
-                    outcome: DependencyPackActivationOutcome {
-                        ecosystems: refusal.ecosystems,
-                        runtime: Some(
-                            self.complete_selection_error(context.activation.limits, refusal.error),
-                        ),
-                        diagnostic_refresh_required: false,
-                    },
-                    pending: vec![],
-                    discovery_handoff: None,
-                };
+                if matches!(
+                    refusal.error,
+                    crate::analyzer::semantic_model::CatalogError::ConcurrentCatalogChange
+                ) {
+                    return Err(refusal);
+                }
+                return Ok(self.installed_refusal_outcome(context.activation.limits, refusal));
             }
         };
         use crate::analyzer::semantic_model::{
@@ -5543,6 +5596,14 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
                 &mut outcome.outcome,
             ) {
                 Ok(committed) => committed,
+                Err(
+                    error @ crate::analyzer::semantic_model::CatalogError::ConcurrentCatalogChange,
+                ) => {
+                    return Err(DependencyActivationRefusal {
+                        ecosystems: outcome.outcome.ecosystems,
+                        error,
+                    });
+                }
                 Err(error) => {
                     outcome.outcome.runtime =
                         Some(self.complete_selection_error(context.activation.limits, error));
@@ -5593,7 +5654,7 @@ impl<'owner> SemanticModelActivationTransaction<'owner> {
                 outcome.discovery_handoff = None;
             }
         }
-        outcome
+        Ok(outcome)
     }
 }
 
@@ -9223,12 +9284,11 @@ impl WorkspaceAnalyzer {
             // with no request behind it carries a token that is never
             // cancelled and so waits as long as it takes.
             Some(
-                brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire_cancellable(
+                brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire_cancellable_typed(
                     db_path,
                     &format!("building the analyzer for {}", project.root().display()),
                     &store_context.cancellation,
-                )
-                .map_err(StoreError::new)?,
+                )?,
             )
         } else {
             profiling::note("workspace.store=ephemeral");
@@ -13742,7 +13802,11 @@ mod pinned_view_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22519: resolution backfill probed Git twice after a pinned miss"
+    )]
     fn pinned_source_len_and_stale_live_read_fail_closed() {
+        use crate::analyzer::resolution_backfill::ResolutionBackfillProvider;
         use brokk_bifrost_store_api::liveness::{LivePathEntry, LivePathMap};
         let _rules = pinned_view_fixture::install();
         let temp = tempfile::tempdir().unwrap();
@@ -13811,6 +13875,16 @@ mod pinned_view_tests {
             .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
             .unwrap();
         reads.lock().unwrap().clear();
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby");
+        let before = unknown.pinned_git_probes_for_test();
+        assert!(
+            unknown
+                .prepare_resolution(&file, &key, source.len(), &crate::CancellationToken::new())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unknown.pinned_git_probes_for_test() - before, 1);
+
         let before = unknown.pinned_git_probes_for_test();
         assert!(matches!(
             unknown
@@ -14330,6 +14404,7 @@ mod pinned_view_tests {
     #[test]
     fn pinned_resolve_probes_git_once() {
         use super::super::tree_sitter_analyzer::PinnedResolve;
+        use crate::analyzer::resolution_backfill::ResolutionBackfillProvider;
         use brokk_bifrost_store_api::liveness::{LivePathEntry, LivePathMap};
         let _rules = pinned_view_fixture::install();
         let temp = tempfile::tempdir().unwrap();
@@ -14372,6 +14447,20 @@ mod pinned_view_tests {
         cold.indexed_live_snapshot = map.snapshot();
         cold.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
             .unwrap();
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "ruby");
+        let before = cold.pinned_git_probes_for_test();
+        assert!(
+            cold.prepare_resolution(
+                &file,
+                &key,
+                source.len() - 1,
+                &crate::CancellationToken::new()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(cold.pinned_git_probes_for_test() - before, 1);
+
         let before = cold.pinned_git_probes_for_test();
         assert!(matches!(
             cold.pinned_source_bytes()

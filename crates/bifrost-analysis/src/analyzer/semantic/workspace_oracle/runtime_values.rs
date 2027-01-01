@@ -357,6 +357,7 @@ impl WorkspaceSemanticOracle<'_> {
     }
 }
 
+use brokk_bifrost_core::analyzer::project_reads::project_read_memo_replay_blocked;
 use brokk_bifrost_core::budgeted_value_cache::BudgetedValueAcquisition;
 use brokk_bifrost_core::retention_budget::{Accounted, SelfCharged, SharedAllocation};
 impl WorkspaceSemanticOracle<'_> {
@@ -529,9 +530,12 @@ impl WorkspaceSemanticOracle<'_> {
         self.runtime_write_footprints.read(
             &memo_attribution(self.workspace.analyzer()),
             |memo| {
-                let (acquisition, _) = memo.acquire(current, request.cancellation);
+                // The inventory cannot certify a suppressed or nested read. Even a
+                // warm answer must scan so its refusal reaches the authority.
+                let acquisition = (!project_read_memo_replay_blocked())
+                    .then(|| memo.acquire(current, request.cancellation).0);
                 let permit = match acquisition {
-                    BudgetedValueAcquisition::Cached { value } => {
+                    Some(BudgetedValueAcquisition::Cached { value }) => {
                         let work = SemanticWork {
                             nested_entries: 1,
                             ..SemanticWork::default()
@@ -539,8 +543,12 @@ impl WorkspaceSemanticOracle<'_> {
                         request.budget.charge_work(work);
                         return Ok((*value, work));
                     }
-                    BudgetedValueAcquisition::Leader { permit } => permit,
-                    BudgetedValueAcquisition::Cancelled | BudgetedValueAcquisition::Rejected => {
+                    Some(BudgetedValueAcquisition::Leader { permit }) => Some(permit),
+                    None if !request.cancellation.is_cancelled() => None,
+                    None
+                    | Some(
+                        BudgetedValueAcquisition::Cancelled | BudgetedValueAcquisition::Rejected,
+                    ) => {
                         return Ok((
                             WorkspaceRuntimeWriteFootprint::CoverageLimited,
                             SemanticWork::default(),
@@ -555,7 +563,10 @@ impl WorkspaceSemanticOracle<'_> {
                 receipt.replay(analyzer);
                 let (footprint, work) = result?;
                 // A cached closed answer must not erase the original failure on a later hit.
-                if clean && footprint != WorkspaceRuntimeWriteFootprint::CoverageLimited {
+                if let Some(permit) = permit
+                    && clean
+                    && footprint != WorkspaceRuntimeWriteFootprint::CoverageLimited
+                {
                     permit.publish_complete(footprint);
                 }
                 Ok((footprint, work))
@@ -736,9 +747,14 @@ impl WorkspaceSemanticOracle<'_> {
             Ok(Ok(source)) => source,
         };
         self.workspace.analyzer().mark_runtime_cache_touched();
-        let (acquisition, _) = self.runtime_reads.acquire(procedure, request.cancellation);
+        // A complete result hit would also bypass the footprint inventory.
+        let acquisition = (!project_read_memo_replay_blocked()).then(|| {
+            self.runtime_reads
+                .acquire(procedure, request.cancellation)
+                .0
+        });
         let permit = match acquisition {
-            BudgetedValueAcquisition::Cached { value } => {
+            Some(BudgetedValueAcquisition::Cached { value }) => {
                 debug_assert!(
                     value.limitations.is_empty(),
                     "only complete runtime reads are cached"
@@ -764,14 +780,15 @@ impl WorkspaceSemanticOracle<'_> {
                     work,
                 });
             }
-            BudgetedValueAcquisition::Leader { permit } => permit,
-            BudgetedValueAcquisition::Cancelled => {
+            Some(BudgetedValueAcquisition::Leader { permit }) => Some(permit),
+            None if !request.cancellation.is_cancelled() => None,
+            None | Some(BudgetedValueAcquisition::Cancelled) => {
                 return Ok(SemanticOutcome::Cancelled {
                     partial: None,
                     work: SemanticWork::default(),
                 });
             }
-            BudgetedValueAcquisition::Rejected => {
+            Some(BudgetedValueAcquisition::Rejected) => {
                 return Ok(SemanticOutcome::Unknown {
                     partial: None,
                     work: SemanticWork::default(),
@@ -785,7 +802,8 @@ impl WorkspaceSemanticOracle<'_> {
         let clean = receipt.reusable_closed_component();
         receipt.replay(analyzer);
         let outcome = result?;
-        if let SemanticOutcome::Complete { value, .. } = &outcome
+        if let Some(permit) = permit
+            && let SemanticOutcome::Complete { value, .. } = &outcome
             && source_clean
             && clean
         {
@@ -1995,6 +2013,62 @@ mod runtime_root_write_footprint {
         assert_eq!(after, WorkspaceRuntimeWriteFootprint::RuntimeRootWrite);
         let verdict = verdict_without_field_slots(&base, &head, &reads.keys());
         assert!(verdict.changed().is_some(), "{verdict:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22587: a warm footprint lost the blocked inventory's unattributed read"
+    )]
+    fn blocked_replay_keeps_the_cold_footprint_receipt() {
+        use brokk_bifrost_core::analyzer::project_reads::without_project_reads;
+
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("app.js", "const marker = 0;")
+            .build();
+        let (_rules, workspace) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
+        let file = project.file("app.js");
+        let oracle = WorkspaceSemanticOracle::new(&workspace);
+        let cancel = crate::CancellationToken::default();
+        let query = || {
+            let mut budget = SemanticBudget::default();
+            capture_query_reads(workspace.analyzer(), || {
+                oracle
+                    .workspace_runtime_write_footprint(
+                        &file,
+                        &mut SemanticRequest::new(&mut budget, &cancel),
+                    )
+                    .unwrap()
+            })
+        };
+        let ((answer, cold_work), cold) = without_project_reads(query);
+        assert_eq!(answer, WorkspaceRuntimeWriteFootprint::Closed);
+        assert!(cold.unattributed_reads() > 0);
+        let ((_, fill_work), fill) = query();
+        assert_eq!(fill.unattributed_reads(), 0);
+        assert_eq!(fill.keys().len(), 1);
+        assert_eq!(fill_work, cold_work);
+        let ((_, hit_work), hit) = query();
+        assert_eq!(hit_work.nested_entries, 1);
+        assert_eq!(hit.keys(), fill.keys());
+        let ((warm_answer, warm_work), warm) = without_project_reads(query);
+        assert_eq!(warm_answer, answer);
+        assert_eq!(warm.keys(), fill.keys());
+        assert_eq!(
+            warm.unattributed_reads(),
+            cold.unattributed_reads(),
+            "blocked warm footprint recorded {:?}",
+            warm.keys()
+        );
+        assert_eq!(warm_work, cold_work);
+
+        let slot = brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot::default();
+        let getter = slot.inventory(workspace.analyzer().project());
+        let (nested, reads) = query();
+        drop(getter);
+        assert_eq!(nested, (answer, cold_work));
+        assert!(reads.unattributed_reads() > 0);
+        assert_eq!(query().0, (answer, hit_work));
     }
 
     #[test]

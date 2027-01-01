@@ -6,6 +6,11 @@ use brokk_bifrost_core::text_utils::compute_line_starts;
 use brokk_bifrost_test_macros::hardwon;
 use std::sync::Arc;
 
+use brokk_bifrost_analysis::analyzer::semantic::{ProcedureHandle, ValueId};
+use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+use brokk_bifrost_core::analyzer::model::ProjectFile;
+
 fn lower(source: &str) -> Vec<ProcedureSemanticsParts> {
     lower_files(&[("C.kt", source)], "C.kt")
 }
@@ -626,4 +631,367 @@ fun mixedLongIntInequality() {
     assert_constant_branch(procedure(&parts, "booleanEquality"), source, false, false);
     assert_unknown_branch(procedure(&parts, "mixedIntLongEquality"), source, true);
     assert_unknown_branch(procedure(&parts, "mixedLongIntInequality"), source, true);
+}
+
+#[test]
+#[hardwon("#22165: shadowed scalar names allowed primitive comparisons and offsets")]
+fn written_scalar_shadows() {
+    let int = "class Int { operator fun compareTo(o: Int): kotlin.Int = -1; operator fun plus(o: kotlin.Int): Int = this }";
+    for (prefix, ty, primitive) in [
+        (int, "Int", false),
+        ("import other.Int", "Int", false),
+        ("import other.Foo as Int", "Int", false),
+        (
+            "import kotlin.Int as Result\nclass kotlin { class Int { operator fun compareTo(o: Int): Result = -1; operator fun plus(o: Result): Int = this } }",
+            "kotlin.Int",
+            false,
+        ),
+        (
+            "class Long { operator fun compareTo(o: Long): kotlin.Int = -1; operator fun plus(o: kotlin.Int): Long = this }",
+            "Long",
+            false,
+        ),
+        (
+            "class Boolean { override fun equals(other: Any?): kotlin.Boolean = false }",
+            "Boolean",
+            false,
+        ),
+        // An aliased import hides its target from the default imports.
+        ("import kotlin.Int as Result", "Int", false),
+        // A plain import selects the built-in, unless the file rebinds `kotlin`.
+        ("import kotlin.Int", "Int", true),
+        ("import kotlin.Int\nclass kotlin", "Int", false),
+        ("import other.kotlin\nimport kotlin.Int", "Int", false),
+        ("import kotlin.Int\nimport other.Int", "Int", false),
+        // A type parameter binds only inside its own declaration.
+        ("fun <Int> identity(x: Int): Int = x", "Int", true),
+        ("class Box<Int>(val v: Int)", "Int", true),
+        // A local class binds only inside its own body.
+        (format!("fun other() {{ {int} }}").as_str(), "Int", true),
+        ("import other.Int as Result", "Int", true),
+        (int, "kotlin.Int", true),
+        ("", "Int", true),
+    ] {
+        let boolean = ty == "Boolean";
+        let op = if boolean { "==" } else { "<" };
+        let update = if boolean {
+            String::new()
+        } else {
+            format!("var y: {ty} = x; y += 1;")
+        };
+        let source = format!("{prefix}\nfun f(x: {ty}) {{ {update} if (x {op} x) return }}\n");
+        let parts = lower(&source);
+        let p = procedure(&parts, "f");
+        let [guard] = p.guard_facts.as_slice() else {
+            panic!("{source}")
+        };
+        assert!(guard.true_arm.is_some() && guard.false_arm.is_some());
+        if primitive {
+            assert_eq!(
+                guard.predicate,
+                GuardPredicate::ConstantBoolean { value: false }
+            );
+        } else {
+            assert!(
+                matches!(guard.predicate, GuardPredicate::Opaque { .. }),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            p.gaps
+                .iter()
+                .filter(|g| g.capability == SemanticCapability::Calls)
+                .count(),
+            if primitive {
+                0
+            } else if boolean {
+                1
+            } else {
+                2
+            },
+            "{source}"
+        );
+        assert_eq!(
+            p.points.iter().flat_map(|pt| &pt.events).any(|e| matches!(
+                e.effect,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::IntegerOffset { .. },
+                    ..
+                }
+            )),
+            primitive,
+            "{source}"
+        );
+    }
+}
+
+/// The scalar types the RQL seed path derives for the procedure `name`, using
+/// the free function that builds its own index.
+fn declared_scalars(
+    source: &str,
+    name: &str,
+) -> Vec<(
+    ValueId,
+    brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType,
+)> {
+    let project = crate::inline_project::InlineTestProject::with_language(Language::Kotlin)
+        .file("C.kt", source)
+        .build();
+    let file = project.file("C.kt");
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let handle = procedure_handle(&workspace, &file, name);
+    crate::analyzer::kotlin::kotlin_declared_scalar_types(&handle, &prepared_kotlin(source, &file))
+}
+
+fn procedure_handle(
+    workspace: &WorkspaceAnalyzer,
+    file: &ProjectFile,
+    name: &str,
+) -> ProcedureHandle {
+    let artifact = workspace
+        .materialize_program_semantics(
+            file,
+            &mut SemanticRequest::new(
+                &mut SemanticBudget::default(),
+                &CancellationToken::default(),
+            ),
+        )
+        .unwrap()
+        .available_value()
+        .cloned()
+        .unwrap();
+    let procedure = artifact
+        .procedures()
+        .iter()
+        .find(|p| p.locator().declaration().last_segment_name() == Some(name))
+        .unwrap_or_else(|| panic!("missing procedure {name}"));
+    artifact.procedure_handle(procedure.id()).unwrap()
+}
+
+fn prepared_kotlin(source: &str, file: &ProjectFile) -> PreparedSyntaxTree {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(!tree.root_node().has_error(), "{source}");
+    PreparedSyntaxTree::new(
+        PreparedSyntaxSource::Exact(Arc::from(source)),
+        tree,
+        compute_line_starts(source),
+        LanguageDialect::for_path(Language::Kotlin, file.rel_path()),
+        PreparedSourceOrigin::Disk,
+    )
+}
+
+#[test]
+#[hardwon("#22165: scalar conditions classified shadowed Int parameters as signed integers")]
+fn written_scalar_parameters() {
+    use brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType;
+    for (prefix, ty, primitive) in [
+        ("class Int", "Int", false),
+        ("import kotlin.Int as Result", "Int", false),
+        ("fun other() { class Int }", "Int", true),
+        ("import other.Int as Result", "Int", true),
+        ("class Int", "kotlin.Int", true),
+        ("import kotlin.Int", "Int", true),
+        ("import kotlin.Int\nclass kotlin", "Int", false),
+        ("fun <Int> identity(x: Int) = x", "Int", true),
+        (
+            "class Box<Int>(val v: Int) { fun m(x: Int) = x }",
+            "Int",
+            true,
+        ),
+    ] {
+        let source = format!("{prefix}\nfun f(x: {ty}) {{ if (x == x) return }}\n");
+        let types = declared_scalars(&source, "f");
+        if !primitive {
+            assert!(types.is_empty(), "{source}");
+        } else {
+            assert!(
+                matches!(types.as_slice(), [(_, DeclaredScalarType::Signed(32))]),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn written_scalar_type_parameter_binds_only_its_declaration() {
+    use brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType;
+    let source = r#"
+fun <Int> identity(x: Int): Int { if (x < x) return x; return x }
+class Box<Int>(val v: Int) { fun m(x: Int) { if (x < x) return } }
+fun f(x: Int) { if (x < x) return }
+"#;
+    let parts = lower(source);
+    for (name, primitive) in [("identity", false), ("m", false), ("f", true)] {
+        let [guard] = procedure(&parts, name).guard_facts.as_slice() else {
+            panic!("one guard in {name}")
+        };
+        if primitive {
+            assert_eq!(
+                guard.predicate,
+                GuardPredicate::ConstantBoolean { value: false },
+                "{name}"
+            );
+        } else {
+            assert!(
+                matches!(guard.predicate, GuardPredicate::Opaque { .. }),
+                "{name}"
+            );
+        }
+        let types = declared_scalars(source, name);
+        if primitive {
+            assert!(
+                matches!(types.as_slice(), [(_, DeclaredScalarType::Signed(32))]),
+                "{name}: {types:?}"
+            );
+        } else {
+            assert!(types.is_empty(), "{name}: {types:?}");
+        }
+    }
+}
+
+#[test]
+#[hardwon("#22165: shadowed scalar names allowed primitive comparisons and offsets")]
+fn written_scalar_local_class_binds_only_its_own_body() {
+    let source = r#"
+fun f(x: Int) { if (x < x) return }
+fun g(x: kotlin.Int) {
+    class Int { operator fun compareTo(o: Int): kotlin.Int = -1 }
+    val y: Int = Int()
+    if (y < y) return
+}
+"#;
+    let parts = lower(source);
+    let [outside] = procedure(&parts, "f").guard_facts.as_slice() else {
+        panic!("one guard in f")
+    };
+    assert_eq!(
+        outside.predicate,
+        GuardPredicate::ConstantBoolean { value: false }
+    );
+    let [inside] = procedure(&parts, "g").guard_facts.as_slice() else {
+        panic!("one guard in g")
+    };
+    assert!(matches!(inside.predicate, GuardPredicate::Opaque { .. }));
+}
+
+/// What the analyzer-level (cached) path derives for `f` from `source`.
+fn analyzer_scalars(
+    workspace: &WorkspaceAnalyzer,
+    file: &ProjectFile,
+    handle: &ProcedureHandle,
+    source: &str,
+) -> Vec<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType> {
+    workspace
+        .analyzer()
+        .file_declared_scalar_types(file, handle, &prepared_kotlin(source, file))
+        .expect("Kotlin answers declared scalar types")
+        .into_iter()
+        .map(|(_, scalar)| scalar)
+        .collect()
+}
+
+#[test]
+fn file_declared_scalar_types_follow_warm_edits() {
+    use brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType::Signed;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    let plain = "fun f(x: Int) { if (x < x) return }\n";
+    let shadowed = format!("class Int\n{plain}");
+    let project = crate::inline_project::InlineTestProject::with_language(Language::Kotlin)
+        .file("C.kt", plain)
+        .build();
+    let file = project.file("C.kt");
+    let mut workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut edited = false;
+    for (source, expected) in [
+        (plain, vec![Signed(32)]),
+        (shadowed.as_str(), vec![]),
+        (plain, vec![Signed(32)]),
+    ] {
+        if edited {
+            std::fs::write(file.abs_path(), source).unwrap();
+            workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        }
+        let handle = procedure_handle(&workspace, &file, "f");
+        let analyzer = resolve_analyzer::<crate::analyzer::KotlinAnalyzer>(workspace.analyzer())
+            .expect("Kotlin delegate");
+        let key = (file.clone(), prepared_kotlin(source, &file).source_sha256());
+        assert!(
+            analyzer.type_names_by_file.get(&key).is_none(),
+            "a new generation starts with an empty index cache"
+        );
+        assert_eq!(
+            analyzer_scalars(&workspace, &file, &handle, source),
+            expected
+        );
+        assert_eq!(
+            analyzer_scalars(&workspace, &file, &handle, source),
+            expected
+        );
+        let entry = analyzer
+            .type_names_by_file
+            .get(&key)
+            .expect("the first call retains the file's index");
+        assert!(
+            brokk_bifrost_core::retention_budget::SelfCharged::allocation_charge(&*entry).bytes()
+                >= crate::analyzer::kotlin::semantic::TypeNames::retained_bytes(&entry) as u64
+        );
+        edited = true;
+    }
+}
+
+#[test]
+fn file_declared_scalar_types_key_the_index_by_source_bytes() {
+    use brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType::Signed;
+    // Two prepared trees with equal length and different bytes on one analyzer.
+    let other = "class Ixt\nfun f(x: Int) { if (x < x) return }\n";
+    let shadowed = "class Int\nfun f(x: Int) { if (x < x) return }\n";
+    let project = crate::inline_project::InlineTestProject::with_language(Language::Kotlin)
+        .file("C.kt", other)
+        .build();
+    let file = project.file("C.kt");
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let handle = procedure_handle(&workspace, &file, "f");
+    for (source, expected) in [
+        (other, vec![Signed(32)]),
+        (shadowed, vec![]),
+        (other, vec![Signed(32)]),
+    ] {
+        assert_eq!(
+            analyzer_scalars(&workspace, &file, &handle, source),
+            expected
+        );
+    }
+}
+
+#[test]
+fn written_scalar_member_and_property_type_names_veto_the_whole_file() {
+    let member = "class Int { operator fun compareTo(o: Int): kotlin.Int = -1 }";
+    for source in [
+        // A property's getter can be a sibling of the property node, so its
+        // type parameter cannot be bounded by the property's range.
+        "val <Int> List<Int>.head: Int\n    get() { val y: Int = this[0]; if (y < y) return y; return y }\nfun f(x: Int) { if (x < x) return }\n".to_string(),
+        // A nested type is visible in subclasses, not only in its owner.
+        format!("open class Container {{ {member} }}\nclass Sub : Container() {{ fun f(x: Int) {{ if (x < x) return }} }}\n"),
+        // `import Owner.*` makes a nested type visible at the top level.
+        format!("package p\nimport p.Container.*\nopen class Container {{ {member} }}\nfun f(x: Int) {{ if (x < x) return }}\n"),
+    ] {
+        let parts = lower(&source);
+        let guards = parts
+            .iter()
+            .flat_map(|part| &part.guard_facts)
+            .collect::<Vec<_>>();
+        assert!(!guards.is_empty(), "{source}");
+        assert!(
+            guards
+                .iter()
+                .all(|guard| matches!(guard.predicate, GuardPredicate::Opaque { .. })),
+            "{source}: {guards:?}"
+        );
+        assert_eq!(procedure(&parts, "f").guard_facts.len(), 1, "{source}");
+        assert!(declared_scalars(&source, "f").is_empty(), "{source}");
+    }
 }

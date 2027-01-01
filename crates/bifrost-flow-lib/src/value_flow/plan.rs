@@ -18731,6 +18731,8 @@ struct CallerOriginIndex<'snapshot> {
         HashMap<brokk_bifrost_analysis::analyzer::semantic::ValueId, Vec<Option<AccessPathRoot>>>,
     /// Resume values of directly awaited calls (#18156).
     await_results: HashSet<brokk_bifrost_analysis::analyzer::semantic::ValueId>,
+    /// Call-defined exceptional values, distinct from local throws.
+    thrown_results: HashSet<brokk_bifrost_analysis::analyzer::semantic::ValueId>,
     members: CallerMemberIndex<'snapshot>,
 }
 
@@ -18809,6 +18811,11 @@ impl<'snapshot> CallerOriginIndexes<'snapshot> {
                 member_owners,
                 addressed_places,
                 await_results,
+                thrown_results: semantics
+                    .call_sites()
+                    .iter()
+                    .filter_map(|call| call.thrown)
+                    .collect(),
                 members: CallerMemberIndex::new(snapshot),
             });
             self.entries.len() - 1
@@ -19100,6 +19107,20 @@ fn append_projected_location_rules<'snapshot>(
         }
     };
     for origin in origins.origins {
+        // Exceptional returns carry the thrown value but do not project
+        // its members back into this caller. A second call that observes
+        // such a member lacks a complete source for its input (#2276).
+        if kind == CallFlowRuleKind::Call
+            && let AccessPathRoot::Value(value) = origin.location.path().root()
+            && let Some(snapshot) = caller_snapshot
+            && value.procedure() == snapshot.procedure()
+            && caller_origins
+                .for_snapshot(snapshot)
+                .thrown_results
+                .contains(&value.id())
+        {
+            complete = false;
+        }
         for formal_location in callee_locations {
             let (location, truncated) = match substitute_call_location(
                 &origin.location,

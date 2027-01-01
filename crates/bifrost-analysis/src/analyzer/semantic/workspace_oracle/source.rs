@@ -69,7 +69,7 @@ fn bounded_source_call_candidates<'a>(
 /// call initializes the exact-source parse session; skipped rows perform no
 /// low-level work and cannot desynchronize later rows. That first demand also
 /// freezes the caller source for the rest of this query-scoped file window;
-/// later demands deliberately reuse it even if a live editor overlay changes.
+/// later demands deliberately reuse it even if the underlying live source changes.
 /// Reuse is valid only inside one logical [`crate::analyzer::semantic::SemanticBudget`]
 /// scope, so a fresh independent request cannot inherit work paid elsewhere.
 #[doc(hidden)]

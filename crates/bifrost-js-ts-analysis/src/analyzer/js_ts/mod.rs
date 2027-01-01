@@ -18,6 +18,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod external;
 pub(crate) mod providers;
 mod workspace_facts;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 use brokk_bifrost_core::analyzer::project::Project;
 // Workspace capture uses compiled-in 32 MiB lockfile and 4 MiB config bounds,
 // independent of the runtime dependency discovery max_lockfile_bytes setting.
@@ -1829,7 +1830,7 @@ impl LanguageEdgePass for JsTsEdgePass {
         let edges = build_jsts_scoped_usage_edges(
             ctx.analyzer,
             scope.token(),
-            ctx.scoped_nodes,
+            EdgeNodeDomain::Graph(ctx.scoped_nodes),
             ctx.keep_file,
         );
         if scope.captured_read_incompleteness_count() != 0 {
@@ -1890,7 +1891,12 @@ impl DeadCodeBulkProof for JsTsDeadCodeBulk {
             .collect();
         nodes.extend(candidates.iter().map(UsageNodeKey::from_unit));
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
-        let edges = build_jsts_scoped_usage_edges(analyzer, scope.token(), &nodes, |_| true);
+        let edges = build_jsts_scoped_usage_edges(
+            analyzer,
+            scope.token(),
+            EdgeNodeDomain::Closed(&nodes),
+            |_| true,
+        );
         if scope.captured_read_incompleteness_count() != 0 {
             return None;
         }

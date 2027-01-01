@@ -27,7 +27,12 @@ macro_rules! codes {
         fn class_of(code: &str) -> Option<CodeClass> {
             match code {
                 $($code => Some($name.class),)+
-                _ => None,
+                _ => {
+                    // measure and release keep the fail-closed SemanticEvidenceUnavailable
+                    // fallback in classify and refuse class receipt reuse.
+                    debug_assert!(false, "unregistered JVM producer diagnostic: {code}");
+                    None
+                }
             }
         }
     };
@@ -91,6 +96,94 @@ codes! {
     JDK_JMODS_INVALID = "jdk.jmods.invalid" => Fallback,
     ARTIFACT_KIND = "artifact.kind" => Fallback,
     ARTIFACT_ROLE = "artifact.role" => Fallback,
+
+    // ZIP decoding uses exact in-memory bytes. JMODs can reopen captured files,
+    // so only structural JMOD failures with known inputs belong here.
+    JAVA_ARCHIVE_ENTRY_PATH = "java.archive.entry_path" => Gap,
+    JDK_ARCHIVE_DIRECTORY_ENTRIES = "jdk.archive.directory_entries" => Gap,
+    JDK_ARCHIVE_ENTRY = "jdk.archive.entry" => Gap,
+    JDK_ARCHIVE_ENTRY_NAME = "jdk.archive.entry_name" => Gap,
+    JDK_ARCHIVE_ENTRY_READ = "jdk.archive.entry_read" => Gap,
+    JDK_ARCHIVE_INVALID = "jdk.archive.invalid" => Gap,
+    JDK_ARCHIVE_PATH = "jdk.archive.path" => Gap,
+    JDK_JMOD_CLASS_IDENTITY = "jdk.jmod.class_identity" => Gap,
+    JDK_JMOD_CONFLICTING_MEMBER = "jdk.jmod.conflicting_member" => Gap,
+    JDK_JMOD_CONFLICTING_TYPE = "jdk.jmod.conflicting_type" => Gap,
+    JDK_JMOD_DUPLICATE_CLASS = "jdk.jmod.duplicate_class" => Gap,
+    JDK_JMOD_DUPLICATE_DESCRIPTOR = "jdk.jmod.duplicate_descriptor" => Gap,
+    JDK_JMOD_DUPLICATE_IDENTITY = "jdk.jmod.duplicate_identity" => Gap,
+    JDK_JMOD_DUPLICATE_MEMBER = "jdk.jmod.duplicate_member" => Gap,
+    JDK_JMOD_ENTRY_NAME = "jdk.jmod.entry_name" => Gap,
+    JDK_JMOD_INVALID_HIERARCHY = "jdk.jmod.invalid_hierarchy" => Gap,
+    JDK_JMOD_LOCAL_OR_ANONYMOUS = "jdk.jmod.local_or_anonymous" => Gap,
+    JDK_JMOD_PATH = "jdk.jmod.path" => Gap,
+    JDK_LAYOUT_AMBIGUOUS = "jdk.layout.ambiguous" => Gap,
+    JDK_LAYOUT_FLAT = "jdk.layout.flat" => Gap,
+    JDK_LAYOUT_MODULE_PREFIXED = "jdk.layout.module_prefixed" => Gap,
+    JDK_MODULE_INFO_BYTES = "jdk.module_info.bytes" => Gap,
+    JDK_MODULE_INFO_DUPLICATE = "jdk.module_info.duplicate" => Gap,
+    JDK_MODULE_INFO_PARSE = "jdk.module_info.parse" => Gap,
+    JDK_MODULE_INFO_READ = "jdk.module_info.read" => Gap,
+    JDK_SOURCE_CYCLE_AFFECTED = "jdk.source.cycle_affected" => Gap,
+    JDK_SOURCE_ENCODING = "jdk.source.encoding" => Gap,
+    JDK_SOURCE_GRAPH_OPEN = "jdk.source.graph_open" => Gap,
+    JDK_SOURCE_PARSE = "jdk.source.parse" => Gap,
+    JDK_SOURCE_PROTECTED_PROOF_INCONSISTENT = "jdk.source.protected_proof_inconsistent" => Gap,
+    KOTLIN_ARCHIVE_ENTRY = "kotlin.archive.entry" => Gap,
+    KOTLIN_ARCHIVE_ENTRY_NAME = "kotlin.archive.entry_name" => Gap,
+    KOTLIN_ARCHIVE_ENTRY_READ = "kotlin.archive.entry_read" => Gap,
+    KOTLIN_ARCHIVE_INVALID = "kotlin.archive.invalid" => Gap,
+    KOTLIN_SOURCE_CONTEXT_FUNCTION_TYPE = "kotlin.source.context_function_type" => Gap,
+    KOTLIN_SOURCE_ENCODING = "kotlin.source.encoding" => Gap,
+    KOTLIN_SOURCE_NAME_LIMIT = "kotlin.source.name_limit" => Gap,
+    KOTLIN_SOURCE_PARSE = "kotlin.source.parse" => Gap,
+    LIMIT_SOURCE_DECLARATION_INDEX = "limit.source_declaration_index" => Gap,
+    LIMIT_SOURCE_HIERARCHY_HEADERS = "limit.source_hierarchy_headers" => Gap,
+
+    // Acquisition, unkeyed limits and ambiguous failures must prevent replay.
+    ARTIFACT_CANONICALIZE = "artifact.canonicalize" => Provider,
+    ARTIFACT_CAPTURE = "artifact.capture" => Provider,
+    ARTIFACT_CHANGED = "artifact.changed" => Provider,
+    ARTIFACT_METADATA = "artifact.metadata" => Provider,
+    ARTIFACT_NOT_FILE = "artifact.not_file" => Provider,
+    ARTIFACT_OPEN = "artifact.open" => Provider,
+    ARTIFACT_PATH_ENCODING = "artifact.path_encoding" => Provider,
+    ARTIFACT_PATH_ESCAPE = "artifact.path_escape" => Provider,
+    ARTIFACT_READ = "artifact.read" => Provider,
+    ARTIFACT_SOURCE_FILE = "artifact.source_file" => Provider,
+    ARTIFACT_SOURCE_PATH = "artifact.source_path" => Provider,
+    ARTIFACT_SOURCE_SET_DUPLICATE = "artifact.source_set_duplicate" => Provider,
+    ARTIFACT_SOURCE_SET_EMPTY = "artifact.source_set_empty" => Provider,
+    ARTIFACT_SOURCE_SET_REQUIRED = "artifact.source_set_required" => Provider,
+    ARTIFACT_SOURCE_SET_ROOT = "artifact.source_set_root" => Provider,
+    ARTIFACT_SYMLINK = "artifact.symlink" => Provider,
+    DISCOVERY_CANCELLED = "discovery.cancelled" => Provider,
+    DISCOVERY_GENERATION_LISTING_UNAVAILABLE = "discovery.generation_listing_unavailable" => Provider,
+    JAVA_CLASS_UNRESOLVED_TYPE_PARAMETER = "java.class.unresolved_type_parameter" => Provider,
+    JDK_ACTIVATION_MISSING = "jdk.activation.missing" => Provider,
+    JDK_ARCHIVE_NO_EXTERNAL_DECLARATIONS = "jdk.archive.no_external_declarations" => Provider,
+    JDK_JMOD_DIRECTORY_INCOMPLETE = "jdk.jmod.directory_incomplete" => Provider,
+    JDK_JMOD_ENCLOSING_SCOPE_WITHHELD = "jdk.jmod.enclosing_scope_withheld" => Provider,
+    JDK_JMOD_ENCLOSING_UNKNOWN = "jdk.jmod.enclosing_unknown" => Provider,
+    JDK_JMOD_ENTRY = "jdk.jmod.entry" => Provider,
+    JDK_JMOD_ENTRY_READ = "jdk.jmod.entry_read" => Provider,
+    JDK_JMOD_INVALID = "jdk.jmod.invalid" => Provider,
+    JDK_JMOD_MODULE_INFO = "jdk.jmod.module_info" => Provider,
+    JDK_JMOD_NO_EXTERNAL_DECLARATIONS = "jdk.jmod.no_external_declarations" => Provider,
+    JDK_JMOD_OPEN = "jdk.jmod.open" => Provider,
+    JDK_LAYOUT_MODULE_MARKER = "jdk.layout.module_marker" => Provider,
+    KOTLIN_ARCHIVE_NO_EXTERNAL_DECLARATIONS = "kotlin.archive.no_external_declarations" => Provider,
+    LIMIT_ARCHIVE_BYTES = "limit.archive_bytes" => Provider,
+    LIMIT_ARTIFACT_BYTES = "limit.artifact_bytes" => Provider,
+    LIMIT_SIGNATURE_DEPTH = "limit.signature_depth" => Provider,
+    LIMIT_SOURCE_FILES = "limit.source_files" => Provider,
+    LIMIT_SOURCE_PATH_DEPTH = "limit.source_path_depth" => Provider,
+    LIMIT_TOTAL_ARTIFACT_BYTES = "limit.total_artifact_bytes" => Provider,
+    SCALA_COLLECTION_FLOW_UNPROVEN = "scala.collection_flow.unproven" => Provider,
+
+    // Preserve the shared artifact mappings.
+    ARTIFACT_COUNT = "artifact.count" => Fallback,
+    ARTIFACT_CANCELLED = "artifact.cancelled" => Fallback,
 }
 
 pub(crate) fn reusable_class_diagnostic(diagnostic: &ProducerDiagnostic) -> bool {
@@ -137,6 +230,226 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
     use brokk_bifrost_analysis::analyzer::semantic_model::ProducerDiagnosticSeverity;
+
+    fn diagnostic(code: &str) -> ProducerDiagnostic {
+        ProducerDiagnostic {
+            severity: ProducerDiagnosticSeverity::Warning,
+            code: code.into(),
+            location: None,
+            source_entry: None,
+            declaration: None,
+            message: "incomplete evidence".into(),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21399: unregistered JVM diagnostics silently disabled index reuse"
+    )]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "unregistered JVM producer diagnostic")
+    )]
+    fn unknown_producer_code_fails_closed() {
+        assert!(matches!(
+            classify(&diagnostic("unknown.producer")),
+            QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21399: unclassified JVM producer warnings silently prevented memo retention"
+    )]
+    fn emitted_producer_codes_have_explicit_classes() {
+        // Exercise raw spellings independently of the registry constants.
+        for code in [
+            "java.archive.entry",
+            "java.archive.entry_name",
+            "java.archive.entry_path",
+            "java.archive.entry_read",
+            "java.class.unsupported_field_signature",
+            "java.class.unsupported_method_name",
+            "java.class.unsupported_method_signature",
+            "java.class.unsupported_signature",
+            "java.source.auxiliary_diagnostics",
+            "java.source.encoding",
+            "java.source.index_incomplete",
+            "java.source.parse",
+            "java.source.unsupported_field_type",
+            "java.source.unsupported_hierarchy_type",
+            "java.source.unsupported_parameter_type",
+            "java.source.unsupported_return_type",
+            "jdk.archive.directory_entries",
+            "jdk.archive.entry",
+            "jdk.archive.entry_name",
+            "jdk.archive.entry_read",
+            "jdk.archive.invalid",
+            "jdk.archive.path",
+            "jdk.jmod.class_identity",
+            "jdk.jmod.conflicting_member",
+            "jdk.jmod.conflicting_type",
+            "jdk.jmod.duplicate_class",
+            "jdk.jmod.duplicate_descriptor",
+            "jdk.jmod.duplicate_identity",
+            "jdk.jmod.duplicate_member",
+            "jdk.jmod.entry_name",
+            "jdk.jmod.invalid_hierarchy",
+            "jdk.jmod.local_or_anonymous",
+            "jdk.jmod.path",
+            "jdk.layout.ambiguous",
+            "jdk.layout.flat",
+            "jdk.layout.module_prefixed",
+            "jdk.module_info.bytes",
+            "jdk.module_info.duplicate",
+            "jdk.module_info.parse",
+            "jdk.module_info.read",
+            "jdk.source.cycle_affected",
+            "jdk.source.encoding",
+            "jdk.source.graph_open",
+            "jdk.source.parse",
+            "jdk.source.protected_proof_inconsistent",
+            "jvm.manifest.partial",
+            "jvm.sbt.scala_version_conflict",
+            "jvm.scala_sources_unavailable",
+            "kotlin.archive.entry",
+            "kotlin.archive.entry_name",
+            "kotlin.archive.entry_read",
+            "kotlin.archive.invalid",
+            "kotlin.source.context_function_type",
+            "kotlin.source.encoding",
+            "kotlin.source.name_limit",
+            "kotlin.source.parse",
+            "limit.archive_directory",
+            "limit.archive_entries",
+            "limit.jmod_enclosing_ancestry",
+            "limit.locator_path",
+            "limit.source_declaration_index",
+            "limit.source_hierarchy_headers",
+            "scala.archive.entry",
+            "scala.archive.entry_name",
+            "scala.archive.entry_read",
+            "scala.signature.repeated_parameter_list",
+            "scala.source.encoding",
+            "scala.source.parse",
+        ] {
+            let diagnostic = diagnostic(code);
+            assert!(
+                matches!(
+                    classify(&diagnostic),
+                    QueryReadIncomplete::SemanticEvidenceGap(_)
+                ),
+                "{code}"
+            );
+            assert!(reusable_class_diagnostic(&diagnostic), "{code}");
+        }
+        for code in [
+            "artifact.canonicalize",
+            "artifact.capture",
+            "artifact.changed",
+            "artifact.metadata",
+            "artifact.not_file",
+            "artifact.open",
+            "artifact.path_encoding",
+            "artifact.path_escape",
+            "artifact.read",
+            "artifact.source_file",
+            "artifact.source_path",
+            "artifact.source_set_duplicate",
+            "artifact.source_set_empty",
+            "artifact.source_set_required",
+            "artifact.source_set_root",
+            "artifact.symlink",
+            "discovery.cancelled",
+            "discovery.generation_listing_unavailable",
+            "java.class.unresolved_type_parameter",
+            "java.source.diagnostics_suppressed",
+            "java.source.index_unavailable",
+            "jdk.activation.missing",
+            "jdk.archive.no_external_declarations",
+            "jdk.home.invalid",
+            "jdk.jmod.directory_incomplete",
+            "jdk.jmod.enclosing_scope_withheld",
+            "jdk.jmod.enclosing_unknown",
+            "jdk.jmod.entry",
+            "jdk.jmod.entry_read",
+            "jdk.jmod.invalid",
+            "jdk.jmod.module_info",
+            "jdk.jmod.no_external_declarations",
+            "jdk.jmod.open",
+            "jdk.jmods.invalid",
+            "jdk.layout.module_marker",
+            "jvm.dependency_unavailable",
+            "jvm.discovery.suppressed",
+            "jvm.index.unread_entries",
+            "kotlin.archive.no_external_declarations",
+            "kotlin.classification_incomplete",
+            "limit.archive_bytes",
+            "limit.artifact_bytes",
+            "limit.dependencies",
+            "limit.records",
+            "limit.signature_depth",
+            "limit.source_files",
+            "limit.source_path_depth",
+            "limit.total_artifact_bytes",
+            "scala.collection_flow.unproven",
+        ] {
+            let diagnostic = diagnostic(code);
+            assert!(
+                matches!(
+                    classify(&diagnostic),
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+                ),
+                "{code}"
+            );
+            assert!(!reusable_class_diagnostic(&diagnostic), "{code}");
+        }
+        for code in [
+            "java.archive.invalid",
+            "java.archive.no_external_declarations",
+            "java.class.invalid",
+            "java.class.multi_release_unselected",
+            "java.class.unknown_constant_tag",
+            "java.source_binary_conflict",
+            "jdk.home.unavailable",
+            "jdk.jmod.module_name_mismatch",
+            "jvm.dependency_unresolved",
+            "jvm.index.capped_entries",
+            "jvm.inventory.sealed",
+            "kotlin.classification_capped",
+            "kotlin.classification_malformed",
+            "limit.artifact_members",
+            "scala.archive.invalid",
+            "scala.archive.no_external_declarations",
+        ] {
+            let diagnostic = diagnostic(code);
+            assert!(
+                matches!(
+                    classify(&diagnostic),
+                    QueryReadIncomplete::ArtifactUnavailable(_)
+                ),
+                "{code}"
+            );
+            assert!(reusable_class_diagnostic(&diagnostic), "{code}");
+        }
+        assert!(matches!(
+            classify(&diagnostic("jvm.index.runtime_budget")),
+            QueryReadIncomplete::ProofStopped { .. }
+        ));
+        for code in ["artifact.kind", "artifact.role", "artifact.count"] {
+            assert!(
+                matches!(
+                    classify(&diagnostic(code)),
+                    QueryReadIncomplete::ArtifactUnavailable(_)
+                ),
+                "{code}"
+            );
+        }
+        assert!(matches!(
+            classify(&diagnostic("artifact.cancelled")),
+            QueryReadIncomplete::Cancelled
+        ));
+    }
 
     #[test]
     fn record_cap_cannot_authorize_class_receipt() {

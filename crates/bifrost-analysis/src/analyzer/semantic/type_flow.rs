@@ -404,6 +404,118 @@ pub enum OpenReturnSubjects {
     Cancelled,
 }
 
+/// One occurrence of a binding read. A temporary can be reused in
+/// several lowerings of the same source expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedResultRead {
+    /// Program point containing the identity flow.
+    pub point: ProgramPointId,
+    /// Index of the flow in the point's ordered events.
+    pub event: usize,
+    /// Local binding read here.
+    pub binding: ValueId,
+}
+
+impl SavedResultRead {
+    /// Return a lexical read and its destination temporary.
+    pub fn at(
+        semantics: &super::ProcedureSemantics,
+        point: ProgramPointId,
+        event: usize,
+    ) -> Option<(Self, ValueId)> {
+        use super::ValueFlowKind;
+        let super::SemanticEffect::ValueFlow {
+            kind:
+                ValueFlowKind::Local
+                | ValueFlowKind::AddressOf
+                | ValueFlowKind::Parameter
+                | ValueFlowKind::Receiver,
+            source,
+            target,
+        } = semantics.point(point).expect("read point exists").events[event].effect
+        else {
+            return None;
+        };
+        (semantics
+            .value(source)
+            .expect("flow source exists")
+            .kind
+            .is_binding()
+            && !semantics
+                .value(target)
+                .expect("flow target exists")
+                .kind
+                .is_binding())
+        .then_some((
+            Self {
+                point,
+                event,
+                binding: source,
+            },
+            target,
+        ))
+    }
+}
+
+/// One value a call was handed, with the point where that call returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallActual {
+    pub value: ValueId,
+    /// The call's normal continuation, when it has one.
+    pub continuation: Option<ProgramPointId>,
+}
+
+/// The values one decision's tested expression hands to calls.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GuardCallActuals {
+    /// Values handed to the calls nested in the tested expression, each
+    /// with its call's normal continuation. A spread whose contents the
+    /// adapter can list contributes those contents.
+    pub nested: Vec<CallActual>,
+    /// Direct arguments of the call the decision tests directly. Every
+    /// value `CallGuardOutcome::Unmodeled` names for this decision is listed
+    /// here; they all share the continuation that flows into the decision.
+    pub tested: Vec<CallActual>,
+    /// The contents the adapter lists for spreads in the directly tested
+    /// call, with the same continuation. They constrain bindings only when
+    /// the call is `CallGuardOutcome::Unmodeled`.
+    pub tested_spread: Vec<CallActual>,
+    /// The normal continuation of each call nested in the tested expression
+    /// that was handed values the adapter cannot list, such as the contents
+    /// of `*args`. Any binding may be among them.
+    pub nested_open: Vec<ProgramPointId>,
+    /// The continuation of the directly tested call when that call was
+    /// handed values the adapter cannot list. It constrains bindings only
+    /// when the call is `CallGuardOutcome::Unmodeled`.
+    pub tested_open: Option<ProgramPointId>,
+}
+
+/// Local reads that can consume a saved predicate result.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SavedResultSites {
+    /// Assignments that can save or forward a result.
+    pub rows: Vec<SavedResultRow>,
+    /// Bindings read by each decision. Missing extents may read any result.
+    pub guard_reads: Vec<Option<Vec<ValueId>>>,
+}
+
+/// Bindings assigned from a single expression.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SavedResultRow {
+    /// Local targets sharing this expression.
+    pub targets: Vec<ValueId>,
+    /// Values handed to ordinary calls in the expression.
+    pub actuals: Vec<ValueId>,
+    /// The normal continuation of each ordinary call in the expression that
+    /// was handed values the adapter cannot list. Any binding may be among
+    /// them.
+    pub open: Vec<ProgramPointId>,
+    /// Bindings read by the expression, including nested assignment targets.
+    pub reads: Vec<ValueId>,
+    /// No exact source identifies this assignment's input.
+    pub unlocated: bool,
+}
+
 /// Per-language facts the class-set engine cannot derive from the IR.
 /// Implementations are zero-sized and `'static`; every method receives the
 /// workspace it should consult. `class_hierarchy` describes the known
@@ -444,13 +556,15 @@ pub trait TypeFlowAdapter: Send + Sync {
     /// Complete runtime class set of a callable result with an explicit
     /// exact-return claim. These class facts are independent of value-flow
     /// transfers from call inputs.
+    /// Only `Ok(None)` permits constructor fallback. On `Err`, preserve the
+    /// refusal as an unknown result without retrying constructor resolution.
     fn exact_call_result_class(
         &self,
         _workspace: &WorkspaceAnalyzer,
         _procedure: &ProcedureHandle,
         _call: &SemanticCallSite,
-    ) -> Option<Box<[ClassIdentity]>> {
-        None
+    ) -> Result<Option<Box<[ClassIdentity]>>, UnknownReason> {
+        Ok(None)
     }
     /// Whether this exact call or access result reaches the receiver through
     /// the language's stable-local proof. A true result lets type flow ignore
@@ -858,6 +972,31 @@ pub trait TypeFlowAdapter: Send + Sync {
             .collect()
     }
 
+    /// The values each decision's tested expression hands to calls, indexed
+    /// by guard fact order. An empty outer vector means no constraints.
+    /// Binding refinement tracks every returned value, so an implementation
+    /// need not also list them as refinement subjects. Once `cancellation`
+    /// is cancelled the answer is `Err(Cancelled)`, never a partial table.
+    fn guard_condition_call_actuals(
+        &self,
+        _workspace: &WorkspaceAnalyzer,
+        _procedure: &ProcedureHandle,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Vec<GuardCallActuals>, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        Ok(Vec::new())
+    }
+
+    /// Nominate assignments and decisions that may consume predicate results.
+    /// The engine checks whether the argument survives to the decision.
+    fn saved_result_sites(
+        &self,
+        _workspace: &WorkspaceAnalyzer,
+        _procedure: &ProcedureHandle,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<SavedResultSites, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        Ok(SavedResultSites::default())
+    }
+
     /// Derive a guard from an exactly resolved predicate call.
     /// Implementations must validate the current body and callable binding.
     /// A resolved, modeled predicate reports `Narrowed` with the constrained
@@ -866,7 +1005,8 @@ pub trait TypeFlowAdapter: Send + Sync {
     /// developer's condition says something about the value that the engine
     /// cannot name, which is true on both arms. Anything else reports
     /// `NoConstraint`. These query-local facts become ordinary edge kills,
-    /// whose behavior is summary-keyed.
+    /// whose behavior is summary-keyed. Once `cancellation` is cancelled the
+    /// answer is `Err(Cancelled)`: a stopped lookup is not an unmodeled callee.
     fn call_guard_narrowing(
         &self,
         _workspace: &WorkspaceAnalyzer,
@@ -874,8 +1014,9 @@ pub trait TypeFlowAdapter: Send + Sync {
         _guard: &GuardFact,
         _atoms: &[&ClassIdentity],
         _member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
-    ) -> CallGuardOutcome {
-        CallGuardOutcome::NoConstraint
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<CallGuardOutcome, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
+        Ok(CallGuardOutcome::NoConstraint)
     }
 
     /// Direct actuals whose normal-return refinement is not established.

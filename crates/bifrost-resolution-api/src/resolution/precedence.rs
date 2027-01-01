@@ -128,6 +128,14 @@ pub trait PrecedenceRules: Sync {
         None
     }
 
+    /// Whether a route-less lexical root that the producer marks
+    /// `owner_continued` is a fall-through: consulted only when the lexical
+    /// lookup of the same reference binds nothing, so every lexical
+    /// candidate shadows it (Rust's implicit prelude).
+    fn root_fall_through_yields_to_lexical(&self) -> bool {
+        false
+    }
+
     fn root_import_tier(&self, _kind: ResolutionRootImportKind) -> PrecedenceTier {
         PrecedenceTier::WildcardImport
     }
@@ -273,6 +281,10 @@ impl PrecedenceRules for RustPrecedenceRules {
     /// Every namespace a Rust declaration can occupy, including `Macro`.
     fn scope_choice_namespaces(&self) -> Option<&'static [ResolutionNamespace]> {
         Some(&EFFECTIVE_NAMESPACES)
+    }
+
+    fn root_fall_through_yields_to_lexical(&self) -> bool {
+        true
     }
 
     fn root_import_steps(

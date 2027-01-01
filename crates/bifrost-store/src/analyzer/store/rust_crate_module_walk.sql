@@ -7,10 +7,12 @@
 -- `path_dir` is the directory of the source file that holds the declaration,
 -- which is what a `#[path = "..."]` attribute written at a file's top level is
 -- relative to. The two agree for a crate root and for a `mod.rs`, and differ
--- for every other file, which is why carrying only `module_dir` placed
+-- for ordinary module files, which is why carrying only `module_dir` placed
 -- `#[path]` declarations in `lib.rs` and lost the identical declaration in an
 -- ordinary module file. An inline `mod` sets both bases to its explicit
 -- `#[path]` relative to path_dir, or advances module_dir by its name.
+-- Like a mod.rs, include! resets module_dir and path_dir to the included
+-- file's own parent directory.
 --
 -- The request-local admitted table carries this crate's item-position macro
 -- decisions. A `mod
@@ -154,7 +156,8 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
   WHERE parent.blob_id IS NOT NULL AND parent.depth < 256 AND parent.cycle = 0
   UNION ALL
   SELECT parent.module_path, blobs.id, 0, files.rel_path, 'include',
-         parent.module_dir, parent.path_dir,
+         -- include! keeps the host module name but resets both search bases.
+         cr_parent(files.rel_path), cr_parent(files.rel_path),
          CASE WHEN parent.activation = 0 THEN 0
               WHEN parent.activation = -1 THEN
                 CASE WHEN ({include_item_activation}) = 0 THEN 0 ELSE -1 END

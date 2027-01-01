@@ -6139,16 +6139,7 @@ impl<'a> ScalarCallTargetSession<'a> {
             self.resolver = None;
             return (outcomes, None);
         }
-        let memo = ScalarDefinitionMemo {
-            lineage: 0,
-            reads: None,
-            language_state: context.language_state,
-            sources: context.sources,
-            trees: context.trees,
-            line_starts: context.line_starts,
-            enclosing_owner_chains: context.enclosing_owner_chains,
-        };
-        (outcomes, Some(memo))
+        (outcomes, Some(context.take_scalar_memo(file)))
     }
 }
 
@@ -6941,6 +6932,8 @@ pub struct DefinitionBatchContext<'a: 'token, 'token> {
     pub sources: HashMap<ProjectFile, Result<Arc<str>, String>>,
     trees: HashMap<(ProjectFile, Language), Option<Tree>>,
     primary_source_tree: Option<(ProjectFile, Tree)>,
+    // Keep the existing allocation charge alive while batch-local tree clones use it.
+    resident_prepared_syntax: Vec<Arc<crate::analyzer::tree_sitter_analyzer::PreparedSyntaxTree>>,
     #[doc(hidden)]
     pub line_starts: HashMap<ProjectFile, Arc<Vec<usize>>>,
     // Covers visibility construction as well as candidate lookup. Incomplete
@@ -6970,6 +6963,7 @@ impl<'a: 'token, 'token> DefinitionBatchContext<'a, 'token> {
             sources: HashMap::default(),
             trees: HashMap::default(),
             primary_source_tree: None,
+            resident_prepared_syntax: Vec::new(),
             line_starts: HashMap::default(),
             read_scope: AnalyzerQueryScope::new(analyzer),
             enclosing_owner_chains: HashMap::default(),
@@ -7035,23 +7029,55 @@ impl<'a: 'token, 'token> DefinitionBatchContext<'a, 'token> {
         self.trees
             .entry((file.clone(), language))
             .or_insert_with(|| {
-                language_support_for_hook(language, "definition_tree").and_then(|support| {
-                    support.definition_tree(
+                let support = language_support_for_hook(language, "definition_tree")?;
+                let primary = self
+                    .primary_source_tree
+                    .as_ref()
+                    .and_then(|(tree_file, tree)| {
+                        (tree_file == file && language == language_for_file(file)).then_some(tree)
+                    });
+                if primary.is_none()
+                    && let Some(prepared) = support.resident_prepared_definition_syntax(
                         self.analyzer,
-                        self.token,
                         file,
                         language,
                         source,
-                        self.primary_source_tree
-                            .as_ref()
-                            .and_then(|(tree_file, tree)| {
-                                (tree_file == file && language == language_for_file(file))
-                                    .then_some(tree)
-                            }),
                     )
-                })
+                {
+                    let tree = prepared.tree().clone();
+                    self.resident_prepared_syntax.push(prepared);
+                    return Some(tree);
+                }
+                support.definition_tree(self.analyzer, self.token, file, language, source, primary)
             })
             .clone()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_primary_tree_for_test(&mut self, file: ProjectFile, tree: Tree) {
+        self.primary_source_tree = Some((file, tree));
+    }
+
+    fn take_scalar_memo(&mut self, primary_file: ProjectFile) -> ScalarDefinitionMemo {
+        // Every scalar batch supplies its primary again. Retaining its ordinary
+        // Rust clone would charge the whole native tree on every re-admission.
+        // Borrow &mut self so read_scope keeps its lexical LIFO drop order
+        // after any nested query scope guard such as _deadline.
+        if language_for_file(&primary_file) == Language::Rust {
+            let key = (primary_file, Language::Rust);
+            if self.trees.get(&key).is_some_and(Option::is_some) {
+                self.trees.remove(&key);
+            }
+        }
+        ScalarDefinitionMemo {
+            lineage: 0,
+            reads: None,
+            language_state: std::mem::take(&mut self.language_state),
+            sources: std::mem::take(&mut self.sources),
+            trees: std::mem::take(&mut self.trees),
+            line_starts: std::mem::take(&mut self.line_starts),
+            enclosing_owner_chains: std::mem::take(&mut self.enclosing_owner_chains),
+        }
     }
 
     #[doc(hidden)]
@@ -9393,6 +9419,56 @@ pub use brokk_bifrost_store_api::diagnostic_kinds::GO_LITERAL_OWNER_UNRESOLVED_D
 mod tree_memo_input_tests {
     use super::*;
     use crate::analyzer::{MultiAnalyzer, capture_query_reads};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: each scalar admission recharged the supplied Rust primary syntax"
+    )]
+    fn scalar_memo_omits_only_the_supplied_rust_tree() {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let file = ProjectFile::new(std::env::temp_dir(), "primary.rs");
+        let other = ProjectFile::new(std::env::temp_dir(), "secondary.rs");
+        let source = "pub fn primary() {}";
+        let tree = parse_tree_for_language(&file, Language::Rust, source).unwrap();
+        let secondary = parse_tree_for_language(&other, Language::Rust, "fn other() {}").unwrap();
+        let mut batch = DefinitionBatchContext::new(&analyzer, scope.token());
+        batch.primary_source_tree = Some((file.clone(), tree.clone()));
+        let primary_key = (file.clone(), Language::Rust);
+        let other_key = (other, Language::Rust);
+        batch.trees.insert(primary_key.clone(), Some(tree.clone()));
+        batch.trees.insert(other_key.clone(), Some(secondary));
+
+        // Taking the memo via &mut self preserves LIFO drop order with nested
+        // query scope guards installed after DefinitionBatchContext::read_scope.
+        let cancellation = CancellationToken::new();
+        let _deadline = AnalyzerQueryScope::with_cancellation(&analyzer, &cancellation);
+        let mut memo = batch.take_scalar_memo(file.clone());
+        assert!(!memo.trees.contains_key(&primary_key));
+        assert!(memo.trees[&other_key].is_some());
+        let exclusive = memo.retained_bytes();
+        memo.trees.insert(primary_key, Some(tree.clone()));
+        let tree_bytes =
+            crate::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(source.len());
+        assert!(memo.retained_bytes() >= exclusive + tree_bytes);
+        drop(_deadline);
+        drop(batch);
+
+        let mut session = ScalarCallTargetSession::new(&analyzer);
+        session.initialized = true;
+        let (_, returned_memo) = session.resolve_with_memo(
+            scope.token(),
+            Vec::new(),
+            file,
+            Arc::from(source),
+            &tree,
+            Some(&cancellation),
+            None,
+        );
+        assert!(returned_memo.is_some());
+    }
 
     #[test]
     fn tree_parse_memo_hits_are_selected_by_the_exact_source() {

@@ -132,7 +132,7 @@ fn group_a_role_producers_keep_wrapped_operands() {
             Language::Go,
             "a.go",
             "package p\nfunc f() { go /* comment */ sink(x); return /* comment */ x }",
-            json!({"kind":"concurrent_spawn","callee":{"name":"sink"}}),
+            json!({"kind":"concurrent_spawn","callee":{"name":"sink"},"args":[{"name":"x"}]}),
         ),
         (
             Language::Go,

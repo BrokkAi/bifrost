@@ -11,7 +11,9 @@ use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput;
 
-use brokk_bifrost_core::analyzer::usages::inverted_edges::{DeclarationKinds, terminal_index};
+use brokk_bifrost_core::analyzer::usages::inverted_edges::{
+    DeclarationKinds, TerminalCatalog, terminal_index,
+};
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::build_edge_output;
 
@@ -175,32 +177,21 @@ impl<'a> PhpEdgeResolver<'a> {
         Some(Self { php, files })
     }
 
-    pub(crate) fn build_edges<Output, F>(
+    pub(crate) fn catalog<'n>(
         &self,
-        analyzer: &dyn IAnalyzer,
-        nodes: &HashSet<String>,
+        nodes: &'n HashSet<String>,
         kinds: &DeclarationKinds,
-        keep_file: F,
-    ) -> Output
-    where
-        Output: UsageEdgeBuildOutput<String>,
-        F: Fn(&ProjectFile) -> bool + Sync,
-    {
+    ) -> TerminalCatalog<'n, String> {
         // The caller already read indexed declarations to select these nodes.
         // Retain their kinds instead of resolving every rendered name again.
         let knowledge = brokk_bifrost_php::PhpKnowledge;
-        let catalog = terminal_index(&knowledge, nodes, |key| {
+        terminal_index(&knowledge, nodes, |key| {
             knowledge.terminal_catalog_kinds(
                 kinds
                     .get(key)
                     .expect("graph node has indexed declaration kinds"),
             )
-        });
-        self.build_php_edges(
-            analyzer,
-            EdgeNodeDomain::ClosedWithCatalog(nodes, &catalog),
-            keep_file,
-        )
+        })
     }
 
     pub(crate) fn build_rooted_edges<F>(
@@ -208,7 +199,7 @@ impl<'a> PhpEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> RootedUsageEdges
+    ) -> Option<RootedUsageEdges>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -219,12 +210,12 @@ impl<'a> PhpEdgeResolver<'a> {
     /// on-demand parsing, with [`scan_php_file`] resolving each file. Both halves
     /// of that split are deliberate -- `build_edge_output` and `parse_and_collect`
     /// are the language-agnostic driver and stay here, exactly as Python's do.
-    fn build_php_edges<Output, F>(
+    pub(crate) fn build_php_edges<Output, F>(
         &self,
         analyzer: &dyn IAnalyzer,
         domain: EdgeNodeDomain<'_>,
         keep_file: F,
-    ) -> Output
+    ) -> Option<Output>
     where
         Output: UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
@@ -232,14 +223,20 @@ impl<'a> PhpEdgeResolver<'a> {
         let facts = PhpAnalyzerFacts::new(analyzer);
         let source = php_graph_source(analyzer, &facts);
         let language = tree_sitter_php::LANGUAGE_PHP.into();
-        build_edge_output(&self.files, keep_file, |file| {
-            parse_and_collect_with_domain(
-                analyzer,
-                file,
-                domain,
-                ParseSpec::whole(&language),
-                |input| scan_php_file(source, self.php, file, input),
-            )
-        })
+        build_edge_output(
+            &self.files,
+            analyzer.active_query_cancellation().as_ref(),
+            keep_file,
+            |file| {
+                parse_and_collect_with_domain(
+                    analyzer,
+                    file,
+                    domain,
+                    ParseSpec::whole(&language),
+                    |input| scan_php_file(source, self.php, file, input),
+                )
+            },
+        )
+        .ok()
     }
 }

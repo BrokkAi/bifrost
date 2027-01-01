@@ -26,7 +26,7 @@ use brokk_bifrost_analysis::analyzer::configuration::{
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
 use brokk_bifrost_core::analyzer::configuration::{
     ConfigurationCompleteness, ConfigurationDocumentFacts, ConfigurationFact, ConfigurationFactId,
-    ConfigurationFeatureState, ConfigurationFormat, ConfigurationNodeKind,
+    ConfigurationFeatureState, ConfigurationFormat, ConfigurationMemberRole, ConfigurationNodeKind,
     ConfigurationRouteSelector, ConfigurationValueProvenance,
 };
 
@@ -40,9 +40,118 @@ pub(super) struct ConfigurationFactValue {
     pub(super) source: Arc<str>,
     /// Index into [`ConfigurationDocumentFacts::facts`].
     pub(super) index: usize,
+    checks_placeholders: bool,
+}
+
+// XML ingestion stores the qualified element name and each declared prefix
+// separately. Only declarations on the root can bind its name.
+fn spring_beans_root(document: &ConfigurationDocumentFacts, source: &str) -> bool {
+    let Some(ConfigurationNodeKind::Document { root: Some(root) }) =
+        document.facts().first().map(ConfigurationFact::kind)
+    else {
+        return false;
+    };
+    let Some(ConfigurationNodeKind::Member {
+        role: ConfigurationMemberRole::XmlElement,
+        key,
+        value: Some(section),
+    }) = document.fact(*root).map(ConfigurationFact::kind)
+    else {
+        return false;
+    };
+    let Some(ConfigurationNodeKind::Section { members, .. }) =
+        document.fact(*section).map(ConfigurationFact::kind)
+    else {
+        return false;
+    };
+    let name = key.text();
+    for member in members {
+        let Some(ConfigurationNodeKind::Member {
+            role: ConfigurationMemberRole::XmlNamespaceDeclaration,
+            key,
+            value,
+        }) = document.fact(*member).map(ConfigurationFact::kind)
+        else {
+            continue;
+        };
+        let prefix = key.text();
+        let binds_root = if prefix.is_empty() {
+            name == "beans"
+        } else {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| rest == ":beans")
+        };
+        if binds_root {
+            let namespace = value.and_then(|id| decoded_xml_scalar_value(document, source, id));
+            return match namespace.as_deref() {
+                // Include the HTTPS spelling conservatively as possible bean metadata.
+                Some(
+                    "http://www.springframework.org/schema/beans"
+                    | "https://www.springframework.org/schema/beans",
+                ) => true,
+                Some("") => prefix.is_empty(),
+                _ => false,
+            };
+        }
+    }
+    // Legacy Spring XML can omit the namespace.
+    name == "beans"
 }
 
 impl ConfigurationFactValue {
+    pub(super) fn new(
+        file: ProjectFile,
+        document: Arc<ConfigurationDocumentFacts>,
+        source: Arc<str>,
+    ) -> Self {
+        let path = file.rel_path();
+        let checks_placeholders = match document.format() {
+            ConfigurationFormat::Properties => true,
+            ConfigurationFormat::Yaml => path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem == "application"
+                        || stem
+                            .strip_prefix("application-")
+                            .is_some_and(|profile| !profile.is_empty())
+                }),
+            // The JSON registry has already checked the extension. Log4j
+            // appends an optional context name to log4j2 or log4j2-test.
+            ConfigurationFormat::Json => path
+                .file_stem()
+                .and_then(|stem| stem.as_encoded_bytes().get(..b"log4j2".len()))
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"log4j2")),
+            ConfigurationFormat::Xml => spring_beans_root(&document, &source),
+            ConfigurationFormat::Toml | ConfigurationFormat::Hocon => false,
+        };
+        Self {
+            file,
+            document,
+            source,
+            index: 0,
+            checks_placeholders,
+        }
+    }
+
+    pub(super) fn at_index(&self, index: usize) -> Self {
+        Self {
+            index,
+            ..self.clone()
+        }
+    }
+
+    fn checks_scalar_placeholders(&self) -> bool {
+        if self.document.format() != ConfigurationFormat::Json || !self.checks_placeholders {
+            return self.checks_placeholders;
+        }
+        let first = self.fact().route().segments().first();
+        matches!(
+            first.map(|segment| segment.selector()),
+            Some(ConfigurationRouteSelector::Key { name, .. }) if name.eq_ignore_ascii_case("Configuration")
+        )
+    }
+
     pub(super) fn fact(&self) -> &ConfigurationFact {
         self.document
             .fact(
@@ -116,7 +225,7 @@ impl ConfigurationFactValue {
             }
         };
         let interpolation = match self.document.format() {
-            ConfigurationFormat::Properties => {
+            _ if self.checks_scalar_placeholders() => {
                 decoded.as_deref().is_some_and(|text| text.contains("${"))
             }
             ConfigurationFormat::Hocon => {
@@ -285,7 +394,7 @@ pub(super) const MAX_CONFIGURATION_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 /// replaces the diagnostics of its first attempt.
 #[derive(Clone)]
 pub(super) struct ConfigurationDocumentSnapshot {
-    document: Option<(Arc<ConfigurationDocumentFacts>, Arc<str>)>,
+    document: Option<ConfigurationFactValue>,
     diagnostics: Arc<[CodeQueryDiagnostic]>,
 }
 
@@ -339,13 +448,7 @@ impl ConfigurationFactsTraversalCache {
                     if rel_path_string(file) != path {
                         return None;
                     }
-                    let (document, source) = snapshot.document.as_ref()?;
-                    Some(ConfigurationFactValue {
-                        file: file.clone(),
-                        document: Arc::clone(document),
-                        source: Arc::clone(source),
-                        index: 0,
-                    })
+                    snapshot.document.clone()
                 })
             })
     }
@@ -443,9 +546,7 @@ impl ConfigurationFactsTraversalCache {
         let outcome = ingest_configuration_document(file.rel_path(), source.as_bytes());
         let document = match outcome {
             ConfigurationIngestionOutcome::Facts(facts) => {
-                if facts.completeness().is_complete() {
-                    Some((Arc::new(*facts), Arc::clone(&source)))
-                } else {
+                if !facts.completeness().is_complete() {
                     ingest_diagnostics.push(Self::file_incomplete(
                         analyzer,
                         (
@@ -454,8 +555,12 @@ impl ConfigurationFactsTraversalCache {
                         ),
                         recovered_configuration_diagnostic(file, &facts),
                     ));
-                    Some((Arc::new(*facts), Arc::clone(&source)))
                 }
+                Some(ConfigurationFactValue::new(
+                    file.clone(),
+                    Arc::new(*facts),
+                    source,
+                ))
             }
             ConfigurationIngestionOutcome::Unsupported { format } => {
                 let format = format
@@ -526,7 +631,7 @@ impl ConfigurationFactsTraversalCache {
                 match snapshot.map(|snapshot| &snapshot.document) {
                     None => ConfigurationDocumentIngestion::NotIngested,
                     Some(None) => ConfigurationDocumentIngestion::NoFacts,
-                    Some(Some((facts, _))) if facts.completeness().is_complete() => {
+                    Some(Some(value)) if value.document.completeness().is_complete() => {
                         ConfigurationDocumentIngestion::Complete
                     }
                     Some(Some(_)) => ConfigurationDocumentIngestion::Recovered,
@@ -888,7 +993,10 @@ fn configuration_listing_exhaustive(
             );
         }
         let hiding = match omission.reason {
-            Reason::DanglingSymlink | Reason::NonRegular | Reason::NotSelected => false,
+            Reason::DanglingSymlink
+            | Reason::SymlinkToNonRegular
+            | Reason::NonRegular
+            | Reason::NotSelected => false,
             Reason::NotSupplied | Reason::Symlink => {
                 omission.path.to_str().is_none() || matches(&omission.path)
             }
@@ -1134,9 +1242,11 @@ pub(super) fn execute_configuration_facts_seed(
         for diagnostic in snapshot.diagnostics.iter() {
             push_once(&mut reported, diagnostics, diagnostic.clone());
         }
-        let Some((document, source)) = snapshot.document else {
+        let Some(document_value) = snapshot.document else {
             continue;
         };
+        let document = &document_value.document;
+        let source = &document_value.source;
         let mut projected = state.budget;
         projected.scanned_source_bytes =
             projected.scanned_source_bytes.saturating_add(source.len());
@@ -1166,39 +1276,28 @@ pub(super) fn execute_configuration_facts_seed(
         }
         state.budget.fact_nodes = projected.fact_nodes;
 
-        if has_xml_relation_filter(&seed.filter) {
-            let document_value = ConfigurationFactValue {
-                file: file.clone(),
-                document: Arc::clone(&document),
-                source: Arc::clone(&source),
-                index: 0,
-            };
-            if let Some(reason) = xml_reference_coverage(&document_value, &seed.filter) {
-                push_once(
-                    &mut reported,
-                    diagnostics,
-                    ConfigurationFactsTraversalCache::file_incomplete(
-                        state.analyzer,
-                        (
-                            CodeQueryDiagnosticCode::SemanticAnalysisPartial,
-                            Incompleteness::Content,
-                        ),
-                        brokk_bifrost_core::bounded_prose!(
-                            "XML configuration relation for {} is incomplete: {reason}",
-                            rel_path_string(&file)
-                        ),
+        if has_xml_relation_filter(&seed.filter)
+            && let Some(reason) = xml_reference_coverage(&document_value, &seed.filter)
+        {
+            push_once(
+                &mut reported,
+                diagnostics,
+                ConfigurationFactsTraversalCache::file_incomplete(
+                    state.analyzer,
+                    (
+                        CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+                        Incompleteness::Content,
                     ),
-                );
-            }
+                    brokk_bifrost_core::bounded_prose!(
+                        "XML configuration relation for {} is incomplete: {reason}",
+                        rel_path_string(&file)
+                    ),
+                ),
+            );
         }
 
         for (index, _) in document.facts().iter().enumerate() {
-            let value = ConfigurationFactValue {
-                file: file.clone(),
-                document: Arc::clone(&document),
-                source: Arc::clone(&source),
-                index,
-            };
+            let value = document_value.at_index(index);
             match fact_matches_filter(&value, &seed.filter) {
                 Ok(true) => {}
                 Ok(false) => continue,

@@ -156,10 +156,9 @@ fn rust_paths_union_java_declarations_keeps_rust_unprepared() {
         "{result:?}"
     );
     assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message().contains("resolution is not prepared")),
+        result.diagnostics.iter().any(|diagnostic| diagnostic
+            .message()
+            .contains("resolution is not prepared for this snapshot (cause: rust/missing_rows)")),
         "{result:?}"
     );
     let control = CodeQuery::from_source("(enclosing-decl (language rust (paths)))").unwrap();
@@ -174,10 +173,9 @@ fn rust_paths_union_java_declarations_keeps_rust_unprepared() {
         "{result:?}"
     );
     assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message().contains("resolution is not prepared")),
+        result.diagnostics.iter().any(|diagnostic| diagnostic
+            .message()
+            .contains("resolution is not prepared for this snapshot (cause: rust/missing_rows)")),
         "{result:?}"
     );
     let result = execute_workspace(
@@ -228,11 +226,9 @@ fn direct_rust_semantic_unit_retries_placement_and_read_only_refuses() {
     let refused = run(pinned.analyzer());
     assert_ne!(refused.unit.completion, CodeQueryCompletion::Complete);
     assert!(
-        refused
-            .unit
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("resolution is not prepared")),
+        refused.unit.diagnostics.iter().any(|diagnostic| diagnostic
+            .message
+            .contains("resolution is not prepared for this snapshot (cause: rust/missing_rows)")),
         "{:?}",
         refused.unit.diagnostics
     );

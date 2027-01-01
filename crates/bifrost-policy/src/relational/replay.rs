@@ -33,6 +33,13 @@ pub(crate) struct CandidateReplay {
     pub publishing_assertion: Option<PolicyAssertId>,
 }
 
+fn assertion_is_pure_range_invariant(
+    assertion: &super::super::ir::IrAssertion,
+    aggregate: &IrAggregate,
+) -> bool {
+    pure_range_invariant(assertion.cardinality, aggregate)
+}
+
 /// Replay a lowered left-deep plan. The source row indexes are the candidate's
 /// structured lineage in the first binding, not indexes into other bindings.
 #[cfg(test)]
@@ -61,26 +68,43 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
     cancellation: Option<&CancellationToken>,
     may_evidence: MayEvidencePolicy,
 ) -> EvalResult<CandidateReplay> {
-    // This boundary accepts the lowered source/join/group form, including
-    // left joins. Fail at construction if a caller bypasses lowering.
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RelationalAssertionEvaluationError::Cancelled);
+    }
+    let resolved_assertions = plan
+        .assertions
+        .iter()
+        .map(|assertion| Ok((assertion, assertion_aggregate(plan, assertion)?)))
+        .collect::<EvalResult<Vec<_>>>()?;
+    // Replay supports only left-deep plans with source right operands.
     let mut chain = IrRelationId(0);
     for relation in &plan.relations {
-        match &relation.op {
-            IrRelationOp::Source { .. } => {}
+        let supported = match &relation.op {
+            IrRelationOp::Source { .. } => true,
             IrRelationOp::Join { left, right, .. } => {
-                assert_eq!(*left, chain, "candidate replay requires a left-deep plan");
-                assert!(matches!(
-                    plan.relations[right.index()].op,
-                    IrRelationOp::Source { .. }
-                ));
+                let supported = *left == chain
+                    && plan
+                        .relations
+                        .get(right.index())
+                        .is_some_and(|r| matches!(r.op, IrRelationOp::Source { .. }));
                 chain = relation.id;
+                supported
             }
-            IrRelationOp::Group { input, .. } => assert_eq!(*input, chain),
-            IrRelationOp::Project { .. } | IrRelationOp::Filter { .. } => {
-                return Err(RelationalAssertionEvaluationError::InvalidPlan {
-                    message: "candidate replay requires query-local projections and filters in source bindings".to_string(),
-                });
-            }
+            IrRelationOp::Group { input, .. } => *input == chain,
+            IrRelationOp::Project { .. } | IrRelationOp::Filter { .. } => false,
+        };
+        if !supported {
+            return Ok(CandidateReplay {
+                outcome: ExplanationOutcome::Unknown,
+                observations: vec![ReplayObservation {
+                    label: "replay_shape".to_string(),
+                    outcome: ExplanationOutcome::Unknown,
+                    actual: "candidate replay does not support this relation shape".to_string(),
+                    reasons: vec![PolicyIncompleteReason::CapabilityIncomplete],
+                    representative: None,
+                }],
+                publishing_assertion: None,
+            });
         }
     }
     let mut state = EvalState {
@@ -107,11 +131,23 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
             .flatten()
             .any(|row| candidate_rows.contains(&row.row))
     });
+    let candidate_was_found = !source.tuples.is_empty();
     // This relation enumerates known candidate lineages. Its coverage still
     // records missing/unknown seed rows; presence never upgrades absence.
     let candidate = replay_chain(plan, source, load, &mut state, &mut observations)?;
     if candidate.tuples.is_empty() {
-        let outcome = if candidate.coverage.is_exhaustive() {
+        let invariant = resolved_assertions
+            .iter()
+            .all(|(assertion, aggregate)| assertion_is_pure_range_invariant(assertion, aggregate));
+        let outcome = if invariant
+            || candidate_was_found
+                && candidate.coverage.is_exhaustive()
+                && observations
+                    .iter()
+                    .all(|observation| observation.outcome != ExplanationOutcome::Unknown)
+                && !state.limit_exceeded
+                && !state.memory_budget_refused
+        {
             ExplanationOutcome::Failed
         } else {
             ExplanationOutcome::Unknown
@@ -148,7 +184,20 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
         else {
             continue;
         };
-        let group_schema = &plan.relation(*input).expect("validated group input").schema;
+        let assertions = resolved_assertions
+            .iter()
+            .copied()
+            .filter(|(assertion, _)| assertion.relation == relation.id)
+            .collect::<Vec<_>>();
+        if assertions.is_empty() {
+            continue;
+        }
+        let group_schema = &plan
+            .relation(*input)
+            .ok_or_else(|| RelationalAssertionEvaluationError::InvalidPlan {
+                message: "group input is unavailable".to_owned(),
+            })?
+            .schema;
         let site_group = by.iter().any(|column| {
             group_schema
                 .field(column)
@@ -157,11 +206,13 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
         let key_indices = by
             .iter()
             .map(|column| {
-                candidate
-                    .index_of(column)
-                    .expect("validated group key is materialized")
+                candidate.index_of(column).ok_or_else(|| {
+                    RelationalAssertionEvaluationError::MissingTupleBinding {
+                        binding: column.qualifier.clone(),
+                    }
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<EvalResult<Vec<_>>>()?;
         let mut keys = candidate
             .tuples
             .iter()
@@ -182,12 +233,24 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                         .field(column)
                         .is_some_and(|field| field.scalar_type == CodeQueryRowScalarType::SiteValue)
             }) {
-                verdicts.push(ExplanationOutcome::Unknown);
+                let invariant = assertions.iter().all(|(assertion, aggregate)| {
+                    assertion_is_pure_range_invariant(assertion, aggregate)
+                });
+                let outcome = if invariant {
+                    ExplanationOutcome::Failed
+                } else {
+                    ExplanationOutcome::Unknown
+                };
+                verdicts.push(outcome);
                 observations.push(ReplayObservation {
                     label: format!("group:{}", relation.name),
-                    outcome: ExplanationOutcome::Unknown,
+                    outcome,
                     actual: "group key has no written site".into(),
-                    reasons: vec![PolicyIncompleteReason::CapabilityIncomplete],
+                    reasons: if invariant {
+                        Vec::new()
+                    } else {
+                        vec![PolicyIncompleteReason::CapabilityIncomplete]
+                    },
                     representative: None,
                 });
                 continue;
@@ -196,12 +259,20 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
             // explicit `may` policy is resolved from the reconstructed group so
             // querying a `may` candidate matches ordinary evaluation when
             // definite peers decide the group's assertion.
-            let candidate_witnessed = candidate.tuples.iter().any(|tuple| {
-                tuple.witness_sound
+            let (mut candidate_witnessed, mut reaches_all, mut reaches_none) =
+                (false, false, false);
+            for tuple in &candidate.tuples {
+                state.check_cancelled()?;
+                if tuple.witness_sound
                     && key_indices.iter().zip(&key).all(|(&index, value)| {
                         scoped_value(tuple, index, candidate.scoped[index]) == *value
                     })
-            });
+                {
+                    candidate_witnessed = true;
+                    reaches_all |= tuple.in_all_world;
+                    reaches_none |= tuple.in_none_world;
+                }
+            }
             // Only constraints on the initial source can be pushed before a
             // left/anti join without changing its absence semantics. Remaining
             // columns are checked on joined tuples before folding the group.
@@ -259,14 +330,13 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                 &HashMap::new(),
                 &mut state,
             )?;
-            for assertion in plan
-                .assertions
-                .iter()
-                .filter(|assertion| assertion.relation == relation.id)
-            {
-                let value_index = grouped
-                    .index_of(&assertion.column)
-                    .expect("validated aggregate");
+            for &(assertion, aggregate) in &assertions {
+                let value_index = grouped.index_of(&assertion.column).ok_or_else(|| {
+                    RelationalAssertionEvaluationError::MissingAggregate {
+                        group: assertion.group.as_str().to_owned(),
+                        aggregate: assertion.aggregate.as_str().to_owned(),
+                    }
+                })?;
                 let aggregate_index = value_index.checked_sub(by.len());
                 let aggregate_entry = grouped.aggregate_evidence(0, aggregate_index);
                 let tuple = grouped.tuples.first();
@@ -281,49 +351,153 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                     || tuple.map_or(&MayEvidence::Definite, |tuple| &tuple.may_evidence),
                     |entry| &entry.may_evidence,
                 );
-                let definite_verdict = tuple.and_then(|tuple| {
-                    definite_lower_bound_verdict(
-                        assertion.cardinality,
-                        tuple.witness_sound,
-                        aggregate_entry
-                            .and_then(|entry| entry.definite_lower_bound.as_ref())
-                            .map(|(value, _)| *value),
-                    )
-                });
                 let (tuple_witnessed, may_blocked) = tuple.map_or((false, false), |tuple| {
                     evidence_is_witnessed(tuple.witness_sound, may_reasons, may_evidence)
                 });
+                let mut may_cause = None;
+                let mut settlement = MaySettlement::Legacy;
                 let mut outcome = if let Some(RowScalar::Integer(value)) = actual {
-                    let passes = cardinality_satisfied_by(assertion.cardinality, *value);
-                    if !candidate_witnessed {
-                        ExplanationOutcome::Unknown
-                    } else if let Some(verdict) = definite_verdict {
-                        match verdict {
-                            DefiniteLowerBoundVerdict::Violated(_) => ExplanationOutcome::Satisfied,
-                            DefiniteLowerBoundVerdict::Satisfied => ExplanationOutcome::Failed,
-                        }
-                    } else if verdict_obligation(
-                        assertion,
-                        aggregates,
-                        tuple_witnessed,
-                        grouped.coverage.is_exhaustive(),
+                    settlement = settle_assertion(
+                        assertion.cardinality,
+                        aggregate,
                         *value,
-                    )
-                    .is_some()
+                        may_reasons.has_may() || aggregate_entry.is_some_and(|entry| entry.has_may),
+                        tuple.is_some_and(|tuple| tuple.witness_sound),
+                        aggregate_entry
+                            .and_then(|entry| entry.definite_lower_bound.as_ref())
+                            .filter(|_| {
+                                grouped.coverage.is_exhaustive()
+                                    || !matches!(
+                                        aggregate.op,
+                                        IrAggregateOp::All | IrAggregateOp::Min
+                                    )
+                            })
+                            .map(|(v, _)| *v),
+                        may_evidence,
+                        aggregate_entry,
+                        grouped.coverage.is_exhaustive(),
+                        !grouped.coverage.is_exhaustive()
+                            && verdict_obligation(assertion, aggregates, true, false, *value)
+                                .is_some(),
+                        !grouped.coverage.is_exhaustive()
+                            && aggregate_entry
+                                .and_then(|entry| entry.all_world.as_ref())
+                                .is_some_and(|world| {
+                                    verdict_obligation(
+                                        assertion,
+                                        aggregates,
+                                        true,
+                                        false,
+                                        world.actual,
+                                    )
+                                    .is_some()
+                                }),
+                        assertion.declared_inconclusive.is_some(),
+                        may_reasons,
+                    );
+                    if assertion_is_pure_range_invariant(assertion, aggregate)
+                        || settlement == MaySettlement::CertainPass
                     {
-                        ExplanationOutcome::Unknown
-                    } else if passes {
                         ExplanationOutcome::Failed
+                    } else if !candidate_witnessed {
+                        ExplanationOutcome::Unknown
                     } else {
-                        ExplanationOutcome::Satisfied
+                        match settlement {
+                            MaySettlement::CertainPass => ExplanationOutcome::Failed,
+                            MaySettlement::World(world) => {
+                                let reached = match world {
+                                    NamedWorld::All => reaches_all,
+                                    NamedWorld::None => reaches_none,
+                                };
+                                let world_entry = aggregate_entry.and_then(|entry| match world {
+                                    NamedWorld::All => entry.all_world.as_ref(),
+                                    NamedWorld::None => entry.none_world.as_ref(),
+                                });
+                                if !reached {
+                                    may_cause = Some(MayObligationCause::NoCoherentWitness);
+                                    ExplanationOutcome::Unknown
+                                } else if let Some(cause) = world_entry.map_or_else(
+                                    || may_reasons.publication_failure(),
+                                    |entry| {
+                                        selected_world_may_evidence(
+                                            assertion.cardinality,
+                                            aggregate,
+                                            world,
+                                            entry,
+                                            may_reasons,
+                                        )
+                                        .publication_failure()
+                                    },
+                                ) && assertion.declared_inconclusive.is_none()
+                                {
+                                    may_cause = Some(cause);
+                                    ExplanationOutcome::Unknown
+                                } else {
+                                    ExplanationOutcome::Satisfied
+                                }
+                            }
+                            MaySettlement::DefiniteLowerViolation(_) => {
+                                ExplanationOutcome::Satisfied
+                            }
+                            cause @ (MaySettlement::UnprovenPass
+                            | MaySettlement::NoCoherentWitness) => {
+                                may_cause = Some(match cause {
+                                    MaySettlement::UnprovenPass => MayObligationCause::UnprovenPass,
+                                    MaySettlement::NoCoherentWitness => {
+                                        MayObligationCause::NoCoherentWitness
+                                    }
+                                    _ => unreachable!(),
+                                });
+                                ExplanationOutcome::Unknown
+                            }
+                            MaySettlement::Legacy => {
+                                if verdict_obligation(
+                                    assertion,
+                                    aggregates,
+                                    tuple_witnessed,
+                                    grouped.coverage.is_exhaustive(),
+                                    *value,
+                                )
+                                .is_some()
+                                {
+                                    ExplanationOutcome::Unknown
+                                } else if cardinality_satisfied_by(assertion.cardinality, *value) {
+                                    ExplanationOutcome::Failed
+                                } else if let Some(cause) = may_reasons.publication_failure()
+                                    && assertion.declared_inconclusive.is_none()
+                                {
+                                    may_cause = Some(cause);
+                                    ExplanationOutcome::Unknown
+                                } else {
+                                    ExplanationOutcome::Satisfied
+                                }
+                            }
+                        }
                     }
-                } else if grouped.coverage.is_exhaustive() {
-                    // Empty keyed inputs do not manufacture a zero-count group.
+                } else if assertion_is_pure_range_invariant(assertion, aggregate)
+                    || grouped.coverage.is_exhaustive()
+                {
                     ExplanationOutcome::Failed
                 } else {
                     ExplanationOutcome::Unknown
                 };
-                let withheld_may = outcome == ExplanationOutcome::Unknown && may_blocked;
+                let reachability_failed = match settlement {
+                    MaySettlement::World(NamedWorld::All) => !reaches_all,
+                    MaySettlement::World(NamedWorld::None) => !reaches_none,
+                    MaySettlement::Legacy | MaySettlement::DefiniteLowerViolation(_) => {
+                        !(reaches_all || reaches_none)
+                    }
+                    _ => false,
+                };
+                if outcome == ExplanationOutcome::Satisfied && reachability_failed {
+                    outcome = ExplanationOutcome::Unknown;
+                    may_cause = Some(MayObligationCause::NoCoherentWitness);
+                }
+                if may_cause.is_some() {
+                    reasons.push(PolicyIncompleteReason::MayProofIncomplete);
+                }
+                let withheld_may =
+                    outcome == ExplanationOutcome::Unknown && may_blocked && may_cause.is_none();
                 let declared = outcome == ExplanationOutcome::Satisfied
                     && assertion.declared_inconclusive.is_some();
                 if declared {
@@ -345,22 +519,43 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                 {
                     publishing_assertion = Some(assertion.id.clone());
                 }
-                let mut detail = if declared {
-                    format!(
-                        "{}; violation declared inconclusive by the policy; ",
-                        assertion
-                            .declared_inconclusive
-                            .as_deref()
-                            .expect("declared reason")
-                    )
+                let world_actual = match settlement {
+                    MaySettlement::World(world) => aggregate_entry
+                        .and_then(|entry| match world {
+                            NamedWorld::All => entry.all_world.as_ref(),
+                            NamedWorld::None => entry.none_world.as_ref(),
+                        })
+                        .map(|world| RowScalar::Integer(world.actual)),
+                    _ => None,
+                };
+                let lower_actual = match settlement {
+                    MaySettlement::DefiniteLowerViolation(value) => Some(RowScalar::Integer(value)),
+                    _ => None,
+                };
+                let reported_actual = if outcome == ExplanationOutcome::Satisfied || declared {
+                    world_actual.as_ref().or(lower_actual.as_ref()).or(actual)
+                } else if !may_reasons.has_may() {
+                    actual
+                } else {
+                    None
+                };
+                let mut detail = if let Some(reason) = assertion
+                    .declared_inconclusive
+                    .as_deref()
+                    .filter(|_| declared)
+                {
+                    format!("{reason}; violation declared inconclusive by the policy; ")
                 } else {
                     String::new()
                 };
                 detail.push_str(&format!(
-                    "assertion {}; group key {key:?}; aggregate {actual:?}; cardinality {:?}; outcome describes whether a violation is established",
+                    "assertion {}; group key {key:?}; aggregate {reported_actual:?}; cardinality {:?}; outcome describes whether a violation is established",
                     assertion.id, assertion.cardinality
                 ));
-                if let Some(DefiniteLowerBoundVerdict::Violated(definite_value)) = definite_verdict
+                if let Some(cause) = may_cause {
+                    detail.push_str("; ");
+                    detail.push_str(cause.description());
+                } else if let MaySettlement::DefiniteLowerViolation(definite_value) = settlement
                     && candidate_witnessed
                 {
                     detail.push_str(&format!(
@@ -372,22 +567,26 @@ pub(crate) fn replay_candidate_ir_with_may_evidence(
                     );
                 }
                 let representative = tuple.and_then(|tuple| {
-                    if !candidate_witnessed {
-                        None
-                    } else if tuple_witnessed {
-                        Some(format!("{:?} = {:?}", grouped.layout, tuple.values))
-                    } else if let Some(DefiniteLowerBoundVerdict::Violated(definite_value)) =
-                        definite_verdict
+                    if !candidate_witnessed
+                        || reachability_failed
+                        || (outcome != ExplanationOutcome::Satisfied && !declared)
                     {
-                        let mut values = tuple.values.clone();
-                        values[value_index] = Some(RowScalar::Integer(definite_value));
-                        Some(format!(
-                            "{:?} = {:?} (aggregate {} is a definite lower bound >= {definite_value})",
-                            grouped.layout, values, assertion.aggregate
-                        ))
-                    } else {
-                        None
+                        return None;
                     }
+                    let value = reported_actual?.clone();
+                    let mut layout = grouped.layout[..by.len()].iter().collect::<Vec<_>>();
+                    layout.push(&grouped.layout[value_index]);
+                    let mut values = tuple.values[..by.len()].to_vec();
+                    values.push(Some(value));
+                    let suffix = if let MaySettlement::DefiniteLowerViolation(value) = settlement {
+                        format!(
+                            " (aggregate {} is a definite lower bound >= {value})",
+                            assertion.aggregate
+                        )
+                    } else {
+                        String::new()
+                    };
+                    Some(format!("{layout:?} = {values:?}{suffix}"))
                 });
                 observations.push(ReplayObservation {
                     label: format!("group:{}:{}", relation.name, assertion.aggregate),
@@ -482,17 +681,21 @@ fn replay_chain(
             let scoped_constraints: ScopedReplayConstraints = on
                 .iter()
                 .map(|key| {
-                    let left_index = left.index_of(&key.left).expect("validated join key");
+                    let left_index = left.index_of(&key.left).ok_or_else(|| {
+                        RelationalAssertionEvaluationError::MissingTupleBinding {
+                            binding: key.left.qualifier.clone(),
+                        }
+                    })?;
                     let same_file = left.scoped[left_index]
                         && right_schema
                             .field(&key.right)
                             .is_some_and(|field| field.row_file_scoped);
-                    (
+                    Ok((
                         key.right.clone(),
                         scoped_value(tuple, left_index, same_file),
-                    )
+                    ))
                 })
-                .collect();
+                .collect::<EvalResult<_>>()?;
             let next = buckets.len();
             let index = *indexes.entry(scoped_constraints.clone()).or_insert(next);
             if index == next {
@@ -542,28 +745,57 @@ fn replay_chain(
                 on,
                 state,
             )?;
-            let matching = right_relation.tuples.iter().find(|tuple| {
-                on.iter()
-                    .zip(&scoped_constraints)
-                    .all(|(join_key, (column, expected))| {
-                        let right_index = right_relation.index_of(column).expect("validated key");
-                        let left_index = scoped_left
-                            .index_of(&join_key.left)
-                            .expect("validated join key");
+            let mut matching = None;
+            let mut uncertain_match = false;
+            let mut uncertain_may = false;
+            let mut uncertain_reasons = Vec::new();
+            for tuple in &right_relation.tuples {
+                state.check_cancelled()?;
+                let matches = on.iter().zip(&scoped_constraints).try_fold(
+                    true,
+                    |matched, (join_key, (column, expected))| -> EvalResult<bool> {
+                        if !matched {
+                            return Ok(false);
+                        }
+                        let right_index = right_relation.index_of(column).ok_or_else(|| {
+                            RelationalAssertionEvaluationError::MissingTupleBinding {
+                                binding: column.qualifier.clone(),
+                            }
+                        })?;
+                        let left_index = scoped_left.index_of(&join_key.left).ok_or_else(|| {
+                            RelationalAssertionEvaluationError::MissingTupleBinding {
+                                binding: join_key.left.qualifier.clone(),
+                            }
+                        })?;
                         let same_file =
                             scoped_left.scoped[left_index] && right_relation.scoped[right_index];
                         if right_schema.field(column).is_some_and(|field| {
                             field.scalar_type == CodeQueryRowScalarType::SiteValue
                         }) && (expected.0.is_none() || tuple.values[right_index].is_none())
                         {
-                            return false;
+                            return Ok(false);
                         }
-                        scoped_value(tuple, right_index, same_file) == *expected
-                    })
-            });
-            let outcome = if matching.is_some_and(|tuple| tuple.witness_sound) {
+                        Ok(scoped_value(tuple, right_index, same_file) == *expected)
+                    },
+                )?;
+                if matches {
+                    if is_decisive_blocker(tuple) {
+                        matching = Some(tuple);
+                        break;
+                    }
+                    uncertain_match = true;
+                    uncertain_may |= tuple.may_evidence.has_may();
+                    if !tuple.witness_sound
+                        && let Some(gap) = &tuple.witness_gap
+                    {
+                        uncertain_reasons.extend(gap.incomplete_reasons());
+                    }
+                }
+            }
+            let outcome = if matching.is_some() {
                 ExplanationOutcome::Satisfied
-            } else if right_relation.coverage.is_exhaustive()
+            } else if !uncertain_match
+                && right_relation.coverage.is_exhaustive()
                 && joined.unknown_inputs.is_empty()
                 && !state.limit_exceeded
                 && !state.memory_budget_refused
@@ -577,6 +809,12 @@ fn replay_chain(
                 reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
             }
             reasons.extend(right_relation.witness_reasons.iter().copied());
+            if matching.is_none() && uncertain_match {
+                reasons.extend(uncertain_reasons);
+                if uncertain_may {
+                    reasons.push(PolicyIncompleteReason::MayProofIncomplete);
+                }
+            }
             if state.limit_exceeded {
                 reasons.push(PolicyIncompleteReason::PipelineRowBudget);
             }
@@ -593,6 +831,8 @@ fn replay_chain(
                     relation.name,
                     if matching.is_some() {
                         "exists"
+                    } else if uncertain_match {
+                        "uncertain"
                     } else {
                         "absent"
                     },
@@ -618,6 +858,10 @@ fn replay_chain(
             if let Some(combined) = &mut combined {
                 combined.coverage = combined.coverage.clone().meet(joined.coverage);
                 combined.witness_reasons.extend(joined.witness_reasons);
+                combined.witness_partition = combined
+                    .witness_partition
+                    .clone()
+                    .union(joined.witness_partition);
                 combined.unknown_inputs.extend(&joined.unknown_inputs);
                 let remaining = state
                     .limits

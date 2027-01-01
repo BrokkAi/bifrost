@@ -796,8 +796,8 @@ fn build_drafts(
             continue;
         };
         // Falling off the end of a unit body returns no written operand. A body
-        // end no path reaches, or one a non-unit return type rules out, has no
-        // part; a part the pool refused is a cut like any other.
+        // end no path reaches has no part. A rejected non-unit fallthrough
+        // also has no part, but leaves a gap in summary.procedure_open.
         if detail.record.exit_or_panic_origin.as_deref() == Some("fallthrough") {
             for parts in &detail.parts {
                 if parts.anchor || parts.payload.is_none() {

@@ -244,6 +244,16 @@ pub struct KotlinAnalyzer {
         >,
     >,
     dead_code_usage_edges: UsageEdgesCache,
+    /// The type names each parsed file binds, so scalar-condition search reads
+    /// one whole-file index for every procedure of a file instead of walking
+    /// the file again per procedure. The key carries the SHA-256 of the exact
+    /// source the index was built from, so a prepared tree whose bytes differ
+    /// from an earlier one never reads its entry. Every update builds a new
+    /// analyzer through `from_inner`, which starts this cache empty.
+    type_names_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        (ProjectFile, [u8; 32]),
+        semantic::TypeNames,
+    >,
 }
 
 impl_forward_query_provider!(KotlinAnalyzer);
@@ -395,6 +405,13 @@ impl KotlinAnalyzer {
             top_level_declarations_by_package: Arc::new(brokk_bifrost_analysis::analyzer::WorkspaceAuthorityMemo::new(
                 brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinTopLevelDeclarations, brokk_bifrost_analysis::analyzer::common::BudgetedArcCell::with_byte_cap(&budget, "kotlin-top-level-inventory", memo_budget / 16, workspace_facts::retained_top_level_inventory_bytes))),
             dead_code_usage_edges: UsageEdgesCache::new(&budget, "kotlin.dead_code_usage_edges", memo_budget / 8),
+            type_names_by_file: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                &budget,
+                "kotlin.type_names",
+                memo_budget / 32,
+                |(file, _): &(ProjectFile, [u8; 32])| file.allocated_heap_bytes().saturating_add(std::mem::size_of::<[u8; 32]>() + 128),
+                semantic::TypeNames::retained_bytes,
+            ),
         }
     }
 
@@ -1046,11 +1063,18 @@ impl IAnalyzer for KotlinAnalyzer {
 
     fn file_declared_scalar_types(
         &self,
-        _file: &ProjectFile,
+        file: &ProjectFile,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
         prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
     ) -> Option<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarBindings> {
-        Some(kotlin_declared_scalar_types(procedure, prepared))
+        let names = self
+            .type_names_by_file
+            .get_or_insert_with((file.clone(), prepared.source_sha256()), || {
+                semantic::TypeNames::collect(prepared)
+            });
+        Some(scalar::kotlin_declared_scalar_types_with(
+            procedure, prepared, &names,
+        ))
     }
 
     delegate_inner_procedure_fact_methods!();

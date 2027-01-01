@@ -1,4 +1,7 @@
 use crate::searchtools::selectors::*;
+use std::sync::Mutex;
+
+use crate::result_incomplete::ResolutionPrepStop;
 
 use crate::searchtools::*;
 
@@ -2512,23 +2515,34 @@ pub(crate) fn scan_usage_rows_by_location(
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let context = ScanUsagesExecutionContext::with_cancellation(cancellation);
-    let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
-    let (mut entries, _) = HEAVY_SCAN_POOL.install(|| {
-        attribution.run(|| {
-            scan_usages_backend_on_pool(
-                analyzer,
-                token,
-                true,
-                None,
-                Vec::new(),
-                vec![ScanUsageRequest::target(0, target)],
-                true,
-                &context,
-            )
-        })
-    });
-    assert_eq!(entries.len(), 1, "one target yields one work entry");
-    let work = entries.pop().expect("one work entry");
+    let request = ScanUsageRequest::target(0, target);
+    let work = match heavy_scan_pool() {
+        Ok(pool) => {
+            let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
+            let (mut entries, _) = pool.install(|| {
+                attribution.run(|| {
+                    scan_usages_backend_on_pool(
+                        analyzer,
+                        token,
+                        true,
+                        None,
+                        Vec::new(),
+                        vec![request],
+                        true,
+                        &context,
+                    )
+                })
+            });
+            assert_eq!(entries.len(), 1, "one target yields one work entry");
+            entries.pop().expect("one work entry")
+        }
+        Err(stop) => ScanUsagesWorkEntry::Incomplete {
+            request,
+            symbol: None,
+            reason: ScanUsagesIncompleteReason::SemanticAnalysis,
+            message: stop.to_string(),
+        },
+    };
     let mut entry = classify_scan_usages_entry(&work);
     // The entry's completeness includes the interactive renderer's own limit on
     // listed files (`ResponseBudget`), which does not apply here: every row is
@@ -2597,7 +2611,12 @@ pub(crate) fn scan_usage_rows_by_location(
 /// interactive queries keep idle global workers and CPU headroom. The analyzer
 /// parallelism setting remains an upper bound so batch consumers can prevent
 /// this dedicated pool from defeating their process-wide concurrency budget.
-static HEAVY_SCAN_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+fn heavy_scan_pool() -> Result<Arc<rayon::ThreadPool>, ResolutionPrepStop> {
+    static POOL: Mutex<Option<Arc<rayon::ThreadPool>>> = Mutex::new(None);
+    get_or_build_scan_pool(&POOL, build_scan_pool)
+}
+
+fn build_scan_pool() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     let machine_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -2608,8 +2627,34 @@ static HEAVY_SCAN_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::Lazy
         .num_threads(threads)
         .thread_name(|index| format!("bifrost-scan-{index}"))
         .build()
-        .expect("failed to build the usage-scan thread pool")
-});
+}
+
+fn get_or_build_scan_pool(
+    cache: &Mutex<Option<Arc<rayon::ThreadPool>>>,
+    build: impl FnOnce() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+) -> Result<Arc<rayon::ThreadPool>, ResolutionPrepStop> {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pool) = cached.as_ref() {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = Arc::new(build().map_err(|error| {
+        ResolutionPrepStop::Unavailable(format!(
+            "failed to build the usage-scan thread pool: {error}"
+        ))
+    })?);
+    *cached = Some(Arc::clone(&pool));
+    Ok(pool)
+}
+
+fn prepare_scan_pool(
+    analyzer: &dyn IAnalyzer,
+    context: &ScanUsagesExecutionContext,
+) -> Result<Arc<rayon::ThreadPool>, ResolutionPrepStop> {
+    crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(&context.cancellation))?;
+    heavy_scan_pool()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_usages_backend(
@@ -2623,39 +2668,34 @@ pub(crate) fn scan_usages_backend(
     include_same_owner: bool,
     context: &ScanUsagesExecutionContext,
 ) -> ScanUsagesResult {
-    if let Err(stop) =
-        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(&context.cancellation))
-    {
-        let reason = match &stop {
-            crate::result_incomplete::ResolutionPrepStop::TimeBudget => {
-                ScanUsagesIncompleteReason::TimeBudget
+    let pool = match prepare_scan_pool(analyzer, context) {
+        Ok(pool) => pool,
+        Err(stop) => {
+            let reason = match &stop {
+                ResolutionPrepStop::TimeBudget => ScanUsagesIncompleteReason::TimeBudget,
+                ResolutionPrepStop::Cancelled => ScanUsagesIncompleteReason::Cancelled,
+                ResolutionPrepStop::Unavailable(_) => ScanUsagesIncompleteReason::SemanticAnalysis,
+            };
+            let message = stop.to_string();
+            let mut entries = incomplete_requests(symbols, targets, reason);
+            for entry in &mut entries {
+                if let ScanUsagesWorkEntry::Incomplete {
+                    message: detail, ..
+                } = entry
+                {
+                    *detail = message.clone();
+                }
             }
-            crate::result_incomplete::ResolutionPrepStop::Cancelled => {
-                ScanUsagesIncompleteReason::Cancelled
-            }
-            crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => {
-                ScanUsagesIncompleteReason::SemanticAnalysis
-            }
-        };
-        let message = stop.to_string();
-        let mut entries = incomplete_requests(symbols, targets, reason);
-        for entry in &mut entries {
-            if let ScanUsagesWorkEntry::Incomplete {
-                message: detail, ..
-            } = entry
-            {
-                *detail = message.clone();
-            }
+            entries.sort_by_key(ScanUsagesWorkEntry::index);
+            return render_scan_usages_with_budget(
+                entries,
+                ScanUsagesQueryScope::new(analyzer, paths, include_tests).result_scope(),
+                surface,
+            );
         }
-        entries.sort_by_key(ScanUsagesWorkEntry::index);
-        return render_scan_usages_with_budget(
-            entries,
-            ScanUsagesQueryScope::new(analyzer, paths, include_tests).result_scope(),
-            surface,
-        );
-    }
+    };
     let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
-    HEAVY_SCAN_POOL.install(|| {
+    pool.install(|| {
         attribution.run(|| {
             let (entries, scope) = scan_usages_backend_on_pool(
                 analyzer,
@@ -3504,19 +3544,20 @@ pub(crate) fn scan_usage_reference_sites_by_location_with_context(
     if params.targets.is_empty() {
         return Vec::new();
     }
-    if let Err(stop) =
-        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(&context.cancellation))
-    {
-        return params
-            .targets
-            .into_iter()
-            .map(|target| ScanUsagesReferenceSites {
-                input: target,
-                files: Vec::new(),
-                incomplete_reason: Some(stop.to_string()),
-            })
-            .collect();
-    }
+    let pool = match prepare_scan_pool(analyzer, context) {
+        Ok(pool) => pool,
+        Err(stop) => {
+            return params
+                .targets
+                .into_iter()
+                .map(|target| ScanUsagesReferenceSites {
+                    input: target,
+                    files: Vec::new(),
+                    incomplete_reason: Some(stop.to_string()),
+                })
+                .collect();
+        }
+    };
     let targets = params
         .targets
         .into_iter()
@@ -3524,7 +3565,7 @@ pub(crate) fn scan_usage_reference_sites_by_location_with_context(
         .map(|(index, target)| ScanUsageRequest::target(index, target))
         .collect();
     let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
-    let (entries, scope) = HEAVY_SCAN_POOL.install(|| {
+    let (entries, scope) = pool.install(|| {
         attribution.run(|| {
             scan_usages_backend_on_pool(
                 analyzer,
@@ -4568,9 +4609,10 @@ fn require_ready(
         Ok(Outcome::StillPreparing { completed, total }) => {
             format!("resolution is still being prepared ({completed}/{total})")
         }
-        Ok(Outcome::NotPrepared { missing_count }) => {
-            format!("resolution is not prepared for {missing_count} file(s)")
-        }
+        Ok(Outcome::NotPrepared {
+            cause,
+            missing_count,
+        }) => cause.files_message(missing_count),
         Err(error) => format!("resolution preparation failed: {error}"),
     }))
 }
@@ -4676,7 +4718,7 @@ pub(crate) fn usage_graph_at_lines(
     use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
 
     let _timing = profiling::scope("usage_graph::selected_lines");
-    let _query = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+    let query = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
     let generation = analyzer.project().analysis_generation();
     let files = analyzer
         .analyzed_files()
@@ -4909,7 +4951,7 @@ pub(crate) fn usage_graph_at_lines(
             "selected-line graph was cancelled".into(),
         );
     }
-    if let Some(error) = _query.store_error() {
+    if let Some(error) = query.store_error() {
         return unavailable_usage_graph_result(
             analyzer,
             &UsageGraphPathDiagnostics::default(),
@@ -4965,7 +5007,7 @@ pub(crate) fn usage_graph_at_lines(
         // when the request is cancelled, which the check below reports.
         record_graph_skipped_callers(&mut result, graph.skipped_callers, cancellation);
     }
-    if let Some(error) = _query.store_error() {
+    if let Some(error) = query.store_error() {
         return unavailable_usage_graph_result(
             analyzer,
             &UsageGraphPathDiagnostics::default(),
@@ -4989,7 +5031,7 @@ pub(crate) fn usage_graph_at_lines(
             "workspace changed during selected-line graph finalization".into(),
         );
     }
-
+    crate::searchtools::summaries::fold_root_read_gap(&mut result, &query, Some(cancellation));
     result
 }
 
@@ -5178,7 +5220,7 @@ pub(crate) fn usage_graph_with_passes(
     // lookups across files -- 32.5k calls for 2.7k distinct names on the
     // issue #2679 reproduction, 12x pure repetition. It is also the scope that
     // sees a read the graph stages recorded but did not list (#15918).
-    let analyzer_query = AnalyzerQueryScope::new(analyzer);
+    let analyzer_query = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
     let mut result =
         usage_graph_in_request(analyzer, &analyzer_query, params, passes, cancellation);
     crate::searchtools::summaries::fold_root_read_gap(
@@ -5451,9 +5493,36 @@ fn usage_graph_in_request(
     // bindings keep their existing proof and completeness behavior.
     let mut edge_sites: UsageGraphEdgeSites = BTreeMap::new();
     let mut truncated_by_id: BTreeMap<DeclarationId, usize> = BTreeMap::new();
+    let mut capped_targets = Vec::new();
+    let mut record_truncation = |unit: CodeUnit, count: usize| {
+        truncated_by_id
+            .entry(unit.declaration_id())
+            .and_modify(|current| *current = (*current).max(count))
+            .or_insert_with(|| {
+                capped_targets.push(unit);
+                count
+            });
+    };
+    let keep_endpoint = |unit: &CodeUnit| {
+        test_files
+            .as_ref()
+            .is_none_or(|exclusion| match exclusion.excludes(unit.source()) {
+                Ok(true) => false,
+                Ok(false) => true,
+                Err(reason) => {
+                    analyzer.record_query_incomplete(reason.clone());
+                    classification_failures
+                        .lock()
+                        .unwrap()
+                        .push((rel_path_string(unit.source()), reason));
+                    false
+                }
+            })
+    };
     let definitions = AnalyzerDefinitionLookup::new(analyzer, Language::None);
     let mut endpoints_by_name: HashMap<(UsageEcosystem, String), Vec<CodeUnit>> =
         HashMap::default();
+    let mut non_graph_keys = HashSet::default();
     // `declarations` only grows within the depth loop (newly-discovered
     // targets are pushed onto it as the frontier expands), so the catalog
     // built from it is stable within one iteration and only needs rebuilding
@@ -5765,7 +5834,11 @@ fn usage_graph_in_request(
                 scoped_callers: &scoped_callers,
                 keep_file: &keep_file,
             };
-            match pass.edge_sites(&ctx) {
+            let sites = pass.edge_sites(&ctx);
+            if cancellation.is_cancelled() {
+                return cancelled();
+            }
+            match sites {
                 Some(brokk_bifrost_analysis::analyzer::languages::LanguageEdgeSites::Fqn(
                     result,
                 )) => {
@@ -5830,6 +5903,7 @@ fn usage_graph_in_request(
                         .edges
                         .keys()
                         .map(|(_, to)| to.fqn.clone())
+                        .chain(result.truncated.keys().map(|target| target.fqn.clone()))
                         .collect::<Vec<_>>();
                     for language in [Language::TypeScript, Language::JavaScript] {
                         definitions.prefetch_fqn_in_language(language, &target_fqns);
@@ -5842,20 +5916,30 @@ fn usage_graph_in_request(
                             .or_default()
                             .push(unit.clone());
                     }
+                    let scoped_targets = |file: &ProjectFile, fqn: &str| {
+                        graph_target_candidates(
+                            [Language::TypeScript, Language::JavaScript]
+                                .into_iter()
+                                .flat_map(|language| definitions.fqn_in_language(fqn, language))
+                                .filter(|unit| unit.source() == file),
+                        )
+                    };
                     for ((from, to), sites) in result.edges {
                         let callers = callers_by_key
                             .get(&(from.file.clone(), from.fqn.clone()))
                             .cloned()
                             .unwrap_or_default();
-                        let targets = [Language::TypeScript, Language::JavaScript]
-                            .into_iter()
-                            .flat_map(|language| definitions.fqn_in_language(&to.fqn, language))
-                            .filter(|unit| unit.source() == &to.file)
-                            .filter(is_graph_declaration)
-                            .collect::<Vec<_>>();
+                        let Some(targets) = scoped_targets(&to.file, &to.fqn) else {
+                            continue;
+                        };
                         let Some(caller) = unique_graph_unit(&callers) else {
                             incomplete.insert((
-                                "ambiguous_reference_source".to_string(),
+                                if callers.is_empty() {
+                                    "exact_reference_join_incomplete"
+                                } else {
+                                    "ambiguous_reference_source"
+                                }
+                                .to_string(),
                                 format!(
                                     "module-scoped source {} in {} was not one exact declaration",
                                     from.fqn,
@@ -5866,7 +5950,12 @@ fn usage_graph_in_request(
                         };
                         let Some(target) = unique_graph_unit(&targets) else {
                             incomplete.insert((
-                                "ambiguous_reference_target".to_string(),
+                                if targets.is_empty() {
+                                    "exact_reference_join_incomplete"
+                                } else {
+                                    "ambiguous_reference_target"
+                                }
+                                .to_string(),
                                 format!(
                                     "module-scoped target {} in {} was not one exact declaration",
                                     to.fqn,
@@ -5894,10 +5983,23 @@ fn usage_graph_in_request(
                             .extend(sites);
                     }
                     for (target, count) in result.truncated {
-                        legacy_truncated
-                            .entry((entry.ecosystem, target.fqn))
-                            .and_modify(|current| *current = (*current).max(count))
-                            .or_insert(count);
+                        // The scoped pass names the capped declaration by file.
+                        // Joining by FQN alone would confuse it with a namesake.
+                        let Some(targets) = scoped_targets(&target.file, &target.fqn) else {
+                            continue;
+                        };
+                        if let Some(unit) = unique_graph_unit(&targets) {
+                            record_truncation(unit, count);
+                        } else {
+                            incomplete.insert((
+                                "callsites_truncated".to_string(),
+                                format!(
+                                    "call sites were truncated for module-scoped target {} in {}, which was not one exact declaration",
+                                    target.fqn,
+                                    rel_path_string(&target.file)
+                                ),
+                            ));
+                        }
                     }
                 }
                 Some(
@@ -5927,16 +6029,9 @@ fn usage_graph_in_request(
             .chain(legacy_truncated.keys().cloned())
             .collect::<BTreeSet<_>>();
 
-        // Names with no local-layer match fall back to the relational store,
-        // one exact-name round trip per distinct name. On a large workspace
-        // that is thousands of sequential round trips; batch them into one
-        // call per language instead. See bifrost issue #15.
-        //
-        // Grouping every declaration by (ecosystem, fq_name) once turns both
-        // the "does this exist locally" check below and the endpoint lookup
-        // further down into O(1) map lookups instead of an O(declarations)
-        // scan repeated per endpoint key -- O(endpoint_keys * declarations)
-        // on a large workspace otherwise. See bifrost issue #15.
+        // A rooted layer can contain a namesake of a target in another file.
+        // Index local declarations once and batch all endpoint names per language
+        // so joining both sets needs no per-edge store round trip (bifrost#15).
         let mut declarations_by_key: HashMap<(UsageEcosystem, String), Vec<CodeUnit>> =
             HashMap::default();
         {
@@ -5951,18 +6046,16 @@ fn usage_graph_in_request(
                     .push(unit.clone());
             }
         }
-        let mut store_fallback_names: HashMap<Language, Vec<String>> = HashMap::default();
+        let mut store_endpoint_names: HashMap<Language, Vec<String>> = HashMap::default();
         for (ecosystem, to_name) in &endpoint_keys {
-            if !declarations_by_key.contains_key(&(*ecosystem, to_name.clone())) {
-                for language in ecosystem_languages(*ecosystem) {
-                    store_fallback_names
-                        .entry(*language)
-                        .or_default()
-                        .push(to_name.clone());
-                }
+            for language in ecosystem_languages(*ecosystem) {
+                store_endpoint_names
+                    .entry(*language)
+                    .or_default()
+                    .push(to_name.clone());
             }
         }
-        for (language, names) in store_fallback_names {
+        for (language, names) in store_endpoint_names {
             definitions.prefetch_fqn_in_language(language, &names);
         }
 
@@ -5976,36 +6069,44 @@ fn usage_graph_in_request(
                             .get(&(*ecosystem, to_name.clone()))
                             .cloned()
                             .unwrap_or_default();
-                        if endpoints.is_empty() {
-                            endpoints.extend(
-                                ecosystem_languages(*ecosystem)
-                                    .iter()
-                                    .flat_map(|language| {
-                                        definitions.fqn_in_language(to_name, *language)
-                                    })
-                                    .filter(is_graph_declaration)
-                                    .filter(|unit| {
-                                        test_files.as_ref().is_none_or(|exclusion| match exclusion
-                                            .excludes(unit.source())
-                                        {
-                                            Ok(true) => false,
-                                            Ok(false) => true,
-                                            Err(reason) => {
-                                                analyzer.record_query_incomplete(reason.clone());
-                                                classification_failures
-                                                    .lock()
-                                                    .unwrap()
-                                                    .push((rel_path_string(unit.source()), reason));
-                                                false
-                                            }
-                                        })
-                                    }),
-                            );
+                        let mut seen = HashSet::default();
+                        endpoints.retain(|unit| seen.insert(unit.declaration_id()));
+                        let candidates = graph_target_candidates(
+                            ecosystem_languages(*ecosystem).iter().flat_map(|language| {
+                                definitions.fqn_in_language(to_name, *language)
+                            }),
+                        );
+                        if candidates.is_none() && endpoints.is_empty() {
+                            non_graph_keys.insert((*ecosystem, to_name.clone()));
                         }
+                        endpoints.extend(
+                            candidates
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(keep_endpoint)
+                                .filter(|unit| seen.insert(unit.declaration_id())),
+                        );
                         endpoints
                     });
             }
         }
+
+        // Finalization uses only exact_by_site for authoritative scoped sites.
+        // The fallback scans already discard rows for those keys, so avoid
+        // triggering work and incomplete diagnostics on their behalf. The
+        // emptiness check skips building owned keys when no scoped pass ran.
+        let is_authoritative =
+            |site: &brokk_bifrost_core::analyzer::usages::inverted_edges::CallSite,
+             from: &str,
+             to: &str| {
+                !authoritative_exact_sites.is_empty()
+                    && authoritative_exact_sites.contains(&(
+                        site.path.clone(),
+                        site.line,
+                        from.to_owned(),
+                        to.to_owned(),
+                    ))
+            };
 
         // The structural exact table below is only ever probed at the site
         // keys of AMBIGUOUS legacy edges (unique_graph_unit is None), so the
@@ -6015,10 +6116,13 @@ fn usage_graph_in_request(
         // reproduction, most of the diff's whole cost.
         let structural_exact_sites: Vec<(ProjectFile, BTreeSet<usize>)> = {
             let mut by_file: BTreeMap<ProjectFile, BTreeSet<usize>> = BTreeMap::new();
-            for ((ecosystem, _from_name, to_name), sites) in &legacy_edges {
+            for ((ecosystem, from_name, to_name), sites) in &legacy_edges {
                 let endpoint_key = (*ecosystem, to_name.clone());
                 if unique_graph_unit(&endpoints_by_name[&endpoint_key]).is_none() {
                     for site in sites {
+                        if is_authoritative(site, from_name, to_name) {
+                            continue;
+                        }
                         if let Some(file) = scan_files_by_path.get(&site.path) {
                             by_file.entry(file.clone()).or_default().insert(site.line);
                         }
@@ -6139,6 +6243,12 @@ fn usage_graph_in_request(
         for ((ecosystem, from_name, to_name), sites) in &legacy_edges {
             let endpoint_key = (*ecosystem, to_name.clone());
             if unique_graph_unit(&endpoints_by_name[&endpoint_key]).is_none() {
+                if sites
+                    .iter()
+                    .all(|site| is_authoritative(site, from_name, to_name))
+                {
+                    continue;
+                }
                 let index = *target_indices.entry(endpoint_key).or_insert_with(|| {
                     let index = ambiguous_targets.len();
                     ambiguous_targets.push(AmbiguousTarget {
@@ -6152,7 +6262,7 @@ fn usage_graph_in_request(
             }
         }
 
-        if !ambiguous_targets.is_empty() {
+        if !structural_exact_sites.is_empty() {
             let structural =
                 ReferenceEngine::new().scan_file_edges_at_lines(analyzer, &structural_exact_sites);
             if !structural.completeness.is_complete() {
@@ -6161,24 +6271,15 @@ fn usage_graph_in_request(
                     "structural exact reference attribution was incomplete".to_string(),
                 ));
             }
-            for row in structural.edges {
-                let Some(source) = row.site.enclosing.as_ref() else {
-                    continue;
-                };
-                let site_key = (
-                    rel_path_string(&row.site.file),
-                    row.site.range.start_line,
-                    source.fq_name(),
-                    row.target.fq_name(),
-                );
-                if authoritative_exact_sites.contains(&site_key) {
-                    continue;
-                }
+            let (sites, vetoed) =
+                exact_sites_from_reference_rows(structural.edges, &authoritative_exact_sites);
+            for (site_key, pairs) in sites {
                 structural_exact_by_site
                     .entry(site_key)
                     .or_default()
-                    .insert((source.declaration_id(), row.target_id()));
+                    .extend(pairs);
             }
+            veto_exact_sites(&mut structural_exact_by_site, vetoed);
         }
 
         struct AmbiguousTargetResult {
@@ -6189,6 +6290,7 @@ fn usage_graph_in_request(
             new_exact_by_site: Vec<(UsageGraphSiteKey, BTreeSet<UsageGraphEndpointPair>)>,
             new_pending_slow_path: Vec<(ProjectFile, DeferredSlowPathSite)>,
             new_inverse_exact_by_site: UsageGraphExactSites,
+            vetoed_inverse_sites: HashSet<UsageGraphSiteKey>,
             incomplete_reasons: Vec<(String, String)>,
         }
         // The bounded semantic pass deliberately aggregates by its legacy
@@ -6204,7 +6306,18 @@ fn usage_graph_in_request(
         // possibly need to see another worker's (still pending) insertion.
         let authoritative_exact_sites_snapshot = &authoritative_exact_sites;
         let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
-        let results: Vec<AmbiguousTargetResult> = HEAVY_SCAN_POOL.install(|| attribution.run(|| {
+        let pool = match heavy_scan_pool() {
+            Ok(pool) => pool,
+            Err(stop) => {
+                return unavailable_usage_graph_result(
+                    analyzer,
+                    &path_diagnostics,
+                    "analysis_incomplete",
+                    stop.to_string(),
+                );
+            }
+        };
+        let results: Vec<AmbiguousTargetResult> = pool.install(|| attribution.run(|| {
             let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
             ambiguous_targets
                 .par_iter()
@@ -6303,30 +6416,16 @@ fn usage_graph_in_request(
                         incomplete_reasons.push((
                             "exact_reference_join_incomplete".to_string(),
                             format!(
-                                "exact reference attribution was incomplete for ambiguous target {}",
+                                "exact reference attribution was incomplete for target {}",
                                 target.to_name
                             ),
                         ));
                     }
-                    let mut new_inverse_exact_by_site = UsageGraphExactSites::default();
-                    for row in exact.edges {
-                        let Some(source) = row.site.enclosing.as_ref() else {
-                            continue;
-                        };
-                        let site_key = (
-                            rel_path_string(&row.site.file),
-                            row.site.range.start_line,
-                            source.fq_name(),
-                            row.target.fq_name(),
+                    let (new_inverse_exact_by_site, vetoed_inverse_sites) =
+                        exact_sites_from_reference_rows(
+                            exact.edges,
+                            authoritative_exact_sites_snapshot,
                         );
-                        if authoritative_exact_sites_snapshot.contains(&site_key) {
-                            continue;
-                        }
-                        new_inverse_exact_by_site
-                            .entry(site_key)
-                            .or_default()
-                            .insert((source.declaration_id(), row.target_id()));
-                    }
 
                     AmbiguousTargetResult {
                         ecosystem: target.ecosystem,
@@ -6336,6 +6435,7 @@ fn usage_graph_in_request(
                         new_exact_by_site,
                         new_pending_slow_path,
                         new_inverse_exact_by_site,
+                        vetoed_inverse_sites,
                         incomplete_reasons,
                     }
                 }))
@@ -6344,6 +6444,7 @@ fn usage_graph_in_request(
 
         let mut endpoints_by_target: HashMap<(UsageEcosystem, String), Vec<CodeUnit>> =
             HashMap::default();
+        let mut vetoed_inverse_sites = HashSet::default();
         for result in results {
             for site_key in result.new_authoritative_sites {
                 authoritative_exact_sites.insert(site_key);
@@ -6360,11 +6461,13 @@ fn usage_graph_in_request(
                     .or_default()
                     .extend(pairs);
             }
+            vetoed_inverse_sites.extend(result.vetoed_inverse_sites);
             for reason in result.incomplete_reasons {
                 incomplete.insert(reason);
             }
             endpoints_by_target.insert((result.ecosystem, result.to_name), result.endpoints);
         }
+        veto_exact_sites(&mut inverse_exact_by_site, vetoed_inverse_sites);
 
         // Batch every deferred slow-path site, one `resolve_definition_batch_with_source`
         // call per file instead of one per edge (see the comment above
@@ -6424,7 +6527,7 @@ fn usage_graph_in_request(
                         continue;
                     };
                     let source_id = layer_catalog.nodes[source_index].key.id.clone();
-                    let mut resolved_targets = outcome
+                    for target in outcome
                         .definitions
                         .iter()
                         .filter(|unit| unit.fq_name() == pending.to_name)
@@ -6434,14 +6537,11 @@ fn usage_graph_in_request(
                                 &unit.declaration_id(),
                             )
                         })
-                        .collect::<Vec<_>>();
-                    resolved_targets.sort_by_key(CodeUnit::declaration_id);
-                    resolved_targets.dedup_by_key(|unit| unit.declaration_id());
-                    if let Some(target) = resolved_targets.first() {
+                    {
                         point_pairs.insert((source_id.clone(), target.declaration_id()));
                     }
                 }
-                if point_pairs.len() == 1 {
+                if !point_pairs.is_empty() {
                     point_exact_by_site
                         .entry(pending.site_key.clone())
                         .or_default()
@@ -6451,15 +6551,13 @@ fn usage_graph_in_request(
         }
 
         for ((ecosystem, from_name, to_name), sites) in legacy_edges {
+            let key = (ecosystem, to_name.clone());
             let endpoints = endpoints_by_target
-                .get(&(ecosystem, to_name.clone()))
+                .get(&key)
+                .or_else(|| endpoints_by_name.get(&key))
                 .cloned()
-                .unwrap_or_else(|| {
-                    endpoints_by_name
-                        .get(&(ecosystem, to_name.clone()))
-                        .cloned()
-                        .unwrap_or_default()
-                });
+                .unwrap_or_default();
+            let unique_target = std::cell::LazyCell::new(|| unique_graph_unit(&endpoints));
             for site in sites {
                 let site_key = (
                     site.path.clone(),
@@ -6543,6 +6641,13 @@ fn usage_graph_in_request(
                                 .map(|index| layer_catalog.nodes[index].primary.clone())
                         })
                 };
+                if non_graph_keys.contains(&key)
+                    && endpoints.is_empty()
+                    && !has_exact_evidence
+                    && !site.exact_targets.iter().any(is_graph_declaration)
+                {
+                    continue;
+                }
                 if resolved_pairs.is_empty()
                     && logical_family_edges.contains(&(
                         ecosystem,
@@ -6570,16 +6675,23 @@ fn usage_graph_in_request(
                         if !frontier.contains(&caller.declaration_id()) {
                             return None;
                         }
-                        let target = unique_graph_unit(&endpoints)?;
+                        let target = unique_target.as_ref()?;
                         Some((caller.declaration_id(), target.declaration_id()))
                     })();
                     resolved_pairs.extend(fallback);
                 }
                 if resolved_pairs.is_empty() {
-                    incomplete.insert((
-                        "ambiguous_reference_target".to_string(),
-                        "one or more semantic edges could not be joined to one exact declaration; ambiguous edges were omitted".to_string(),
-                    ));
+                    if !endpoints.is_empty() && unique_target.is_none() {
+                        incomplete.insert((
+                            "ambiguous_reference_target".to_string(),
+                            "one or more semantic edges could not be joined to one exact declaration; ambiguous edges were omitted".to_string(),
+                        ));
+                    } else {
+                        incomplete.insert((
+                            "exact_reference_join_incomplete".to_string(),
+                            "one or more semantic edges could not be joined to one exact declaration".to_string(),
+                        ));
+                    }
                     continue;
                 }
                 for (resolved_from_id, resolved_to_id) in resolved_pairs {
@@ -6587,9 +6699,28 @@ fn usage_graph_in_request(
                         .index_for_id(&resolved_from_id)
                         .map(|index| layer_catalog.nodes[index].primary.clone())
                     else {
+                        // Authoritative pairs name graph declarations, so a
+                        // join miss loses an edge. Other evidence can name
+                        // declarations the graph omits by design, like fields.
+                        if authoritative_exact_sites.contains(&site_key) {
+                            incomplete.insert((
+                                "exact_reference_join_incomplete".to_string(),
+                                format!(
+                                    "resolved source {from_name} could not be joined to a graph node"
+                                ),
+                            ));
+                        }
                         continue;
                     };
                     let Some(target_node) = graph_node_for_id(&endpoints, &resolved_to_id) else {
+                        if authoritative_exact_sites.contains(&site_key) {
+                            incomplete.insert((
+                                "exact_reference_join_incomplete".to_string(),
+                                format!(
+                                    "resolved target {to_name} could not be joined to a graph node"
+                                ),
+                            ));
+                        }
                         continue;
                     };
                     let target = target_node.primary;
@@ -6635,20 +6766,20 @@ fn usage_graph_in_request(
                 }
             }
         }
-        for ((ecosystem, target_name), count) in legacy_truncated {
+        for (key, count) in legacy_truncated {
             let endpoints = endpoints_by_name
-                .get(&(ecosystem, target_name.clone()))
-                .cloned()
-                .unwrap_or_default();
-            if let Some(target) = unique_graph_unit(&endpoints) {
-                truncated_by_id
-                    .entry(target.declaration_id())
-                    .and_modify(|current| *current = (*current).max(count))
-                    .or_insert(count);
+                .get(&key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(target) = unique_graph_unit(endpoints) {
+                record_truncation(target, count);
             } else {
                 incomplete.insert((
                     "callsites_truncated".to_string(),
-                    format!("call sites were truncated for ambiguous target {target_name}"),
+                    format!(
+                        "call sites were truncated for target {}, which was not one exact declaration",
+                        key.1
+                    ),
                 ));
             }
         }
@@ -6723,6 +6854,56 @@ fn usage_graph_in_request(
             && is_graph_declaration(target)
         {
             declarations.push((target.clone(), primary_range(analyzer, target)));
+        }
+    }
+    // A capped header prototype can displace a selected definition as the
+    // catalog primary, invalidating edges already keyed by the definition.
+    // Ask the catalog itself to group just the affected names. Preserve any
+    // existing representative and add only genuinely missing endpoints.
+    if !capped_targets.is_empty() {
+        let names = capped_targets
+            .iter()
+            .map(CodeUnit::fq_name_str)
+            .collect::<HashSet<_>>();
+        let mut present = HashSet::default();
+        let mut candidates = Vec::new();
+        for (unit, _) in &declarations {
+            if names.contains(unit.fq_name_str()) {
+                present.insert(unit.declaration_id());
+                candidates.push((unit.clone(), None));
+            }
+        }
+        candidates.extend(
+            capped_targets
+                .into_iter()
+                .filter(keep_endpoint)
+                .map(|unit| (unit, None)),
+        );
+        let Some(groups) =
+            WorkspaceUsageCatalog::from_declarations(candidates, Default::default(), cancellation)
+        else {
+            return cancelled();
+        };
+        for group in groups.nodes {
+            let Some(count) = group
+                .declaration_ids
+                .iter()
+                .filter_map(|id| truncated_by_id.remove(id))
+                .max()
+            else {
+                continue;
+            };
+            if let Some(id) = group
+                .declaration_ids
+                .iter()
+                .find(|id| present.contains(*id))
+            {
+                truncated_by_id.insert(id.clone(), count);
+            } else {
+                truncated_by_id.insert(group.key.id, count);
+                let range = primary_range(analyzer, &group.primary);
+                declarations.push((group.primary, range));
+            }
         }
     }
     let Some(catalog) = WorkspaceUsageCatalog::from_declarations(
@@ -7089,25 +7270,30 @@ fn finalize_usage_graph_result(
                 .or_insert(sites.len());
         }
     }
-    let truncated_ids = truncated_by_id.keys().cloned().collect::<HashSet<_>>();
-    for (id, total_callsites) in &truncated_by_id {
-        // Not every truncated id is a graph node. Inbound edge endpoints were pushed into
-        // `declarations` and are cataloged, but `legacy_truncated` targets are resolved by name and
-        // may have had every edge dropped by the call-site cap. Preserve the incompleteness signal
-        // when such a target has no node instead of aborting the caller.
-        let Some(index) = catalog.index_for_id(id) else {
+    // Several declaration IDs can resolve to one public node. Use its
+    // catalog index for both the reported count and inbound edge suppression.
+    let mut truncated_by_node: HashMap<usize, usize> = HashMap::default();
+    for (id, total_callsites) in truncated_by_id {
+        // An excluded endpoint can still be absent. Keep the gap explicit.
+        let Some(index) = catalog.index_for_id(&id) else {
             incomplete.insert((
                 "callsites_truncated".to_string(),
                 format!("call sites were truncated for {id:?}, which is not a usage-graph node"),
             ));
             continue;
         };
+        truncated_by_node
+            .entry(index)
+            .and_modify(|current| *current = (*current).max(total_callsites))
+            .or_insert(total_callsites);
+    }
+    for (&index, &total_callsites) in &truncated_by_node {
         let node = &catalog.nodes[index];
         truncated_symbols.push(UsageGraphTruncatedSymbol {
-            node_id: id.clone(),
+            node_id: node.key.id.clone(),
             fqn: node.key.fqn.clone(),
             language: node.language_label().to_string(),
-            total_callsites: *total_callsites,
+            total_callsites,
             limit: max_callsites,
         });
     }
@@ -7120,7 +7306,11 @@ fn finalize_usage_graph_result(
 
     let mut edges = Vec::new();
     for ((from_id, to_id), (from, to, mut sites, proof)) in edge_sites {
-        if truncated_ids.contains(&to_id) {
+        if !truncated_by_node.is_empty()
+            && catalog
+                .index_for_id(&to_id)
+                .is_some_and(|index| truncated_by_node.contains_key(&index))
+        {
             continue;
         }
         sites.sort();
@@ -7445,6 +7635,66 @@ fn ecosystem_languages(ecosystem: UsageEcosystem) -> &'static [Language] {
         UsageEcosystem::Ruby => &[Language::Ruby],
         UsageEcosystem::Unknown => &[],
     }
+}
+
+/// Fold reference rows into exact-site evidence for the usage-graph join.
+/// A proven row names its target. An unproven row is only a candidate, so it
+/// never names a target: its site is returned as vetoed instead.
+fn exact_sites_from_reference_rows(
+    rows: Vec<brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceEdgeRow>,
+    authoritative_sites: &HashSet<UsageGraphSiteKey>,
+) -> (UsageGraphExactSites, HashSet<UsageGraphSiteKey>) {
+    let mut sites = UsageGraphExactSites::default();
+    let mut vetoed = HashSet::default();
+    for row in rows {
+        let Some(source) = row.site.enclosing.as_ref() else {
+            continue;
+        };
+        let site_key = (
+            rel_path_string(&row.site.file),
+            row.site.range.start_line,
+            source.fq_name(),
+            row.target.fq_name(),
+        );
+        if authoritative_sites.contains(&site_key) {
+            continue;
+        }
+        if row.proof == UsageProof::Proven {
+            sites
+                .entry(site_key)
+                .or_default()
+                .insert((source.declaration_id(), row.target_id()));
+        } else {
+            vetoed.insert(site_key);
+        }
+    }
+    (sites, vetoed)
+}
+
+/// Leave each vetoed site with an entry but no pair. The final join then
+/// selects no target there, and the entry still blocks the weaker evidence
+/// tiers and the unique-endpoint fallback.
+fn veto_exact_sites(
+    sites: &mut UsageGraphExactSites,
+    vetoed: impl IntoIterator<Item = UsageGraphSiteKey>,
+) {
+    for site_key in vetoed {
+        sites.insert(site_key, BTreeSet::new());
+    }
+}
+
+/// Only a nonempty lookup consisting entirely of excluded declarations
+/// proves the target is outside the graph. A miss still needs attribution.
+fn graph_target_candidates(units: impl Iterator<Item = CodeUnit>) -> Option<Vec<CodeUnit>> {
+    let mut found = false;
+    let mut candidates = Vec::new();
+    for unit in units {
+        found = true;
+        if is_graph_declaration(&unit) {
+            candidates.push(unit);
+        }
+    }
+    (!found || !candidates.is_empty()).then_some(candidates)
 }
 
 fn unique_graph_unit(units: &[CodeUnit]) -> Option<CodeUnit> {
@@ -8755,7 +9005,11 @@ fn attach_model_relations_to_entries(
             &mut undecided,
             tests.as_deref(),
         );
-        if !undecided.sites.is_empty() || !undecided.sources.is_empty() {
+        if undecided.inventory_incomplete
+            || !undecided.files.is_empty()
+            || !undecided.sites.is_empty()
+            || !undecided.sources.is_empty()
+        {
             let cancelled =
                 brokk_bifrost_analysis::analyzer::semantic_model::overlay::search_cancelled(None)
                     || undecided.sites.iter().any(|site| match &site.reason {
@@ -8780,6 +9034,22 @@ fn attach_model_relations_to_entries(
                     .mark_incomplete(ScanUsagesIncompleteReason::SemanticAnalysis);
             }
             withdraw_absence(entry);
+            if undecided.inventory_incomplete {
+                entry.notes.push(
+                    "The source file listing may omit files of this language, so model references could not all be searched; absence could not be verified."
+                        .to_owned(),
+                );
+            }
+            // Count-only, as for sites: the paths grow with the workspace and
+            // the response budget cannot shed notes.
+            undecided.files.sort();
+            undecided.files.dedup();
+            if !undecided.files.is_empty() {
+                entry.notes.push(format!(
+                    "Model reference candidates could not be read in {} files; absence could not be verified.",
+                    undecided.files.len()
+                ));
+            }
             undecided
                 .sites
                 .sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
@@ -9099,6 +9369,12 @@ fn attach_model_relations_to_entry(
 
 #[derive(Default)]
 struct UndecidedModelReferences {
+    /// One listing per language for the entry. Each entry lists again under
+    /// its own query scope, which owns that entry's read completion.
+    listings:
+        HashMap<Language, brokk_bifrost_analysis::analyzer::i_analyzer::LanguageSourceListing>,
+    inventory_incomplete: bool,
+    files: Vec<String>,
     sites: Vec<UndecidedModelSite>,
     sources: Vec<String>,
 }
@@ -9110,6 +9386,7 @@ struct UndecidedModelSite {
     reason: UndecidedModelSiteReason,
 }
 
+#[derive(Clone)]
 enum UndecidedModelSiteReason {
     Lookup(Option<crate::searchtools::DefinitionLookupIncompleteReason>),
     TestClassification(brokk_bifrost_analysis::analyzer::QueryReadIncomplete),
@@ -9126,160 +9403,136 @@ fn authored_model_references(
 
     use brokk_bifrost_core::analyzer::structural::kinds::Role;
 
-    use crate::searchtools::navigation::DefinitionReferenceQuery;
-
-    use crate::searchtools::navigation::GetDefinitionParams;
-
-    use crate::searchtools::navigation::get_definitions_by_location;
-
-    if symbol.language == "go" {
-        // Go sites are unclassified and include_tests is not applied there; see #22367.
-        return go_authored_model_references(analyzer, overlay, symbol);
-    }
     if !symbol.externally_visible() {
         return Vec::new();
     }
+    if symbol.language == "go" {
+        // The Go walker reads indexed source with its own parser, so it needs
+        // no provider's analyzed-file inventory.
+        let files = model_reference_files(analyzer, symbol, Vec::new(), tests, undecided);
+        return go_authored_model_references(analyzer, overlay, symbol, files, undecided, tests);
+    }
 
-    // Only Rust activates model-generated functions; its support owns the test.
-    let symbol_is_generated_function = symbol.language == "rust"
-        && brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
-            Language::Rust,
-            "is_generated_function",
-        )
-        .is_some_and(|support| support.is_generated_function(symbol));
+    let symbol_is_generated_function = is_generated_model_function(symbol);
     let mut grouped = BTreeMap::<String, Vec<UsageLocation>>::new();
-    for provider in analyzer
+    let provider = analyzer
         .structural_fact_providers()
         .into_iter()
-        .filter(|provider| provider.structural_language().config_label() == symbol.language)
+        .find(|provider| provider.structural_language().config_label() == symbol.language);
+    let provided = provider
+        .as_ref()
+        .map(|provider| provider.structural_files())
+        .unwrap_or_default();
+    let files = model_reference_files(analyzer, symbol, provided, tests, undecided);
+    for file in files {
+        let Some(facts) = provider
+            .as_ref()
+            .and_then(|provider| provider.structural_facts(&file))
+        else {
+            record_unreadable_model_reference_file(analyzer, &file, tests, undecided);
+            continue;
+        };
+        let mut spans = Vec::new();
+        for (index, node) in facts.nodes().iter().enumerate() {
+            if !node.kind.satisfies(NormalizedKind::Call)
+                && node.kind != NormalizedKind::FieldAccess
+            {
+                continue;
+            }
+            let node_id = u32::try_from(index).expect("structural fact IDs fit u32");
+            if let Some(name) = node.name
+                && (symbol_is_generated_function || name.text(facts.source()) == symbol.name)
+            {
+                spans.push(name);
+            }
+            spans.extend(
+                facts
+                    .roles(node_id)
+                    .iter()
+                    .filter(|target| target.role == Role::Kwarg)
+                    .filter_map(|target| target.keyword)
+                    .filter(|keyword| keyword.text(facts.source()) == symbol.name),
+            );
+        }
+        probe_model_reference_sites(
+            analyzer,
+            symbol,
+            &file,
+            facts.source(),
+            spans,
+            tests,
+            undecided,
+            &mut grouped,
+        );
+    }
+    model_reference_groups(grouped)
+}
+
+/// The files a model-reference walk over `symbol`'s language reads: the
+/// language's listed sources plus `provided`, the files the walk's provider
+/// holds facts for (C++ adopts headers by include). Listing omissions that may
+/// hide a source of the language are recorded as gaps rather than skipped.
+/// Files the read-free path rule excludes are left out, so they record no gap.
+fn model_reference_files(
+    analyzer: &dyn IAnalyzer,
+    symbol: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbol,
+    mut files: Vec<ProjectFile>,
+    tests: Option<&TestFileExclusion<'_>>,
+    undecided: &mut UndecidedModelReferences,
+) -> Vec<ProjectFile> {
+    if let Some(language) = Language::from_config_label(&symbol.language)
+        .filter(|language| language.config_label() == symbol.language)
     {
-        let mut files = provider.structural_files();
-        files.sort();
-        files.dedup();
-        for file in files {
-            let Some(facts) = provider.structural_facts(&file) else {
-                continue;
-            };
-            let mut spans = Vec::new();
-            for (index, node) in facts.nodes().iter().enumerate() {
-                if !node.kind.satisfies(NormalizedKind::Call)
-                    && node.kind != NormalizedKind::FieldAccess
-                {
-                    continue;
-                }
-                let node_id = u32::try_from(index).expect("structural fact IDs fit u32");
-                if let Some(name) = node.name
-                    && (symbol_is_generated_function || name.text(facts.source()) == symbol.name)
-                {
-                    spans.push(name);
-                }
-                spans.extend(
-                    facts
-                        .roles(node_id)
-                        .iter()
-                        .filter(|target| target.role == Role::Kwarg)
-                        .filter_map(|target| target.keyword)
-                        .filter(|keyword| keyword.text(facts.source()) == symbol.name),
-                );
-            }
-            spans.sort_by_key(|span| (span.start_byte, span.end_byte));
-            spans.dedup();
-            if spans.is_empty() {
-                continue;
-            }
-            if let Some(tests) = tests {
-                match tests.excludes(&file) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(reason) => {
-                        analyzer.record_query_incomplete(reason.clone());
-                        for span in &spans {
-                            let (line, column) = facts.line_column_of_byte(span.start_byte);
-                            undecided.sites.push(UndecidedModelSite {
-                                path: brokk_bifrost_core::path_utils::rel_path_string(&file),
-                                line,
-                                column,
-                                reason: UndecidedModelSiteReason::TestClassification(
-                                    reason.clone(),
-                                ),
-                            });
-                        }
-                        continue;
-                    }
-                }
-            }
-            let lines = facts.source().lines().collect::<Vec<_>>();
-            for span in spans {
-                let (line, column) = facts.line_column_of_byte(span.start_byte);
-                let result = get_definitions_by_location(
-                    analyzer,
-                    GetDefinitionParams {
-                        references: vec![DefinitionReferenceQuery {
-                            path: file.rel_path().to_string_lossy().replace('\\', "/"),
-                            line: Some(line),
-                            column: Some(column),
-                        }],
-                    },
-                );
-                let resolves_to_symbol = result.results.first().is_some_and(|result| {
-                    result.definitions.iter().any(|candidate| {
-                        candidate
-                            .semantic_model
-                            .as_ref()
-                            .is_some_and(|provenance| provenance.record_id == symbol.id)
-                    })
-                });
-                let site_result = result.results.first();
-                // Generated-function site decisions are resolver-owned; tracked in #22354.
-                if !symbol_is_generated_function
-                    && !site_result.is_some_and(|result| {
-                        result.completion.is_complete()
-                            && crate::searchtools::definitions::definition_status_proves_targets(
-                                &result.status,
-                            )
-                    })
-                {
-                    undecided.sites.push(UndecidedModelSite {
-                        path: brokk_bifrost_core::path_utils::rel_path_string(&file),
-                        line,
-                        column,
-                        reason: UndecidedModelSiteReason::Lookup(
-                            site_result.and_then(|result| result.completion.incomplete_reason()),
-                        ),
-                    });
-                }
-                if !resolves_to_symbol {
-                    continue;
-                }
-                let range = brokk_bifrost_core::analyzer::model::Range {
-                    start_byte: span.start_byte,
-                    end_byte: span.end_byte,
-                    start_line: line,
-                    end_line: facts.line_of_byte(span.end_byte),
-                };
-                let enclosing = analyzer
-                    .enclosing_code_unit(&file, &range)
-                    .map(|unit| unit.fq_name())
-                    .unwrap_or_default();
-                grouped
-                    .entry(brokk_bifrost_core::path_utils::rel_path_string(&file))
-                    .or_default()
-                    .push(UsageLocation {
-                        line,
-                        column: Some(column),
-                        end_line: Some(range.end_line),
-                        end_column: Some(column.saturating_add(span.end_byte - span.start_byte)),
-                        enclosing,
-                        kind: None,
-                        reason_kind: None,
-                        snippet: lines
-                            .get(line.saturating_sub(1))
-                            .map(|line| (*line).to_owned()),
-                        confidence: 1.0,
-                    });
+        let listing = undecided.listings.entry(language).or_insert_with(|| {
+            brokk_bifrost_analysis::analyzer::i_analyzer::language_source_listing(
+                analyzer, language,
+            )
+        });
+        files.extend(listing.files.iter().cloned());
+        // A provider can read a path the extension-classified listing left
+        // out (C++ adopts a linked header by include), so that path is read.
+        let read = files
+            .iter()
+            .map(|file| file.rel_path())
+            .collect::<HashSet<_>>();
+        let unread = listing
+            .unavailable_paths
+            .iter()
+            .filter(|path| !read.contains(path.as_path()))
+            .cloned()
+            .collect::<Vec<_>>();
+        undecided.inventory_incomplete |= listing.domain_open;
+        let root = analyzer.project().root();
+        for path in unread {
+            let file = ProjectFile::new(root.to_path_buf(), path);
+            if !path_excludes_model_reference_file(&file, tests) {
+                record_unreadable_model_reference_file(analyzer, &file, tests, undecided);
             }
         }
     }
+    files.sort();
+    files.dedup();
+    files.retain(|file| !path_excludes_model_reference_file(file, tests));
+    files
+}
+
+// An unreadable file has no candidate set, but a test-excluded file is outside
+// the requested scope whatever it holds. An unknown verdict keeps it.
+fn record_unreadable_model_reference_file(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    tests: Option<&TestFileExclusion<'_>>,
+    undecided: &mut UndecidedModelReferences,
+) {
+    match tests.map(|tests| tests.excludes(file)) {
+        Some(Ok(true)) => return,
+        Some(Err(reason)) => analyzer.record_query_incomplete(reason),
+        Some(Ok(false)) | None => {}
+    }
+    undecided.files.push(rel_path_string(file));
+}
+
+fn model_reference_groups(grouped: BTreeMap<String, Vec<UsageLocation>>) -> Vec<UsageFileGroup> {
     grouped
         .into_iter()
         .map(|(path, mut hits)| {
@@ -9293,36 +9546,190 @@ fn authored_model_references(
         .collect()
 }
 
+/// Whether the read-free path rule alone excludes `file` from a non-test
+/// scan. A walker checks it before reading the file, so a failed read of an
+/// excluded file records no gap. Other verdicts wait for the candidate set.
+fn path_excludes_model_reference_file(
+    file: &ProjectFile,
+    tests: Option<&TestFileExclusion<'_>>,
+) -> bool {
+    tests.is_some()
+        && test_paths::is_test_like_path(&rel_path_string(file), language_for_file(file))
+}
+
+fn is_generated_model_function(
+    symbol: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbol,
+) -> bool {
+    // Only Rust activates model-generated functions; its support owns the test.
+    symbol.language == "rust"
+        && brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+            Language::Rust,
+            "is_generated_function",
+        )
+        .is_some_and(|support| support.is_generated_function(symbol))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_model_reference_sites(
+    analyzer: &dyn IAnalyzer,
+    symbol: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbol,
+    file: &ProjectFile,
+    source: &str,
+    mut spans: Vec<brokk_bifrost_core::analyzer::structural::facts::Span>,
+    tests: Option<&TestFileExclusion<'_>>,
+    undecided: &mut UndecidedModelReferences,
+    grouped: &mut BTreeMap<String, Vec<UsageLocation>>,
+) {
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetDefinitionParams, get_definitions_by_location,
+    };
+    use brokk_bifrost_core::text_utils::{
+        LineColumnCursor, compute_line_starts, line_column_for_offset,
+    };
+
+    if spans.is_empty() {
+        return;
+    }
+    let classification_error = match tests.map(|tests| tests.excludes(file)) {
+        Some(Ok(true)) => return,
+        Some(Err(reason)) => {
+            analyzer.record_query_incomplete(reason.clone());
+            Some(reason)
+        }
+        _ => None,
+    };
+    spans.sort_by_key(|span| (span.start_byte, span.end_byte));
+    spans.dedup();
+    let path = brokk_bifrost_core::path_utils::rel_path_string(file);
+    let starts = compute_line_starts(source);
+    let mut cursor = LineColumnCursor::new(source, &starts);
+    // Navigation resolves the query path with this resolver, which trims and
+    // normalizes it. A path that names another file cannot answer for this one.
+    let path_reason = match classification_error {
+        Some(reason) => Some(UndecidedModelSiteReason::TestClassification(reason)),
+        None => match WorkspaceFileResolver::for_analyzer(analyzer).resolve_literal(&path) {
+            ResolvedFileInput::File(resolved) if resolved == *file => None,
+            _ => Some(UndecidedModelSiteReason::Lookup(None)),
+        },
+    };
+    if let Some(reason) = path_reason {
+        for span in spans {
+            let (line, column) = cursor.position(span.start_byte);
+            undecided.sites.push(UndecidedModelSite {
+                path: path.clone(),
+                line,
+                column,
+                reason: reason.clone(),
+            });
+        }
+        return;
+    }
+    let symbol_is_generated_function = is_generated_model_function(symbol);
+    let lines = source.lines().collect::<Vec<_>>();
+    for chunk in spans.chunks(crate::searchtools::DEFINITION_LOOKUP_MAX_REFERENCES) {
+        let positions = chunk
+            .iter()
+            .map(|span| cursor.position(span.start_byte))
+            .collect::<Vec<_>>();
+        let references = positions
+            .iter()
+            .map(|&(line, column)| DefinitionReferenceQuery {
+                path: path.clone(),
+                line: Some(line),
+                column: Some(column),
+            })
+            .collect();
+        let lookup = get_definitions_by_location(analyzer, GetDefinitionParams { references });
+        assert_eq!(
+            lookup.results.len(),
+            chunk.len(),
+            "one result per uncancelled definition query"
+        );
+        for ((span, (line, column)), result) in chunk.iter().zip(positions).zip(lookup.results) {
+            // Generated-function site decisions are resolver-owned; tracked in #22354.
+            if !(symbol_is_generated_function
+                || (result.completion.is_complete()
+                    && crate::searchtools::definitions::definition_status_proves_targets(
+                        &result.status,
+                    )))
+            {
+                undecided.sites.push(UndecidedModelSite {
+                    path: path.clone(),
+                    line,
+                    column,
+                    reason: UndecidedModelSiteReason::Lookup(result.completion.incomplete_reason()),
+                });
+            }
+            if !result.definitions.iter().any(|candidate| {
+                candidate
+                    .semantic_model
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.record_id == symbol.id)
+            }) {
+                continue;
+            }
+            // Counting from the start position keeps many hits on one line linear.
+            let text = &source[span.start_byte..span.end_byte];
+            let (end_line, end_column) = if text.contains('\n') {
+                line_column_for_offset(source, &starts, span.end_byte)
+            } else {
+                (line, column + text.chars().count())
+            };
+            let range = brokk_bifrost_core::analyzer::model::Range {
+                start_byte: span.start_byte,
+                end_byte: span.end_byte,
+                start_line: line,
+                end_line,
+            };
+            let enclosing = analyzer
+                .enclosing_code_unit(file, &range)
+                .map(|unit| unit.fq_name())
+                .unwrap_or_default();
+            grouped
+                .entry(path.clone())
+                .or_default()
+                .push(UsageLocation {
+                    line,
+                    column: Some(column),
+                    end_line: Some(range.end_line),
+                    end_column: Some(end_column),
+                    enclosing,
+                    kind: None,
+                    reason_kind: None,
+                    snippet: lines
+                        .get(line.saturating_sub(1))
+                        .map(|line| (*line).to_owned()),
+                    confidence: 1.0,
+                });
+        }
+    }
+}
+
 fn go_authored_model_references(
     analyzer: &dyn IAnalyzer,
     _overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
     symbol: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbol,
+    files: Vec<ProjectFile>,
+    undecided: &mut UndecidedModelReferences,
+    tests: Option<&TestFileExclusion<'_>>,
 ) -> Vec<UsageFileGroup> {
     use brokk_bifrost_core::analyzer::tree_walk::WalkControl;
 
     use brokk_bifrost_core::analyzer::tree_walk::walk_named_tree_preorder;
 
-    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
-
-    use brokk_bifrost_analysis::analyzer::usages::get_definition::resolve_definition_batch_with_source;
+    use brokk_bifrost_core::analyzer::structural::facts::Span;
 
     if symbol.language != "go" || !symbol.externally_visible() {
         return Vec::new();
     }
     let mut grouped = BTreeMap::<String, Vec<UsageLocation>>::new();
-    let Ok(files) = analyzer.project().all_files() else {
-        return Vec::new();
-    };
-    for file in files.into_iter().filter(|file| {
-        file.rel_path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            == Some("go")
-    }) {
+    for file in files {
         let Some(source) = analyzer.indexed_source(&file) else {
+            record_unreadable_model_reference_file(analyzer, &file, tests, undecided);
             continue;
         };
         let Some(tree) = brokk_bifrost_go::parse::parse_go(&source) else {
+            record_unreadable_model_reference_file(analyzer, &file, tests, undecided);
             continue;
         };
         let mut candidates = Vec::new();
@@ -9332,72 +9739,25 @@ fn go_authored_model_references(
                 "identifier" | "field_identifier" | "type_identifier"
             ) && source.get(node.byte_range()) == Some(symbol.name.as_str())
             {
-                candidates.push(node.range());
+                candidates.push(Span {
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                });
             }
             WalkControl::Continue
         });
-        if candidates.is_empty() {
-            continue;
-        }
-        let requests = candidates
-            .iter()
-            .map(|range| DefinitionLookupRequest {
-                file: file.clone(),
-                line: None,
-                column: None,
-                start_byte: Some(range.start_byte),
-                end_byte: Some(range.end_byte),
-            })
-            .collect();
-        let outcomes = resolve_definition_batch_with_source(
+        probe_model_reference_sites(
             analyzer,
-            requests,
-            file.clone(),
-            std::sync::Arc::from(source.as_str()),
+            symbol,
+            &file,
+            &source,
+            candidates,
+            tests,
+            undecided,
+            &mut grouped,
         );
-        let lines = source.lines().collect::<Vec<_>>();
-        for (tree_range, outcome) in candidates.into_iter().zip(outcomes) {
-            if outcome.resolved_reference_target() != Some(symbol.qualified_name.as_str()) {
-                continue;
-            }
-            let position = tree_range.start_point;
-            let range = brokk_bifrost_core::analyzer::model::Range {
-                start_byte: tree_range.start_byte,
-                end_byte: tree_range.end_byte,
-                start_line: position.row + 1,
-                end_line: tree_range.end_point.row + 1,
-            };
-            let enclosing = analyzer
-                .enclosing_code_unit(&file, &range)
-                .map(|unit| unit.fq_name())
-                .unwrap_or_default();
-            grouped
-                .entry(brokk_bifrost_core::path_utils::rel_path_string(&file))
-                .or_default()
-                .push(UsageLocation {
-                    line: position.row + 1,
-                    column: Some(position.column + 1),
-                    end_line: Some(range.end_line),
-                    end_column: Some(tree_range.end_point.column + 1),
-                    enclosing,
-                    kind: None,
-                    reason_kind: None,
-                    snippet: lines.get(position.row).map(|line| (*line).to_owned()),
-                    confidence: 1.0,
-                });
-        }
     }
-    grouped
-        .into_iter()
-        .map(|(path, mut hits)| {
-            hits.sort_by_key(|hit| (hit.line, hit.column));
-            UsageFileGroup {
-                path,
-                hits,
-                hit_count: None,
-            }
-        })
-        .collect()
+    model_reference_groups(grouped)
 }
 
 fn fit_model_relations_to_response_budget(result: &mut ScanUsagesResult) {
@@ -10007,6 +10367,32 @@ mod tests {
     use brokk_bifrost_analysis::test_support::AnalyzerFixture;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#5234: thread spawn failure permanently poisoned the scan pool")]
+    fn usage_pool_retries_after_spawn_failure() {
+        let cache = Mutex::new(None);
+        let failure = get_or_build_scan_pool(&cache, || {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .spawn_handler(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+                .build()
+        });
+        assert!(matches!(
+            failure,
+            Err(ResolutionPrepStop::Unavailable(message)) if message.contains("usage-scan thread pool")
+        ));
+
+        let pool = get_or_build_scan_pool(&cache, || {
+            rayon::ThreadPoolBuilder::new().num_threads(1).build()
+        })
+        .expect("retry should build the pool");
+        assert_eq!(pool.install(rayon::current_thread_index), Some(0));
+
+        let reused = get_or_build_scan_pool(&cache, || panic!("cached pool should be reused"))
+            .expect("cached pool");
+        assert!(Arc::ptr_eq(&pool, &reused));
+    }
+
     const MODEL_19795: &str = r#"
 schema_version: 2
 pack_id: bifrost.fixture.15765b
@@ -10535,11 +10921,10 @@ shards:
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "924f2b098379: Creates more than MAX_CALLSITES Java calls and verifies truncation is still reported when the dropped target never enters the result catalog"
+        "924f2b098379+#23693: capping all Java calls lost the target outside the graph roots"
     )]
-    fn usage_graph_returns_when_a_truncated_target_is_not_a_graph_node() {
-        // Java uses the FQN edge arm that fills `legacy_truncated`. A callee over the cap has all of
-        // its call sites dropped and therefore may never be inserted into the result catalog.
+    fn usage_graph_reports_a_truncated_target_outside_the_roots() {
+        // Java uses the FQN edge arm. The cap drops every edge to the target.
         let callsites = brokk_bifrost_analysis::analyzer::usages::inverted_edges::MAX_CALLSITES + 1;
         let mut body = String::new();
         for _ in 0..callsites {
@@ -10576,7 +10961,19 @@ shards:
                 .incomplete_reasons
                 .iter()
                 .any(|reason| reason.code == "callsites_truncated"),
-            "the uncataloged truncated target must retain its incompleteness signal: {graph:?}"
+            "the truncated target must retain its incompleteness signal: {graph:?}"
+        );
+        let symbol = graph
+            .truncated_symbols
+            .iter()
+            .find(|symbol| symbol.fqn == "app.Target.call")
+            .expect("capped method");
+        assert_eq!(symbol.total_callsites, callsites);
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.id == symbol.node_id && node.path == "app/Target.java")
         );
     }
 
@@ -12080,6 +12477,7 @@ shards:
     fn rooted_go_usage_graph_bounded_listing_has_no_opaque_reason() {
         use brokk_bifrost_analysis::revision_input::image::{
             RevisionImageProject, RevisionObjectDatabase,
+            bounded_listing::{BoundedSets, GitTreeResolver},
         };
         use brokk_bifrost_core::analyzer::project::{
             BoundedTreeOmission, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
@@ -12112,6 +12510,21 @@ shards:
             tree.extend_from_slice(oid.as_bytes());
         }
         let tree_oid = db.write_object(git2::ObjectType::Tree, &tree).unwrap();
+        // A resolver over the tree certifies the bounded listing, as the diff
+        // image builder does.
+        let record =
+            BoundedTreeOmission::new(tree_oid, ["go.mod".to_owned(), "main.go".to_owned()]);
+        let resolver = GitTreeResolver::open(
+            Arc::clone(&db),
+            BoundedSets {
+                tree: tree_oid,
+                materialized: Arc::clone(record.materialized()),
+                overlay_present: Arc::clone(record.overlay_present()),
+                overlay_absent: Arc::clone(record.overlay_absent()),
+                digest: record.digest(),
+            },
+        )
+        .unwrap();
         let project: Arc<dyn Project> = Arc::new(
             RevisionImageProject::from_bounded_tree(
                 db,
@@ -12122,10 +12535,7 @@ shards:
                     path: Default::default(),
                     reason: WorkspaceFileOmissionReason::BoundedTree,
                     link_target: None,
-                    bounded: Some(Arc::new(BoundedTreeOmission::new(
-                        tree_oid,
-                        ["go.mod".to_owned(), "main.go".to_owned()],
-                    ))),
+                    bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
                     directory_entries: None,
                 }],
                 HostExternalContext::default(),
@@ -12133,6 +12543,7 @@ shards:
             )
             .unwrap(),
         );
+        assert!(project.configuration_listing_omissions_complete());
         let go = brokk_bifrost_go_analysis::analyzer::go::GoAnalyzer::new(Arc::clone(&project));
         brokk_bifrost_go_analysis::analyzer::persist_live_go_sources_for_test(&go);
         let discovery =
@@ -12165,18 +12576,15 @@ shards:
     /// One Go workspace for the selected-line tests. `use.go` holds one probe
     /// per line, so a test selects a probe by the text on its line.
     fn selected_go_lines_fixture() -> AnalyzerFixture {
-        let fixture = AnalyzerFixture::new_for_language(
-            Language::Go,
-            &[
-                ("go.mod", "module example.test/calls\n\ngo 1.22\n"),
-                ("lib/lib.go", SELECTED_GO_LIB),
-                (
-                    "app/helper.go",
-                    "package app\n\nfunc helper() int { return 1 }\n",
-                ),
-                ("app/use.go", SELECTED_GO_USE),
-            ],
-        );
+        let fixture = AnalyzerFixture::new(&[
+            ("go.mod", "module example.test/calls\n\ngo 1.22\n"),
+            ("lib/lib.go", SELECTED_GO_LIB),
+            (
+                "app/helper.go",
+                "package app\n\nfunc helper() int { return 1 }\n",
+            ),
+            ("app/use.go", SELECTED_GO_USE),
+        ]);
         let analyzer = fixture.analyzer.analyzer();
         let go = selected_go(analyzer);
         brokk_bifrost_go_analysis::analyzer::persist_live_go_sources_for_test(go);
@@ -12443,5 +12851,68 @@ func helperOnce() {}
         for text in ["c.Close()", "cb()", "fmt.Println(\"text\")"] {
             assert!(!selected_go_line(analyzer, text).complete, "{text}");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23492: the usage-graph ambiguity join promoted a lone unproven reference row to a proven edge"
+    )]
+    fn usage_graph_unproven_reference_row_vetoes_instead_of_naming_an_overload() {
+        // `Lib.m` has one unary overload, but the call on line 4 passes a String
+        // that only the inherited `Base.m(String)` accepts. The reference
+        // evidence offers `m(int)` there only as an unproven candidate, which
+        // must not become a proven edge. Line 5 is the arity-selected control.
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Java,
+            &[
+                (
+                    "app/Root.java",
+                    "package app;\nclass Root {\n    void run(Lib lib) {\n        lib.m(\"x\");\n        lib.m(1, 2);\n    }\n}\n",
+                ),
+                (
+                    "app/Lib.java",
+                    "package app;\nclass Base {\n    void m(String s) {}\n}\nclass Lib extends Base {\n    void m(int a) {}\n    void m(int a, int b) {}\n}\n",
+                ),
+            ],
+        );
+
+        let graph = usage_graph(
+            fixture.analyzer.analyzer(),
+            UsageGraphParams {
+                include_same_owner: false,
+                include_tests: false,
+                paths: Some(vec!["app/Root.java".to_string()]),
+                depth: 1,
+            },
+        );
+        assert!(
+            graph
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason.code == "ambiguous_reference_target"),
+            "{graph:#?}"
+        );
+        let binary_overload = graph
+            .nodes
+            .iter()
+            .find(|node| node.fqn == "app.Lib.m" && node.signature.as_deref() == Some("(int, int)"))
+            .unwrap_or_else(|| panic!("m(int, int) node: {graph:#?}"));
+        let edges = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.to == "app.Lib.m")
+            .collect::<Vec<_>>();
+        assert_eq!(1, edges.len(), "{graph:#?}");
+        assert_eq!(binary_overload.id, edges[0].to_id, "{graph:#?}");
+        assert!(edges[0].proven, "{graph:#?}");
+        assert_eq!(
+            vec![("app/Root.java", 5)],
+            edges[0]
+                .sites
+                .iter()
+                .map(|site| (site.path.as_str(), site.line))
+                .collect::<Vec<_>>(),
+            "{graph:#?}"
+        );
     }
 }

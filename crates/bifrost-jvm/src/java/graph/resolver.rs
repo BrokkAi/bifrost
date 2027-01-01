@@ -8,8 +8,10 @@ use super::return_type::{
     java_type_name_components, merge_receiver_type_outcomes,
     method_anonymous_return_type_for_owner_fqn, method_return_type_for_owner_fqns,
 };
+use super::value_scope::{Binding, JavaValueName::*};
 use crate::java::graph_support::{
     JavaSource, JavaUsageTypeResolution, java_callable_facts, java_method_reference_parts,
+    java_type_parameter_in_scope, java_type_parameter_name_node,
     resolve_java_canonical_type_components_in, resolve_java_usage_type_components_in,
     resolve_java_usage_type_resolution_in,
 };
@@ -24,6 +26,7 @@ use brokk_bifrost_core::analyzer::model::{
     CallableArity, CodeUnit, ProjectFile, SignatureMetadata,
 };
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 pub use brokk_bifrost_core::analyzer::usages::common::node_text;
 use brokk_bifrost_core::analyzer::usages::local_inference::LocalInferenceEngine;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOutcome;
@@ -286,19 +289,27 @@ pub fn receiver_matches_target(
     match receiver.kind() {
         "identifier" => {
             let name = node_text(receiver, ctx.source);
-            match ctx.bindings.resolve_symbol(name).as_precise() {
-                Some(targets) => receiver_fq_names_match_target(targets.iter(), token, ctx),
-                // A simple name that declares no value here can still name a
-                // type: `InstanceMode.MANAGER` written inside `InstanceMode`
-                // reads a nested type the file scope alone cannot name, so the
-                // lexical chain has to answer it.
-                None if !ctx.bindings.is_shadowed(name) => {
-                    implicit_field_value_type(receiver, token, ctx)
-                        .or_else(|| resolve_type_from_node(receiver, token, ctx))
+            match ctx.value_name(receiver) {
+                Open | Bound(Binding::Untyped) => ReceiverTargetMatch::Unresolved,
+                Bound(Binding::Field(declaring)) => {
+                    bound_field_type(&declaring, receiver, token, ctx)
                         .map(|resolved| receiver_type_matches_target(&resolved, token, ctx))
                         .unwrap_or(ReceiverTargetMatch::Unresolved)
                 }
-                None => ReceiverTargetMatch::Unresolved,
+                value => match ctx.bindings.resolve_symbol(name).as_precise() {
+                    Some(targets) => receiver_fq_names_match_target(targets.iter(), token, ctx),
+                    // A simple name that declares no value here can still name a
+                    // type: `InstanceMode.MANAGER` written inside `InstanceMode`
+                    // reads a nested type the file scope alone cannot name. The
+                    // engine's own declarations, including the root seeds value
+                    // classification ignores, still block the type reading.
+                    None if value == Absent && !ctx.bindings.is_shadowed(name) => {
+                        resolve_type_from_node(receiver, token, ctx)
+                            .map(|resolved| receiver_type_matches_target(&resolved, token, ctx))
+                            .unwrap_or(ReceiverTargetMatch::Unresolved)
+                    }
+                    None => ReceiverTargetMatch::Unresolved,
+                },
             }
         }
         "type_identifier" | "scoped_type_identifier" | "generic_type" => {
@@ -355,7 +366,7 @@ pub fn receiver_matches_target(
 /// The class a Java `field_access` receiver names.
 ///
 /// The same syntax spells two different things. `Settings.Basic` is a nested
-/// *type* path, which [`resolve_field_access_type`] answers from declarations.
+/// *type* path, which `resolve_field_access_type_segments` answers from declarations.
 /// `config.mode` is a *value*: it reads a field, and its static type is that
 /// field's declared type. The receiver matcher could only do the first, so a
 /// switch selector written as a field read left every case label under it
@@ -365,21 +376,43 @@ fn field_access_receiver_type(
     token: QueryToken<'_>,
     ctx: &ScanCtx<'_>,
 ) -> Option<CodeUnit> {
-    resolve_field_access_type(
+    receiver_selector_type(node, token, ctx)
+        .ok()?
+        .or_else(|| field_access_value_type(node, token, ctx, 0))
+}
+
+// Callers read only the terminal type and never record the segments.
+pub(super) fn receiver_selector_type(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Result<Option<CodeUnit>, ()> {
+    let mut value = Absent;
+    let segments = resolve_field_access_type_segments(
         node,
         ctx.source,
+        ctx.java,
+        ctx.graph,
         |base| {
-            let name = node_text(base, ctx.source);
-            if ctx.bindings.is_shadowed(name) {
+            value = ctx.value_name(base);
+            if value == Open || ctx.bindings.is_shadowed(node_text(base, ctx.source)) {
                 Err(())
             } else {
-                Ok(resolve_type_from_node(base, token, ctx))
+                Ok(resolve_non_nested_type_resolution_from_node(
+                    base, token, ctx,
+                ))
             }
         },
-        |qualified| ctx.resolve_realm_type_components(qualified),
-        |owner, name| nested_type_for_owner(owner, name, ctx),
-    )
-    .or_else(|| field_access_value_type(node, token, ctx, 0))
+        |qualified| ctx.resolve_realm_type_resolution(qualified),
+    );
+    // A bound head may invalidate a terminal type, but must not redirect
+    // that proof to a different field-chain target. Only allow value lookup
+    // where the ordinary selector already had no terminal type.
+    let terminal = terminal_selector_type(node, segments)?;
+    if value == Open || (value != Absent && terminal.is_some()) {
+        return Err(());
+    }
+    Ok(terminal)
 }
 
 /// The class a `field_access` denotes when it is read as a value: the declared
@@ -424,6 +457,62 @@ fn java_field_declared_type(
     }
 }
 
+/// The class named by the declared type of the field a receiver reads when
+/// value-name classification bound it to a field of `declaring` that the
+/// engine never seeded (an inherited field, or one declared after the use).
+///
+/// The type is proven only where the lexical member chain already did: an
+/// engine binding of the same name (an outer field, or a local of an enclosing
+/// method) is read first, and the chain's own field must declare the same type.
+/// A disagreement is never resolved in favour of either reading.
+fn bound_field_type(
+    declaring: &CodeUnit,
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Option<CodeUnit> {
+    let name = node_text(node, ctx.source);
+    if ctx.bindings.is_shadowed(name) {
+        return None;
+    }
+    let chain = implicit_field_value_type(node, token, ctx)?;
+    match directly_declared_field_type(declaring, token, name, ctx) {
+        FieldTypeResolution::Resolved(resolved) if resolved == chain => Some(chain),
+        FieldTypeResolution::Resolved(_)
+        | FieldTypeResolution::NotDeclared
+        | FieldTypeResolution::Unresolved
+        | FieldTypeResolution::Unavailable => None,
+    }
+}
+
+/// Resolve a bare value name through Java's implicit-`this` lexical member
+/// chain. Each enclosing class contributes its complete member scope; a field
+/// declared there, even one whose type is unresolved, hides outer fields.
+fn implicit_field_value_type(
+    node: Node<'_>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Option<CodeUnit> {
+    let field = node_text(node, ctx.source);
+    let mut scope = enclosing_owner(node, ctx);
+    let mut visited = HashSet::default();
+    while let Some(owner) = scope {
+        if !visited.insert(owner.clone()) {
+            return None;
+        }
+        scope = ctx.java.parent_of(&owner);
+        if !owner.is_class() {
+            continue;
+        }
+        match field_type_in_member_scope(&owner, token, field, ctx) {
+            FieldTypeResolution::NotDeclared => {}
+            FieldTypeResolution::Resolved(resolved) => return Some(resolved),
+            FieldTypeResolution::Unresolved | FieldTypeResolution::Unavailable => return None,
+        }
+    }
+    None
+}
+
 /// The outcome of member lookup for a field's declared type. `NotDeclared`
 /// is distinct from `Unresolved`: lexical member lookup may continue to an
 /// enclosing class only when the complete inner member scope declares no such
@@ -454,22 +543,53 @@ fn directly_declared_field_type(
     // unqualified inside `MultiMap` and names no file-scope type -- and only
     // then the declaring file's imports and package.
     let components = declared.path();
-    match java_lexical_type_from_declaration(ctx.java, token, unit, components) {
+    let Some(declaring) = ctx.java.prepared_syntax(token, unit.source()) else {
+        return FieldTypeResolution::Unresolved;
+    };
+    let Some(node) = declaring.declaration_node(unit) else {
+        return FieldTypeResolution::Unresolved;
+    };
+    let parameter = java_type_parameter_in_scope(node, declaring.source(), &components[0]);
+    let lexical = java_lexical_type_from_declaration(ctx.java, token, unit, components);
+    match respect_type_parameter_scope(
+        ctx.java,
+        unit.source(),
+        parameter,
+        components.len(),
+        lexical,
+    ) {
         LexicalTypeResolution::Resolved(resolved) => FieldTypeResolution::Resolved(resolved),
         LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => {
             FieldTypeResolution::Unresolved
         }
-        LexicalTypeResolution::NotFound => resolve_java_usage_type_components_in(
-            ctx.java,
-            ctx.graph.token,
-            ctx.graph.relational_definitions,
-            unit.source(),
-            components,
-        )
-        .map_or(
-            FieldTypeResolution::Unresolved,
-            FieldTypeResolution::Resolved,
-        ),
+        LexicalTypeResolution::NotFound => {
+            // A unique nested field type cannot disambiguate its prefix.
+            for end in 1..components.len() {
+                if matches!(
+                    resolve_java_usage_type_resolution_in(
+                        ctx.java,
+                        ctx.graph.token,
+                        ctx.graph.relational_definitions,
+                        unit.source(),
+                        &components[..end]
+                    ),
+                    JavaUsageTypeResolution::Ambiguous(_)
+                ) {
+                    return FieldTypeResolution::Unresolved;
+                }
+            }
+            resolve_java_usage_type_components_in(
+                ctx.java,
+                ctx.graph.token,
+                ctx.graph.relational_definitions,
+                unit.source(),
+                components,
+            )
+            .map_or(
+                FieldTypeResolution::Unresolved,
+                FieldTypeResolution::Resolved,
+            )
+        }
     }
 }
 
@@ -508,34 +628,6 @@ fn field_type_in_member_scope(
     let outcome = directly_declared_field_type(declaring, token, field, ctx);
     debug_assert!(!matches!(&outcome, FieldTypeResolution::NotDeclared));
     outcome
-}
-
-/// Resolve a bare value name through Java's implicit-`this` lexical member
-/// chain. Each enclosing class contributes its complete member scope; a field
-/// declared there, even one whose type is unresolved, hides outer fields.
-fn implicit_field_value_type(
-    node: Node<'_>,
-    token: QueryToken<'_>,
-    ctx: &ScanCtx<'_>,
-) -> Option<CodeUnit> {
-    let field = node_text(node, ctx.source);
-    let mut scope = enclosing_owner(node, ctx);
-    let mut visited = HashSet::default();
-    while let Some(owner) = scope {
-        if !visited.insert(owner.clone()) {
-            return None;
-        }
-        scope = ctx.java.parent_of(&owner);
-        if !owner.is_class() {
-            continue;
-        }
-        match field_type_in_member_scope(&owner, token, field, ctx) {
-            FieldTypeResolution::NotDeclared => {}
-            FieldTypeResolution::Resolved(resolved) => return Some(resolved),
-            FieldTypeResolution::Unresolved | FieldTypeResolution::Unavailable => return None,
-        }
-    }
-    None
 }
 
 fn receiver_fq_names_match_target<'a>(
@@ -1245,20 +1337,20 @@ pub fn resolve_type_from_node(
     token: QueryToken<'_>,
     ctx: &ScanCtx<'_>,
 ) -> Option<CodeUnit> {
+    resolve_terminal_type(node, token, ctx).into_unique()
+}
+
+pub(super) fn resolve_terminal_type<'tree>(
+    node: Node<'tree>,
+    token: QueryToken<'_>,
+    ctx: &ScanCtx<'_>,
+) -> TerminalType<'tree> {
     resolve_full_type_from_node(
         node,
         ctx.source,
-        |candidate| resolve_non_nested_type_from_node(candidate, token, ctx),
+        |candidate| resolve_non_nested_type_resolution_from_node(candidate, token, ctx),
         |owner, name| nested_type_for_owner(owner, name, ctx),
     )
-}
-
-pub fn resolve_non_nested_type_from_node(
-    node: Node<'_>,
-    token: QueryToken<'_>,
-    ctx: &ScanCtx<'_>,
-) -> Option<CodeUnit> {
-    resolve_non_nested_type_resolution_from_node(node, token, ctx).into_unique()
 }
 
 pub fn resolve_non_nested_type_resolution_from_node(
@@ -1288,17 +1380,18 @@ pub(super) fn resolve_non_nested_type_resolution_for_graph(
             &components,
         );
     }
-    match java_lexical_type_from_node(java, token, graph, file, source, node) {
+    let Some(components) = java_type_name_components(node, source) else {
+        return JavaUsageTypeResolution::Missing;
+    };
+    let type_parameter = java_type_parameter_in_scope(node, source, &components[0]);
+    let lexical = java_lexical_type_from_node(java, token, graph, file, source, node);
+    match respect_type_parameter_scope(java, file, type_parameter, components.len(), lexical) {
         LexicalTypeResolution::Resolved(unit) => return JavaUsageTypeResolution::Unique(unit),
         LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => {
             return JavaUsageTypeResolution::Missing;
         }
         LexicalTypeResolution::NotFound => {}
     }
-
-    let Some(components) = java_type_name_components(node, source) else {
-        return JavaUsageTypeResolution::Missing;
-    };
     resolve_java_usage_type_resolution_in(
         java,
         graph.token,
@@ -1306,6 +1399,78 @@ pub(super) fn resolve_non_nested_type_resolution_for_graph(
         file,
         &components,
     )
+}
+
+/// A type parameter shadows imports, package types and enclosing classes,
+/// but a declaration inside its owner's body can shadow it (JLS 6.4.1).
+///
+/// `parameter` is the type parameter named like the first of the reference's
+/// `component_count` components, so the class that component bound to decides
+/// the test, not the class the whole name resolved to: in `T.Box.Value`
+/// written inside `Box<T>`, `Value` lies in `Box`'s body, but the head `T`
+/// names the parameter. The lexical lookup resolves a qualified name as member
+/// types of its head, so the head is the resolved class's enclosing class
+/// `component_count - 1` levels up; a missing level fails closed.
+fn respect_type_parameter_scope(
+    java: &dyn JavaSource,
+    file: &ProjectFile,
+    parameter: Option<Node<'_>>,
+    component_count: usize,
+    lexical: LexicalTypeResolution,
+) -> LexicalTypeResolution {
+    let Some(parameter) = parameter else {
+        return lexical;
+    };
+    match &lexical {
+        LexicalTypeResolution::Resolved(unit) => {
+            let mut head = Some(unit.clone());
+            for _ in 1..component_count {
+                head = head
+                    .and_then(|class| java.parent_of(&class))
+                    .filter(CodeUnit::is_class);
+            }
+            if head.is_some_and(|head| {
+                java_type_parameter_owner_body_declares(java, file, parameter, &head)
+            }) {
+                lexical
+            } else {
+                LexicalTypeResolution::Blocked
+            }
+        }
+        LexicalTypeResolution::NotFound => LexicalTypeResolution::Blocked,
+        _ => lexical,
+    }
+}
+
+/// Whether `unit`, a class the lexical lookup bound, is declared inside the
+/// body of the declaration that writes `parameter`.
+///
+/// Java scopes nest, so of a type parameter and a class that are both in scope
+/// under one name, the nearer declaration wins (JLS 6.4.1). Every class the
+/// lexical lookup can bind is a local or lexically enclosing source class: one
+/// declared inside the parameter owner's body is nearer than the parameter, and
+/// any other one encloses the owner and is shadowed by it. A use in the owner's
+/// header never binds the owner's own members, so the body bounds the test.
+/// The lookup does not search inherited member types (#22282), so this test
+/// never sees one.
+fn java_type_parameter_owner_body_declares(
+    java: &dyn JavaSource,
+    file: &ProjectFile,
+    parameter: Node<'_>,
+    unit: &CodeUnit,
+) -> bool {
+    let Some(body) = parameter
+        .parent()
+        .and_then(|parameters| parameters.parent())
+        .and_then(|owner| owner.child_by_field_name("body"))
+    else {
+        return false;
+    };
+    unit.source() == file
+        && java
+            .ranges(unit)
+            .into_iter()
+            .any(|range| body.start_byte() <= range.start_byte && range.end_byte <= body.end_byte())
 }
 
 /// The segments [`resolve_type_segments_with_ambiguity`] could name.
@@ -1323,6 +1488,12 @@ pub struct TypeSegments<'tree> {
     pub open: Vec<Node<'tree>>,
 }
 
+impl TypeSegments<'_> {
+    pub(super) fn demote_resolved_to_ambiguous(&mut self) {
+        self.ambiguous.append(&mut self.resolved);
+    }
+}
+
 /// Resolves each semantic class segment in a Java type reference, preserving the
 /// exact token that named that segment. For example, `Service.Repository`
 /// yields the `Service` token paired with `example.Service`, followed by the
@@ -1331,29 +1502,8 @@ pub struct TypeSegments<'tree> {
 /// Package components deliberately do not appear: they cannot resolve to a
 /// class identity on their own. Callers provide their resolution context so the
 /// forward scanner and persisted edge builder use the same structured walk.
-pub fn resolve_type_segments<'tree, ResolveNode, ResolveNested>(
-    node: Node<'tree>,
-    source: &str,
-    mut resolve_node: ResolveNode,
-    resolve_nested: ResolveNested,
-) -> Vec<(CodeUnit, Node<'tree>)>
-where
-    ResolveNode: FnMut(Node<'tree>) -> Option<CodeUnit>,
-    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
-{
-    resolve_type_segments_with_ambiguity(
-        node,
-        source,
-        |prefix| match resolve_node(prefix) {
-            Some(unit) => JavaUsageTypeResolution::Unique(unit),
-            None => JavaUsageTypeResolution::Missing,
-        },
-        resolve_nested,
-    )
-    .resolved
-}
-
-/// [`resolve_type_segments`], additionally keeping the readings of a prefix
+///
+/// Keep the readings of a prefix
 /// that competing bindings left ambiguous (`import p.*; import q.*;` naming
 /// `Widget`), so a usage scan can report them as unproven instead of losing
 /// the reference. Once a prefix is ambiguous no single owner is known, so every
@@ -1368,7 +1518,7 @@ pub fn resolve_type_segments_with_ambiguity<'tree, ResolveNode, ResolveNested>(
 ) -> TypeSegments<'tree>
 where
     ResolveNode: FnMut(Node<'tree>) -> JavaUsageTypeResolution,
-    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
+    ResolveNested: FnMut(&CodeUnit, &str) -> JavaUsageTypeResolution,
 {
     let mut prefixes = Vec::new();
     let mut current = node;
@@ -1435,10 +1585,13 @@ where
         }
         let resolution = match segments
             .last()
-            .and_then(|(owner, _)| resolve_nested(owner, name))
+            .map(|(owner, _)| resolve_nested(owner, name))
         {
-            Some(unit) => JavaUsageTypeResolution::Unique(unit),
-            None => resolve_node(prefix),
+            Some(
+                result @ (JavaUsageTypeResolution::Unique(_)
+                | JavaUsageTypeResolution::Ambiguous(_)),
+            ) => result,
+            _ => resolve_node(prefix),
         };
         match resolution {
             JavaUsageTypeResolution::Unique(resolved) => {
@@ -1469,24 +1622,52 @@ where
     }
 }
 
-pub(super) fn resolve_full_type_from_node<'tree, ResolveNode, ResolveNested>(
+/// Only evidence at the terminal token answers a question about the whole path.
+/// An open suffix remains ambiguous even without an indexed candidate.
+pub(super) enum TerminalType<'tree> {
+    Unique(CodeUnit),
+    Ambiguous(TypeSegments<'tree>),
+    Missing,
+}
+
+impl TerminalType<'_> {
+    pub(super) fn into_unique(self) -> Option<CodeUnit> {
+        match self {
+            Self::Unique(unit) => Some(unit),
+            Self::Ambiguous(_) | Self::Missing => None,
+        }
+    }
+}
+
+impl<'tree> TypeSegments<'tree> {
+    pub(super) fn terminal(mut self, terminal: Node<'tree>) -> TerminalType<'tree> {
+        if let Some((unit, segment)) = self.resolved.pop()
+            && segment == terminal
+        {
+            return TerminalType::Unique(unit);
+        }
+        self.resolved.clear();
+        self.ambiguous.retain(|(_, segment)| *segment == terminal);
+        self.open.retain(|segment| *segment == terminal);
+        if self.ambiguous.is_empty() && self.open.is_empty() {
+            TerminalType::Missing
+        } else {
+            TerminalType::Ambiguous(self)
+        }
+    }
+}
+
+pub(super) fn resolve_full_type_from_node<'tree>(
     node: Node<'tree>,
     source: &str,
-    mut resolve_node: ResolveNode,
-    resolve_nested: ResolveNested,
-) -> Option<CodeUnit>
-where
-    ResolveNode: FnMut(Node<'tree>) -> Option<CodeUnit>,
-    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
-{
-    if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
-        let terminal = terminal_type_node(node)?;
-        let (resolved, resolved_terminal) =
-            resolve_type_segments(node, source, resolve_node, resolve_nested).pop()?;
-        return (resolved_terminal.id() == terminal.id()).then_some(resolved);
-    }
-
-    resolve_node(node)
+    resolve_node: impl FnMut(Node<'tree>) -> JavaUsageTypeResolution,
+    resolve_nested: impl FnMut(&CodeUnit, &str) -> JavaUsageTypeResolution,
+) -> TerminalType<'tree> {
+    let Some(terminal) = terminal_type_node(node) else {
+        return TerminalType::Missing;
+    };
+    resolve_type_segments_with_ambiguity(node, source, resolve_node, resolve_nested)
+        .terminal(terminal)
 }
 
 /// Resolve a method-reference receiver that tree-sitter represents as a
@@ -1495,63 +1676,47 @@ where
 /// establish a real type prefix and then a declaration-backed nested type for
 /// every remaining component, so ordinary dotted value expressions do not
 /// become static type references.
-pub fn resolve_field_access_type<ResolveBase, ResolveQualified, ResolveNested>(
+pub(super) fn terminal_selector_type(
     node: Node<'_>,
-    source: &str,
-    mut resolve_base: ResolveBase,
-    mut resolve_qualified: ResolveQualified,
-    resolve_nested: ResolveNested,
-) -> Option<CodeUnit>
-where
-    ResolveBase: FnMut(Node<'_>) -> Result<Option<CodeUnit>, ()>,
-    ResolveQualified: FnMut(&[String]) -> Option<CodeUnit>,
-    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
-{
-    let terminal = node.child_by_field_name("field")?;
-    resolve_field_access_type_segments(
-        node,
-        source,
-        |base| {
-            resolve_base(base).map(|resolved| match resolved {
-                Some(unit) => JavaUsageTypeResolution::Unique(unit),
-                None => JavaUsageTypeResolution::Missing,
-            })
-        },
-        |qualified| match resolve_qualified(qualified) {
-            Some(unit) => JavaUsageTypeResolution::Unique(unit),
-            None => JavaUsageTypeResolution::Missing,
-        },
-        resolve_nested,
-    )
-    .resolved
-    .into_iter()
-    .last()
-    .filter(|(_, segment)| segment.id() == terminal.id())
-    .map(|(resolved, _)| resolved)
+    segments: TypeSegments<'_>,
+) -> Result<Option<CodeUnit>, ()> {
+    if !segments.ambiguous.is_empty() || !segments.open.is_empty() {
+        return Err(());
+    }
+    Ok(segments
+        .resolved
+        .into_iter()
+        .last()
+        .filter(|(_, part)| Some(*part) == node.child_by_field_name("field"))
+        .map(|(unit, _)| unit))
 }
 
-/// Resolve every declaration-backed type prefix in an expression-shaped Java
-/// selector. Unlike [`resolve_field_access_type`], this intentionally retains
-/// a proven intermediate type when a later component is an ordinary field or
-/// method member. The exact identifier node paired with each type lets callers
-/// report `Feature` in `JSONWriter.Feature.FieldBased` without misclassifying
-/// `FieldBased` itself as a type.
-///
-/// A base or qualified prefix that competing bindings left ambiguous keeps its
-/// candidates, and every later component is an open token, like
-/// [`resolve_type_segments_with_ambiguity`].
-pub fn resolve_field_access_type_segments<'tree, ResolveBase, ResolveQualified, ResolveNested>(
+/// Only the outermost access reports the chain. Method references report
+/// their own receiver. A terminal field read only qualifies its object.
+pub(super) fn selector_to_record(node: Node<'_>) -> Option<Node<'_>> {
+    let parent = node.parent()?;
+    if parent.kind() == "method_reference"
+        || (parent.kind() == "field_access" && parent.child_by_field_name("object") == Some(node))
+    {
+        return None;
+    }
+    if crate::java::declarations::java_field_access_is_selector_object(node) {
+        Some(node)
+    } else {
+        node.child_by_field_name("object")
+    }
+}
+
+/// Retain proven prefixes even if a later component is a field. A constructor
+/// reference requires a type throughout, unlike ordinary expression names.
+pub(super) fn resolve_field_access_type_segments<'tree>(
     node: Node<'tree>,
     source: &str,
-    mut resolve_base: ResolveBase,
-    mut resolve_qualified: ResolveQualified,
-    mut resolve_nested: ResolveNested,
-) -> TypeSegments<'tree>
-where
-    ResolveBase: FnMut(Node<'tree>) -> Result<JavaUsageTypeResolution, ()>,
-    ResolveQualified: FnMut(&[String]) -> JavaUsageTypeResolution,
-    ResolveNested: FnMut(&CodeUnit, &str) -> Option<CodeUnit>,
-{
+    java: &dyn JavaSource,
+    graph: &JavaGraphSource<'_>,
+    mut resolve_base: impl FnMut(Node<'tree>) -> Result<JavaUsageTypeResolution, ()>,
+    mut resolve_qualified: impl FnMut(&[String]) -> JavaUsageTypeResolution,
+) -> TypeSegments<'tree> {
     if node.kind() != "field_access" {
         return TypeSegments::default();
     }
@@ -1626,11 +1791,19 @@ where
         }
     }
     if ambiguous_prefix {
-        let open = components[consumed..]
-            .iter()
-            .copied()
-            .filter(|component| !node_text(*component, source).is_empty())
-            .collect();
+        let mut open = Vec::new();
+        for &component in &components[consumed..] {
+            open.push(component);
+            // As in a scoped type, an ambiguous head can also start a package.
+            qualified.push(node_text(component, source).to_owned());
+            match resolve_qualified(&qualified) {
+                JavaUsageTypeResolution::Unique(unit) => ambiguous.push((unit, component)),
+                JavaUsageTypeResolution::Ambiguous(units) => {
+                    ambiguous.extend(units.into_iter().map(|unit| (unit, component)))
+                }
+                JavaUsageTypeResolution::Missing => {}
+            }
+        }
         return TypeSegments {
             resolved: segments,
             ambiguous,
@@ -1640,14 +1813,59 @@ where
     let Some(mut owner) = owner else {
         return TypeSegments::default();
     };
-    for component in &components[consumed..] {
+    let forced = node
+        .parent()
+        .and_then(constructor_method_reference_receiver)
+        == Some(node);
+    for (index, component) in components.iter().enumerate().skip(consumed) {
         let name = node_text(*component, source);
         if name.is_empty() {
             return TypeSegments::default();
         }
-        let Some(nested) = resolve_nested(&owner, name) else {
+        if !forced
+            && graph
+                .structural_members(owner.fq(), name)
+                .iter()
+                .any(CodeUnit::is_field)
+        {
             break;
+        }
+        let nested = match resolve_nested_type_for_owner(graph, &owner, name) {
+            JavaUsageTypeResolution::Missing => break,
+            JavaUsageTypeResolution::Unique(unit) => unit,
+            JavaUsageTypeResolution::Ambiguous(units) => {
+                if !forced
+                    && matches!(
+                        inherited_field(java, graph, &owner, name),
+                        InheritedField::Present
+                    )
+                {
+                    break;
+                }
+                ambiguous.extend(units.into_iter().map(|unit| (unit, *component)));
+                return TypeSegments {
+                    resolved: segments,
+                    ambiguous,
+                    open: components[index + 1..].to_vec(),
+                };
+            }
         };
+        if !forced {
+            match inherited_field(java, graph, &owner, name) {
+                InheritedField::Absent => {}
+                // JLS 6.5.2: an inherited field wins, so the type path ends
+                // here and the selector reads that field's value.
+                InheritedField::Present => break,
+                InheritedField::Unknown => {
+                    ambiguous.push((nested, *component));
+                    return TypeSegments {
+                        resolved: segments,
+                        ambiguous,
+                        open: components[index + 1..].to_vec(),
+                    };
+                }
+            }
+        }
         owner = nested;
         segments.push((owner.clone(), *component));
     }
@@ -1656,6 +1874,140 @@ where
         ambiguous,
         open: Vec::new(),
     }
+}
+
+/// Whether `owner` inherits a field named `name` (JLS 8.2, 8.3).
+enum InheritedField {
+    Absent,
+    Present,
+    /// Incomplete ancestry or unreadable visibility: either answer is possible.
+    Unknown,
+}
+
+/// The nearest declaration of `name` on each supertype path decides that
+/// path, because a field hides every same-named field above it (JLS 8.3),
+/// even a private one that its subclasses do not inherit. A public or
+/// protected field is inherited; a private one is not; a package-private
+/// one is inherited only when every class from `owner` up to its declaring
+/// class is in the declaring class's package. Interface fields are public.
+fn inherited_field(
+    java: &dyn JavaSource,
+    graph: &JavaGraphSource<'_>,
+    owner: &CodeUnit,
+    name: &str,
+) -> InheritedField {
+    let Some(hierarchy) = graph.hierarchy else {
+        return if java.raw_supertypes_of(owner).is_empty() {
+            InheritedField::Absent
+        } else {
+            InheritedField::Unknown
+        };
+    };
+    let mut present = false;
+    let walk =
+        super::return_type::visit_written_ancestors(java, hierarchy, owner, &|| true, |ancestor| {
+            let fields = graph
+                .structural_members(ancestor.fq(), name)
+                .into_iter()
+                .filter(CodeUnit::is_field)
+                .collect::<Vec<_>>();
+            if fields.is_empty() {
+                return Ok::<bool, ()>(true);
+            }
+            for field in &fields {
+                if member_is_inherited(graph, hierarchy, owner, ancestor, field)? {
+                    present = true;
+                }
+            }
+            Ok(false)
+        });
+    // A proven inherited field answers even when another path then stopped
+    // the walk.
+    if present {
+        InheritedField::Present
+    } else if walk.is_ok() {
+        InheritedField::Absent
+    } else {
+        InheritedField::Unknown
+    }
+}
+
+/// The visibility every alternative of `member` declares. `Err` means it is
+/// missing or the alternatives disagree.
+pub(super) fn declared_member_visibility(
+    graph: &JavaGraphSource<'_>,
+    member: &CodeUnit,
+) -> Result<DeclaredVisibility, ()> {
+    let alternatives = graph.index.signature_metadata(member);
+    let visibility = alternatives
+        .first()
+        .and_then(SignatureMetadata::callable_declared_visibility)
+        .ok_or(())?;
+    if alternatives
+        .iter()
+        .any(|alternative| alternative.callable_declared_visibility() != Some(visibility))
+    {
+        return Err(());
+    }
+    Ok(visibility)
+}
+
+/// Whether `member`, declared by `declaring` on a supertype path of `owner`,
+/// is inherited by `owner`. `Err` means its visibility or the class chain is
+/// not readable.
+pub(super) fn member_is_inherited(
+    graph: &JavaGraphSource<'_>,
+    hierarchy: &dyn TypeHierarchyProvider,
+    owner: &CodeUnit,
+    declaring: &CodeUnit,
+    member: &CodeUnit,
+) -> Result<bool, ()> {
+    match declared_member_visibility(graph, member)? {
+        DeclaredVisibility::Public | DeclaredVisibility::Protected => Ok(true),
+        DeclaredVisibility::Private => Ok(false),
+        DeclaredVisibility::PackagePrivate => {
+            package_private_chain(graph, hierarchy, owner, declaring)
+        }
+        _ => Err(()),
+    }
+}
+
+/// Whether every class from `owner` up its superclass chain to `declaring`
+/// shares `declaring`'s package. Only classes declare package-private members,
+/// and a class reaches a superclass only through its superclass chain, so
+/// the chain is unique.
+fn package_private_chain(
+    graph: &JavaGraphSource<'_>,
+    hierarchy: &dyn TypeHierarchyProvider,
+    owner: &CodeUnit,
+    declaring: &CodeUnit,
+) -> Result<bool, ()> {
+    // Matches the ancestor walk's own bound.
+    const CHAIN_CAP: usize = 64;
+    let mut current = owner.clone();
+    for _ in 0..CHAIN_CAP {
+        if current.package_name() != declaring.package_name() {
+            return Ok(false);
+        }
+        let answer = hierarchy.get_direct_ancestors(&current);
+        if !answer.is_complete() {
+            return Err(());
+        }
+        let mut superclasses = Vec::new();
+        for ancestor in answer.edges {
+            if !crate::java::hierarchy::java_is_interface(graph.index, &ancestor).map_err(|_| ())? {
+                superclasses.push(ancestor);
+            }
+        }
+        let [superclass] = superclasses.as_slice() else {
+            return Err(());
+        };
+        if superclass == declaring {
+            return Ok(true);
+        }
+        current = superclass.clone();
+    }
+    Err(())
 }
 
 fn nominal_type_child(node: Node<'_>) -> Option<Node<'_>> {
@@ -1684,7 +2036,11 @@ fn terminal_type_node(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-pub fn nested_type_for_owner(owner: &CodeUnit, name: &str, ctx: &ScanCtx<'_>) -> Option<CodeUnit> {
+pub fn nested_type_for_owner(
+    owner: &CodeUnit,
+    name: &str,
+    ctx: &ScanCtx<'_>,
+) -> JavaUsageTypeResolution {
     resolve_nested_type_for_owner(ctx.graph, owner, name)
 }
 
@@ -1692,23 +2048,61 @@ pub fn resolve_nested_type_for_owner(
     graph: &JavaGraphSource<'_>,
     owner: &CodeUnit,
     name: &str,
-) -> Option<CodeUnit> {
+) -> JavaUsageTypeResolution {
     let nested = |candidate: &CodeUnit| {
         graph
             .structural_members(candidate.fq(), name)
             .into_iter()
-            .find(CodeUnit::is_class)
+            .filter(CodeUnit::is_class)
     };
-    nested(owner).or_else(|| {
-        let ancestors = graph.hierarchy?.get_ancestors(owner);
-        if !ancestors.is_complete() {
-            return None;
+    // JLS 8.5: a declaration hides deeper types only along its own path, and
+    // decides that path even when `owner` does not inherit it. Declarations
+    // `owner` provably does not inherit are dropped. Kotlin and Scala classes
+    // record no visibility (#23645), so an unreadable declaration stays: it is
+    // never proven once a rival was dropped, and alone it keeps the answer the
+    // lookup gave before visibility was checked.
+    let mut candidates: Vec<_> = nested(owner).collect();
+    let mut excluded = Vec::new();
+    let mut unreadable = false;
+    if candidates.is_empty()
+        && let Some(provider) = graph.hierarchy
+    {
+        let mut pending = vec![owner.clone()];
+        let mut visited = HashSet::default();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if &current != owner {
+                let before = candidates.len();
+                for member in nested(&current) {
+                    match member_is_inherited(graph, provider, owner, &current, &member) {
+                        Ok(true) => {}
+                        Ok(false) => excluded.push(member.clone()),
+                        Err(()) => unreadable = true,
+                    }
+                    candidates.push(member);
+                }
+                if candidates.len() != before {
+                    continue;
+                }
+            }
+            let ancestors = provider.get_direct_ancestors(&current);
+            if !ancestors.is_complete() {
+                return JavaUsageTypeResolution::Missing;
+            }
+            pending.extend(ancestors.edges.into_iter().rev());
         }
-        ancestors
-            .edges
-            .into_iter()
-            .find_map(|ancestor| nested(&ancestor))
-    })
+    }
+    candidates.retain(|candidate| !excluded.contains(candidate));
+    if candidates.len() > 1 {
+        let mut seen = HashSet::default();
+        candidates.retain(|candidate| seen.insert(candidate.clone()));
+    }
+    if unreadable && !excluded.is_empty() {
+        return JavaUsageTypeResolution::Ambiguous(candidates);
+    }
+    JavaUsageTypeResolution::from_candidates(candidates)
 }
 
 /// The class of an object creation's value. An erroneous creation, whose own
@@ -1735,6 +2129,9 @@ pub fn infer_type_from_value(
         "method_invocation" => method_invocation_return_type(node, token, ctx),
         "identifier" => {
             let name = node_text(node, ctx.source);
+            if !matches!(ctx.value_name(node), Bound(Binding::Engine) | Absent) {
+                return None;
+            }
             let targets = ctx.bindings.resolve_symbol(name);
             let fq_name = targets.as_precise()?.iter().next()?;
             class_definition(ctx, fq_name)
@@ -1784,6 +2181,13 @@ fn receiver_type_from_node_at_depth(
     match node.kind() {
         "identifier" => {
             let name = node_text(node, ctx.source);
+            let value = match ctx.value_name(node) {
+                Open | Bound(Binding::Untyped) => return None,
+                Bound(Binding::Field(declaring)) => {
+                    return bound_field_type(&declaring, node, token, ctx);
+                }
+                value => value,
+            };
             let targets = ctx.bindings.resolve_symbol(name);
             if let Some(fq_name) = targets
                 .as_precise()
@@ -1791,11 +2195,8 @@ fn receiver_type_from_node_at_depth(
             {
                 return class_definition(ctx, fq_name);
             }
-            (!ctx.bindings.is_shadowed(name))
-                .then(|| {
-                    implicit_field_value_type(node, token, ctx)
-                        .or_else(|| resolve_type_from_node(node, token, ctx))
-                })
+            (value == Absent && !ctx.bindings.is_shadowed(name))
+                .then(|| resolve_type_from_node(node, token, ctx))
                 .flatten()
         }
         "type_identifier" | "scoped_type_identifier" | "generic_type" => {
@@ -1948,6 +2349,8 @@ pub fn is_ignored_type_context(node: Node<'_>) -> bool {
         "import_declaration" | "class_declaration" => {
             parent.child_by_field_name("name") == Some(node)
         }
+        // A type parameter's name declares the parameter; it names no type.
+        "type_parameter" => java_type_parameter_name_node(parent) == Some(node),
         _ => false,
     }
 }

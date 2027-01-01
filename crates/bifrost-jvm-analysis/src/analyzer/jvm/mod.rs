@@ -26,6 +26,7 @@ pub(crate) mod jdk_artifact;
 pub(crate) mod jmod_artifact;
 pub(crate) mod kotlin_artifact;
 mod member_names;
+pub(crate) mod name_scopes;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod native_call_relations;
 pub(crate) mod native_hierarchy;
@@ -148,7 +149,8 @@ pub(crate) fn java_array_dimension_count(dimensions: Node<'_>) -> usize {
 // #21444 (31): source recovery confined to executable bodies no longer marks a
 // source archive's declaration inventory incomplete.
 // #22041 (35): Java source member identity hashes a certified self-return by its owner's name, as class files do.
-const JVM_PACK_PRODUCER_VERSION: u32 = 35;
+// #20708 (36): generated Kotlin dependencies carry scoped extraction receipts.
+const JVM_PACK_PRODUCER_VERSION: u32 = 36;
 
 pub(crate) fn jvm_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -253,7 +255,7 @@ fn source_archive_entries(
     limits: &brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ArtifactProducerLimits,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
     diagnostics: &mut BoundedProducerDiagnostics,
-    semantic_loss: &mut bool,
+    mut record_loss: impl FnMut(Option<(&str, &'static str)>),
 ) -> Result<Vec<(String, String)>, Box<ArtifactProduction>> {
     use crate::analyzer::jvm::java_artifact::MAX_ARCHIVE_ENTRIES;
 
@@ -352,7 +354,7 @@ fn source_archive_entries(
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
-        *semantic_loss = true;
+        record_loss(None);
         diagnostics.warning(
             producer_codes::LIMIT_ARCHIVE_ENTRIES.code,
             None,
@@ -372,7 +374,7 @@ fn source_archive_entries(
             return Err(Box::new(failed));
         }
         let Ok(mut entry) = archive.by_index(index) else {
-            *semantic_loss = true;
+            record_loss(None);
             diagnostics.warning(
                 if diagnostic_prefix == "scala" {
                     producer_codes::SCALA_ARCHIVE_ENTRY.code.to_owned()
@@ -387,7 +389,7 @@ fn source_archive_entries(
         let name = match entry.name() {
             Ok(name) => name.into_owned(),
             Err(error) => {
-                *semantic_loss = true;
+                record_loss(None);
                 diagnostics.warning(
                     if diagnostic_prefix == "scala" {
                         producer_codes::SCALA_ARCHIVE_ENTRY_NAME.code.to_owned()
@@ -407,7 +409,7 @@ fn source_archive_entries(
             continue;
         }
         if name.len() > max_locator_path_bytes {
-            *semantic_loss = true;
+            record_loss(None);
             diagnostics.warning(
                 producer_codes::LIMIT_LOCATOR_PATH.code,
                 None,
@@ -417,7 +419,7 @@ fn source_archive_entries(
         }
         let next_total = total_bytes.saturating_add(entry.size());
         if entry.size() > MAX_SOURCE_ENTRY_BYTES || next_total > MAX_TOTAL_ARCHIVE_BYTES {
-            *semantic_loss = true;
+            record_loss(None);
             diagnostics.warning(
                 "limit.archive_bytes",
                 Some(name),
@@ -434,7 +436,10 @@ fn source_archive_entries(
             .is_err()
             || bytes.len() as u64 > MAX_SOURCE_ENTRY_BYTES
         {
-            *semantic_loss = true;
+            record_loss(
+                (bytes.len() as u64 <= MAX_SOURCE_ENTRY_BYTES)
+                    .then_some((name.as_str(), "source entry could not be read")),
+            );
             diagnostics.warning(
                 if diagnostic_prefix == "scala" {
                     producer_codes::SCALA_ARCHIVE_ENTRY_READ.code.to_owned()
@@ -449,7 +454,7 @@ fn source_archive_entries(
         match String::from_utf8(bytes) {
             Ok(source) => entries.push((name, source)),
             Err(_) => {
-                *semantic_loss = true;
+                record_loss(Some((&name, "source entry is not valid UTF-8")));
                 diagnostics.warning(
                     if diagnostic_prefix == "scala" {
                         producer_codes::SCALA_SOURCE_ENCODING.code.to_owned()

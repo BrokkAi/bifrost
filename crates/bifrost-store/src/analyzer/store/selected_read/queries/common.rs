@@ -51,7 +51,7 @@ fn decode_mount(row: &rusqlite::Row<'_>) -> rusqlite::Result<MountContent> {
         variant: row.get(4)?,
     })
 }
-fn dependency(mount: &MountContent) -> SelectedDependency {
+pub(super) fn dependency(mount: &MountContent) -> SelectedDependency {
     SelectedDependency::Path {
         language: mount.language,
         rel_path: mount.path.clone(),

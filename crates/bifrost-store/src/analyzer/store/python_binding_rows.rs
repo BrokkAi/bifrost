@@ -112,8 +112,35 @@ pub(crate) struct PythonBindingRows {
     pub(crate) import_positions: Vec<(u32, u32, usize)>,
     pub(crate) loop_regions: Vec<(u32, std::ops::Range<usize>)>,
     module_statements: Vec<(usize, usize)>,
+    /// Exact (start, end) byte spans of structural nodes with a literal kind.
+    literal_spans: Vec<(usize, usize)>,
     pub(crate) builtin_type_unshadowed: bool,
+    /// The identity these rows were loaded under. Absent only for rows read
+    /// outside an admitted publication.
+    pub(super) content: Option<super::cache_budget::PythonBindingRowsKey>,
+    /// Whether a module name can be rebound after a class base read it.
+    pub(crate) module_names_may_rebind: bool,
+    /// The first gap reason that can hide a name from the builtin namespace.
+    pub(crate) builtin_namespace_gap: Option<u32>,
+    /// Sites of the routes that leave the module's attribute space open.
+    pub(crate) module_open_route_sites: Vec<u32>,
     index: BindingRowIndex,
+}
+
+fn is_literal_kind(kind: u8) -> bool {
+    use brokk_bifrost_core::analyzer::structural::{code::VocabularyCode, kinds::NormalizedKind};
+    matches!(
+        NormalizedKind::from_code(kind),
+        Some(
+            NormalizedKind::StringLiteral
+                | NormalizedKind::NumericLiteral
+                | NormalizedKind::BooleanLiteral
+                | NormalizedKind::NullLiteral
+                | NormalizedKind::CollectionLiteral
+                | NormalizedKind::TupleLiteral
+                | NormalizedKind::ListLiteral
+        )
+    )
 }
 
 /// Positions into the unkeyed lookups of [`PythonBindingRows`], built once per
@@ -185,6 +212,26 @@ pub(crate) fn take_forced_initialization_budget_stop() -> bool {
         stops.set(remaining.saturating_sub(1));
         remaining > 0
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Whether lookups on this thread use and keep shared initialization walks.
+    static SHARE_INITIALIZATION_WALKS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+}
+
+/// Make lookups on this thread walk module initialization themselves (false),
+/// so a test can measure or cancel the walk itself, or share walks again (true).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn share_initialization_walks_for_test(share: bool) {
+    SHARE_INITIALIZATION_WALKS.with(|shares| shares.set(share));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn shares_initialization_walks() -> bool {
+    SHARE_INITIALIZATION_WALKS.with(std::cell::Cell::get)
 }
 
 /// Return and reset this thread's count of references that module
@@ -384,6 +431,11 @@ impl super::cache_budget::RetainedBytes for PythonBindingRows {
         heap.vec(&self.import_positions);
         heap.vec(&self.loop_regions);
         heap.vec(&self.module_statements);
+        heap.vec(&self.literal_spans);
+        heap.vec(&self.module_open_route_sites);
+        if let Some(content) = &self.content {
+            heap.add(heap.allocation_bytes(content.producer_epoch.capacity()));
+        }
         self.index.retained(&mut heap);
         for slot in &self.slots {
             heap.add(heap.allocation_bytes(slot.name.capacity()));
@@ -846,6 +898,48 @@ pub fn publish(
         "export members have an operation"
     );
     Ok(())
+}
+
+/// Whether a blob holds anything that can rebind a module name a class base
+/// reads: an unsupported module-scope route, a module slot written outside
+/// module execution, or a closure-cell write. The join orders are pinned
+/// because a store without statistics otherwise walks every binding event and
+/// every reference site of the blob (#23259).
+pub(crate) const MODULE_REBINDING_CANDIDATE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM resolution_gaps gap CROSS JOIN resolution_gap_reasons reason
+                       ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason
+                       CROSS JOIN resolution_node_catalog scope ON scope.blob_id=gap.blob_id AND scope.local_key=gap.subject
+                       WHERE gap.blob_id=?1 AND gap.covers=5 AND gap.lookup=0 AND reason.origin=?2 AND scope.source_scope=0)
+                     OR EXISTS(SELECT 1 FROM resolution_binding_slots slot CROSS JOIN resolution_binding_events event
+                       ON event.blob_id=slot.blob_id AND event.slot=slot.slot
+                       WHERE slot.blob_id=?1 AND slot.scope=0 AND event.execution_scope<>0)
+                     OR EXISTS(SELECT 1 FROM resolution_identities name
+                       CROSS JOIN resolution_reference_lookup_identities lookup ON lookup.identity_id=name.id AND lookup.blob_id=?1
+                       CROSS JOIN resolution_semantic_sites target ON target.blob_id=lookup.blob_id AND target.semantic_key=lookup.semantic_key AND target.semantic_role='reference'
+                       CROSS JOIN python_member_sites writes ON writes.blob_id=target.blob_id AND writes.site=target.source_site AND writes.write_receiver IS NOT NULL
+                       WHERE name.spelling='cell_contents')";
+
+/// The first route the extraction does not support that can leave a lexical
+/// name of the blob open.
+pub(crate) const BUILTIN_NAMESPACE_GAP_SQL: &str =
+    "SELECT gap.reason FROM resolution_gaps gap CROSS JOIN resolution_gap_reasons reason
+     ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason
+     WHERE gap.blob_id=?1 AND gap.covers IN (2,5) AND gap.lookup=0 AND reason.origin=?2
+     ORDER BY gap.covers,gap.subject,gap.lookup,gap.gap LIMIT 1";
+
+/// See [`MODULE_REBINDING_CANDIDATE_SQL`].
+pub(super) fn module_names_may_rebind(conn: &Connection, blob: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(MODULE_REBINDING_CANDIDATE_SQL)?
+        .query_row(params![blob, unsupported_route_origin()], |row| row.get(0))?)
+}
+
+/// The stored origin code of a route the Python extraction does not support.
+pub(super) fn unsupported_route_origin() -> i64 {
+    super::resolution_prepare::resolution_rows::gap_origin_code(
+        crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+            ResolutionGapKind::UnsupportedRoute,
+        ),
+    )
 }
 
 /// A module operand is addressed by its exact per-blob positioned reference.
@@ -1368,6 +1462,10 @@ impl PythonBindingRows {
         by_key(&self.import_positions, site, |row| row.0)
     }
 
+    pub(crate) fn is_literal_span(&self, start: usize, end: usize) -> bool {
+        self.literal_spans.binary_search(&(start, end)).is_ok()
+    }
+
     pub(crate) fn module_statement_start(&self, point: usize) -> Option<usize> {
         let index = self
             .module_statements
@@ -1449,9 +1547,10 @@ impl PythonBindingRows {
             return Ok((!cancellation.is_cancelled())
                 .then_some(brokk_bifrost_core::retention_budget::BudgetedValue::Retained(rows)));
         }
-        let Some(result) = Self::read(conn, blob, cancellation)? else {
+        let Some(mut result) = Self::read(conn, blob, cancellation)? else {
             return Ok(None);
         };
+        result.content = Some(key.clone());
         Ok(Some(cache.insert_python_binding_rows(key, result)))
     }
 
@@ -1671,12 +1770,17 @@ impl PythonBindingRows {
                     return Ok(None);
                 }
                 let (kind, start, end, parent) = node?;
+                if is_literal_kind(kind) {
+                    result.literal_spans.push((start, end));
+                }
                 if parent.is_some_and(|parent| kinds[parent] == NormalizedKind::Module as u8) {
                     result.module_statements.push((start, end));
                 }
                 kinds.push(kind);
             }
             result.module_statements.sort_unstable();
+            result.literal_spans.sort_unstable();
+            result.literal_spans.dedup();
         }
         if cancellation.is_cancelled() {
             return Ok(None);
@@ -1687,6 +1791,22 @@ impl PythonBindingRows {
                     "SELECT EXISTS(SELECT 1 FROM resolution_gaps WHERE blob_id=?1 AND covers=5)",
                 )?
                 .query_row([blob], |row| row.get::<_, bool>(0))?;
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        // Each of these reads the whole blob, so they belong to the retained
+        // rows and not to each lookup that asks.
+        result.module_names_may_rebind = module_names_may_rebind(conn, blob)?;
+        result.builtin_namespace_gap = conn
+            .prepare_cached(BUILTIN_NAMESPACE_GAP_SQL)?
+            .query_row(params![blob, unsupported_route_origin()], |row| row.get(0))
+            .optional()?;
+        result.module_open_route_sites = conn
+            .prepare_cached(
+                "SELECT DISTINCT reason.site FROM resolution_gaps gap JOIN resolution_gap_reasons reason ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason WHERE gap.blob_id=?1 AND gap.covers IN (2,5) AND gap.lookup=0 AND reason.origin=?2",
+            )?
+            .query_map(params![blob, unsupported_route_origin()], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         if cancellation.is_cancelled() {
             return Ok(None);
         }
@@ -2740,6 +2860,8 @@ mod cache_tests {
                 assert_eq!(first.module_statement_start(22), Some(10));
                 assert_eq!(first.module_statement_start(60), Some(50));
                 assert_eq!(first.module_statement_start(45), None);
+                // python_dataclass_field_class_read pins positive spans for 5 and field(default=5).
+                assert!(!first.is_literal_span(20, 30));
                 assert!(cache.weighted_bytes() > first.retained_bytes() as u64);
                 let again =
                     PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.unwrap();

@@ -33,7 +33,7 @@ struct PythonAdapter {
     /// Count `package_identity_available` probes so a test can prove the
     /// request memo admits one file once (#17009).
     package_identity_calls: Option<Arc<AtomicUsize>>,
-    package_identity_unavailable: bool,
+    package_identity_unavailable: AtomicBool,
     /// Count `record_file_identity_inputs` probes so a test can prove one
     /// file's inputs are recorded once per request (#17009).
     identity_input_calls: Option<Arc<AtomicUsize>>,
@@ -157,7 +157,7 @@ impl LanguageAdapter for PythonAdapter {
         if let Some(calls) = &self.package_identity_calls {
             calls.fetch_add(1, Ordering::Relaxed);
         }
-        !self.package_identity_unavailable
+        !self.package_identity_unavailable.load(Ordering::Relaxed)
     }
 
     fn record_file_identity_inputs(&self, _analyzer: &TreeSitterAnalyzerCore, _file: &ProjectFile) {
@@ -2035,7 +2035,7 @@ fn live_unplaceable_file_without_snapshot_withdraws_inventory() {
         .unwrap();
     let mut inventory = WorkspaceInventoryCompleteness::COMPLETE;
     let adapter = PythonAdapter {
-        package_identity_unavailable: true,
+        package_identity_unavailable: AtomicBool::new(true),
         ..Default::default()
     };
     TreeSitterAnalyzerCore::refresh_path_symbol_units(
@@ -2128,7 +2128,7 @@ fn selected_source_is_indexed_accounted_or_inventory_incomplete() {
     let keyless = TreeSitterAnalyzer::new(
         project,
         PythonAdapter {
-            package_identity_unavailable: true,
+            package_identity_unavailable: AtomicBool::new(true),
             ..PythonAdapter::default()
         },
     );
@@ -2202,4 +2202,68 @@ fn omitted_retained_body_does_not_answer_file_source() {
     assert_eq!(analyzer.file_source(&file).as_deref(), Some("value = 1\n"));
     std::fs::remove_file(file.abs_path()).unwrap();
     assert_eq!(analyzer.file_source(&file), None);
+}
+
+#[test]
+#[hardwon(
+    "#22519: backfill retried a denied path through the ODB before checking package identity"
+)]
+fn selected_resolution_requires_package_identity_even_with_exact_odb_bytes() {
+    use crate::analyzer::resolution_backfill::ResolutionBackfillProvider;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+    let _rules =
+        crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let source = "value = 1\n";
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .with_git()
+        .file("sample.py", source)
+        .build();
+    let file = fixture.file("sample.py");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let analyzer = TreeSitterAnalyzer::new(
+        Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+        PythonAdapter {
+            package_identity_calls: Some(calls.clone()),
+            workspace_package_identity_inputs: true,
+            ..Default::default()
+        },
+    );
+    let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
+    let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "python");
+    let token = CancellationToken::default();
+    assert_eq!(analyzer.generation_read_oid(&file), Some(oid));
+    assert!(
+        analyzer
+            .prepare_resolution(&file, &key, usize::MAX, &token)
+            .unwrap()
+            .is_some()
+    );
+
+    analyzer
+        .adapter
+        .package_identity_unavailable
+        .store(true, Ordering::Relaxed);
+    assert!(analyzer.admit_query_package_identity(&file).is_none());
+    let repo = git2::Repository::open(fixture.root()).unwrap();
+    assert_eq!(repo.find_blob(oid).unwrap().content(), source.as_bytes());
+
+    calls.store(0, Ordering::Relaxed);
+    // The ordinary path reaches the adapter's package check. A denied
+    // path must stop before even that check, despite the exact Git blob.
+    let direct = analyzer
+        .prepare_resolution(&file, &key, usize::MAX, &token)
+        .unwrap();
+    analyzer.deny_live_oid_for_test(&file);
+    let refused = analyzer
+        .prepare_resolution(&file, &key, usize::MAX, &token)
+        .unwrap();
+    assert_eq!(
+        (
+            direct.is_some(),
+            refused.is_some(),
+            calls.load(Ordering::Relaxed)
+        ),
+        (false, false, 1)
+    );
 }

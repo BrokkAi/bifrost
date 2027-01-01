@@ -26,6 +26,7 @@ use crate::analyzer::usages::kotlin_graph::with_kotlin_graph_source;
 
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState;
 
+use brokk_bifrost_core::analyzer::capabilities::Cancelled;
 use brokk_bifrost_core::analyzer::common::language_for_file;
 
 use brokk_bifrost_core::analyzer::usages::inverted_edges::ClassRangeIndex;
@@ -184,7 +185,7 @@ impl KotlinQueryResolver {
         drop(_prepare_scope);
 
         let mut usages = UsageAccumulator::bounded(max_usages);
-        match scan_and_merge_kotlin_files(
+        let uncertain_recursive_reference = match scan_and_merge_kotlin_files(
             &relational_session,
             analyzer,
             token,
@@ -192,7 +193,8 @@ impl KotlinQueryResolver {
             &spec,
             &mut usages,
         ) {
-            KotlinPreparedScanStatus::Complete | KotlinPreparedScanStatus::Cancelled => {}
+            KotlinPreparedScanStatus::Complete(uncertain)
+            | KotlinPreparedScanStatus::Cancelled(uncertain) => uncertain,
             KotlinPreparedScanStatus::Failed => {
                 return GraphUsageOutcome::fallback_safe(
                     target.fq_name(),
@@ -225,10 +227,27 @@ impl KotlinQueryResolver {
         // name in a Java file that competing on-demand imports leave
         // ambiguous between the target and a peer (the cross-language scan
         // above).
-        GraphUsageOutcome::source_incomplete(
+        let answer = GraphUsageOutcome::source_incomplete(
             target,
             usages.finish(target, scan_scope.max_unproven()),
             source_failures,
+        );
+        if !uncertain_recursive_reference {
+            return answer;
+        }
+        use brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic;
+        answer.with_incomplete_diagnostic(
+            target,
+            UsageAnalysisDiagnostic {
+                fq_name: target.fq_name().to_string(),
+                strategy: "KotlinUsageGraphStrategy".into(),
+                reason_kind: "kotlin_recursive_callable_reference".into(),
+                reason:
+                    "An explicit callable reference inside this declaration may refer to itself."
+                        .into(),
+                callsite_cap: None,
+                execution_cause: None,
+            },
         )
     }
 }
@@ -294,8 +313,8 @@ pub(crate) fn scan_kotlin_files_for_jvm_type(
 }
 
 enum KotlinPreparedScanStatus {
-    Complete,
-    Cancelled,
+    Complete(bool),
+    Cancelled(bool),
     Failed,
 }
 
@@ -308,6 +327,7 @@ fn scan_and_merge_kotlin_files(
     spec: &TargetSpec,
     usages: &mut UsageAccumulator,
 ) -> KotlinPreparedScanStatus {
+    let mut uncertain_recursive_reference = false;
     match scan_kotlin_files_replayable(
         relational_session,
         analyzer,
@@ -317,16 +337,18 @@ fn scan_and_merge_kotlin_files(
         usages,
     ) {
         brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome::Complete(results) => {
-            for file_usages in results {
+            for (file_usages, uncertain) in results {
+                uncertain_recursive_reference |= uncertain;
                 usages.absorb(file_usages);
             }
-            KotlinPreparedScanStatus::Complete
+            KotlinPreparedScanStatus::Complete(uncertain_recursive_reference)
         }
         brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome::Cancelled(results) => {
-            for file_usages in results.into_iter().flatten() {
+            for (file_usages, uncertain) in results.into_iter().flatten() {
+                uncertain_recursive_reference |= uncertain;
                 usages.absorb(file_usages);
             }
-            KotlinPreparedScanStatus::Cancelled
+            KotlinPreparedScanStatus::Cancelled(uncertain_recursive_reference)
         }
         brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome::Failed(_) => {
             KotlinPreparedScanStatus::Failed
@@ -381,7 +403,7 @@ impl<'a> KotlinEdgeResolver<'a> {
         token: QueryToken<'_>,
         domain: EdgeNodeDomain<'_>,
         keep_file: F,
-    ) -> Output
+    ) -> Result<Output, Cancelled>
     where
         Output:
             brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput<String>,
@@ -412,7 +434,7 @@ impl<'a> KotlinEdgeResolver<'a> {
         token: QueryToken<'_>,
         nodes: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> Result<UsageEdges, Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -425,7 +447,7 @@ impl<'a> KotlinEdgeResolver<'a> {
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> RootedUsageEdges
+    ) -> Result<RootedUsageEdges, Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -466,11 +488,11 @@ impl<'a> KotlinEdgeResolver<'a> {
         token: QueryToken<'_>,
         nodes: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdgeWeights
+    ) -> Result<UsageEdgeWeights, Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_selected_edges(analyzer, token, EdgeNodeDomain::Closed(nodes), keep_file)
+        self.build_selected_edges(analyzer, token, EdgeNodeDomain::Graph(nodes), keep_file)
     }
 }
 
@@ -602,7 +624,7 @@ fn build_kotlin_edges<Output, F>(
     file_states: &HashMap<ProjectFile, FileState>,
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> Output
+) -> Result<Output, Cancelled>
 where
     Output: brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
@@ -620,23 +642,28 @@ where
     use brokk_bifrost_analysis::analyzer::usages::inverted_edges::parse_and_collect_with_declarations_and_domain;
 
     let language = brokk_bifrost_jvm::kotlin::language::LANGUAGE.into();
-    build_edge_output(files, keep_file, |file| {
-        with_kotlin_graph_source(analyzer, |graph| {
-            let state = file_states.get(file);
-            let declarations = state
-                .map(build_file_declarations_from_state)
-                .unwrap_or_else(|| build_file_declarations(analyzer, file));
-            let class_ranges = state
-                .map(class_range_index_from_state)
-                .unwrap_or_else(|| ClassRangeIndex::build(analyzer, file));
-            parse_and_collect_with_declarations_and_domain(
-                analyzer,
-                file,
-                domain,
-                ParseSpec::whole(&language),
-                declarations,
-                |input| scan_inverted_file(&graph, token, file, input, class_ranges),
-            )
-        })
-    })
+    build_edge_output(
+        files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| {
+            with_kotlin_graph_source(analyzer, |graph| {
+                let state = file_states.get(file);
+                let declarations = state
+                    .map(build_file_declarations_from_state)
+                    .unwrap_or_else(|| build_file_declarations(analyzer, file));
+                let class_ranges = state
+                    .map(class_range_index_from_state)
+                    .unwrap_or_else(|| ClassRangeIndex::build(analyzer, file));
+                parse_and_collect_with_declarations_and_domain(
+                    analyzer,
+                    file,
+                    domain,
+                    ParseSpec::whole(&language),
+                    declarations,
+                    |input| scan_inverted_file(&graph, token, file, input, class_ranges),
+                )
+            })
+        },
+    )
 }

@@ -1,7 +1,9 @@
 //! Recorded Go selected reads for method family containment.
 use super::super::{NonEmpty, SelectedDependency};
 use crate::analyzer::Language;
+use crate::analyzer::store::resolution_typed::go_members;
 use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeSet;
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static WORLD_STATEMENT_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
@@ -378,11 +380,47 @@ pub(crate) const GO_TYPE_DECLARATION_OWNERS_FOR_TYPE_ID_SQL: &str = "SELECT decl
 
 pub(crate) const GO_HAS_ALIAS_OWNER_FOR_TYPE_ID_SQL: &str = "SELECT EXISTS(SELECT 1 FROM temp.selected_resolution_mounts mount CROSS JOIN main.source_go_aliases alias INDEXED BY source_go_aliases_fk_target_type_id ON alias.target_type_id=?2 AND alias.blob_id=mount.blob_id WHERE mount.mount_ordinal=?1)";
 
+pub(crate) const GO_HAS_LOCAL_ALIAS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM temp.selected_resolution_mounts mount CROSS JOIN main.source_declarations declaration ON declaration.blob_id=mount.blob_id WHERE mount.mount_ordinal=?1 AND declaration.lexical_kind='block_local_item')";
+pub(crate) const GO_HAS_NON_FILE_TYPE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM temp.selected_resolution_mounts mount CROSS JOIN main.source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id WHERE mount.mount_ordinal=?1 AND declaration.file_scope=0)";
 pub(crate) const GO_BLOB_ALIASES_PAGE_SQL: &str = "SELECT alias.declaration_id,alias.name,alias.target_type_id,semantic.semantic_key FROM temp.selected_resolution_mounts mount CROSS JOIN main.source_go_aliases alias ON alias.blob_id=mount.blob_id AND alias.declaration_id>?2 LEFT JOIN main.source_native_declaration_bridges bridge ON bridge.blob_id=alias.blob_id AND bridge.declaration_id=alias.declaration_id LEFT JOIN main.resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition' WHERE mount.mount_ordinal=?1 ORDER BY alias.declaration_id LIMIT ?3";
 
 type GoAliasSourceTypeRow = Option<(i64, Option<i64>, Option<i64>, bool, Option<String>)>;
 
 selected_queries! {
+    selection GoCandidateParticipation {
+        params: (Vec<u32>, i64, i64), answer: Vec<bool>,
+        sql: go_members::SOURCE_PARTICIPATION,
+        read: |statement: &mut rusqlite::Statement<'_>, (mounts, context, revision): &(Vec<u32>, i64, i64)| {
+            let requests = serde_json::to_string(mounts).expect("mount ordinals serialize");
+            let mut rows = statement.query(params![requests, context, revision])?;
+            // Missing or stale facts yield no participating row. As for deferred
+            // members, an explicit ignored membership wins regardless of row order.
+            let mut selected = vec![None; mounts.len()];
+            while let Some(row) = rows.next()? {
+                if let Some((index, role)) = go_members::participation_row(row)? {
+                    selected[index] = Some(selected[index] != Some(false) && role != "ignored");
+                }
+            }
+            Ok(selected.into_iter().map(Option::unwrap_or_default).collect())
+        },
+        bytes: |rows: &Vec<bool>| rows.len(),
+        params_bytes: |key: &(Vec<u32>, i64, i64)| key.0.len() * 4 + 16,
+        contract: |_: &(Vec<u32>, i64, i64), _: &Vec<bool>| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
+        cache_in_memo: false, selection_stable: false
+    }
+    selection GoDotImportTargets {
+        params: (i64, i64, String, String), answer: BTreeSet<(u32, bool)>,
+        sql: crate::analyzer::store::resolution_operation::go_context::DOT_IMPORT_TARGET_MOUNTS,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &(i64, i64, String, String)| {
+            Ok(statement.query_map(params![key.0, key.1, key.2, key.3], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?.collect::<rusqlite::Result<BTreeSet<_>>>()?)
+        },
+        bytes: |rows: &BTreeSet<(u32, bool)>| rows.len() * std::mem::size_of::<(u32, bool)>(),
+        params_bytes: |key: &(i64, i64, String, String)| 16 + key.2.len() + key.3.len(),
+        contract: |_: &(i64, i64, String, String), _: &BTreeSet<(u32, bool)>| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
+        cache_in_memo: false, selection_stable: false
+    }
     selection GoTransientPlacement {
         params: u32, answer: Option<i64>,
         sql: crate::analyzer::store::resolution_operation::go_context::TRANSIENT_PLACEMENT,
@@ -463,6 +501,22 @@ selected_queries! {
         read: |statement: &mut rusqlite::Statement<'_>, key: &GoUnderlyingReferenceKey| Ok(statement.query_row(params![key.mount,key.type_id], |row| row.get(0))?),
         bytes: |_: &bool| 1, params_bytes: |_: &GoUnderlyingReferenceKey| std::mem::size_of::<GoUnderlyingReferenceKey>(),
         contract: |_: &GoUnderlyingReferenceKey, _: &bool| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
+        cache_in_memo: false, selection_stable: false
+    }
+    selection GoHasLocalAlias {
+        params: u32, answer: bool,
+        sql: GO_HAS_LOCAL_ALIAS_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, mount: &u32| Ok(statement.query_row([mount], |row| row.get(0))?),
+        bytes: |_: &bool| 1, params_bytes: |_: &u32| 4,
+        contract: |_: &u32, _: &bool| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
+        cache_in_memo: false, selection_stable: false
+    }
+    selection GoHasNonFileType {
+        params: u32, answer: bool,
+        sql: GO_HAS_NON_FILE_TYPE_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, mount: &u32| Ok(statement.query_row([mount], |row| row.get(0))?),
+        bytes: |_: &bool| 1, params_bytes: |_: &u32| 4,
+        contract: |_: &u32, _: &bool| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
         cache_in_memo: false, selection_stable: false
     }
     selection GoBlobAliasesPage {
@@ -608,5 +662,52 @@ selected_queries! {
         contract: |_: &(i64,i64), _: &Vec<(String,String,Option<i64>,bool)>| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
         cache_in_memo: false, selection_stable: false
     }
-
+    selection GoOutsideBuildMentions {
+        params: GoRenameParams, answer: GoRenameRows,
+        sql: crate::analyzer::store::resolution_operation::go_outside_build::GO_OUTSIDE_BUILD_MENTIONS_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &GoRenameParams| {
+            let format = brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Go);
+            let mut rows = statement.query(params![
+                key.0, key.1, key.2, key.3, key.4, key.5, key.6, key.7,
+                key.8.0, key.9, key.10, key.11, format.facts_version, format.witness, key.8.1, key.8.2,
+            ])?;
+            let mut paths = Vec::new();
+            let mut publications = Vec::new();
+            while let Some(row) = rows.next()? {
+                if let Some(path) = row.get::<_, Option<String>>(0)? {
+                    paths.push(path);
+                } else {
+                    publications.push(crate::analyzer::store::GoContextIdentity {
+                        revision: key.2,
+                        selection_id: row.get(1)?,
+                        context_id: row.get(2)?,
+                        publication_digest: row.get(3)?,
+                    });
+                }
+            }
+            Ok((paths, publications))
+        },
+        bytes: |(paths, publications): &GoRenameRows| std::mem::size_of::<GoRenameRows>()
+            + paths.capacity() * std::mem::size_of::<String>() + paths.iter().map(String::capacity).sum::<usize>()
+            + publications.capacity() * std::mem::size_of::<crate::analyzer::store::GoContextIdentity>(),
+        params_bytes: |key: &GoRenameParams| std::mem::size_of::<GoRenameParams>() + key.0.capacity() + key.5.capacity() + key.6.capacity() + key.7.capacity() + key.10.capacity() + key.11.capacity(),
+        contract: |_: &GoRenameParams, _: &GoRenameRows| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
+        cache_in_memo: false, selection_stable: false
+    }
 }
+
+type GoRenameParams = (
+    String,
+    i64,
+    i64,
+    [u8; 32],
+    [u8; 32],
+    String,
+    String,
+    String,
+    (bool, bool, bool),
+    bool,
+    String,
+    String,
+);
+type GoRenameRows = (Vec<String>, Vec<crate::analyzer::store::GoContextIdentity>);

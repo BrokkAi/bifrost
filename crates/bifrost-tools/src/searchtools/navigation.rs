@@ -1868,13 +1868,21 @@ fn unresolved_semantic_model_navigation(
 }
 
 pub fn get_type_by_location(analyzer: &dyn IAnalyzer, params: GetTypeParams) -> GetTypeResult {
-    get_type_by_location_with_model_ids(analyzer, params).0
+    get_type_by_location_with_owners(analyzer, params).0
 }
 
-fn get_type_by_location_with_model_ids(
+// Only the receiver-owner veto consumes this evidence. Keep the original
+// declaration count here: rendering can omit declarations without a location.
+#[derive(Clone)]
+enum TypeOwner {
+    Model(String),
+    SingleDeclaration,
+}
+
+fn get_type_by_location_with_owners(
     analyzer: &dyn IAnalyzer,
     params: GetTypeParams,
-) -> (GetTypeResult, Vec<Option<String>>) {
+) -> (GetTypeResult, Vec<Option<TypeOwner>>) {
     let _scope = profiling::scope("searchtools::get_type_by_location");
 
     if params.references.len() > TYPE_LOOKUP_MAX_REFERENCES {
@@ -1924,7 +1932,7 @@ fn get_type_by_location_with_model_ids(
             Vec::new(),
         );
     }
-    get_type_by_location_prepared_with_model_ids(analyzer, params)
+    get_type_by_location_prepared_with_owners(analyzer, params)
 }
 
 // The LSP position path has already prepared the file's language family.
@@ -1932,17 +1940,14 @@ pub(super) fn get_type_by_location_prepared(
     analyzer: &dyn IAnalyzer,
     params: GetTypeParams,
 ) -> GetTypeResult {
-    get_type_by_location_prepared_with_model_ids(analyzer, params).0
+    get_type_by_location_prepared_with_owners(analyzer, params).0
 }
 
-fn get_type_by_location_prepared_with_model_ids(
+fn get_type_by_location_prepared_with_owners(
     analyzer: &dyn IAnalyzer,
     params: GetTypeParams,
-) -> (GetTypeResult, Vec<Option<String>>) {
-    // Per reference, the semantic model ID of its single resolved type, if
-    // any. Only the receiver-owner veto reads it; the rendered result does
-    // not carry the ID.
-    let mut model_ids = vec![None; params.references.len()];
+) -> (GetTypeResult, Vec<Option<TypeOwner>>) {
+    let mut owners = vec![None; params.references.len()];
     let query_scope = AnalyzerQueryScope::new(analyzer);
     let resolver = WorkspaceFileResolver::for_analyzer(analyzer);
     let mut pending = Vec::new();
@@ -2038,8 +2043,12 @@ fn get_type_by_location_prepared_with_model_ids(
         pending.into_iter().zip(outcomes)
     {
         let render_scope = AnalyzerQueryScope::new(analyzer);
-        model_ids[index] = match outcome.types.as_slice() {
-            [ty] => ty.semantic_model_id.clone(),
+        owners[index] = match outcome.types.as_slice() {
+            [ty] => match &ty.semantic_model_id {
+                Some(id) => Some(TypeOwner::Model(id.clone())),
+                None if ty.definitions.len() == 1 => Some(TypeOwner::SingleDeclaration),
+                None => None,
+            },
             _ => None,
         };
         let mut result = render_type_lookup(
@@ -2068,7 +2077,7 @@ fn get_type_by_location_prepared_with_model_ids(
     // A read recorded outside the per-item scopes (the batch resolver) has no
     // item to belong to, so it marks them all.
     crate::searchtools::summaries::fold_root_read_gap(&mut result, &query_scope, None);
-    (result, model_ids)
+    (result, owners)
 }
 
 /// The diagnostic kind a type lookup carries once a read behind it failed. It
@@ -2702,7 +2711,17 @@ pub(crate) fn render_definition_lookup(
                     language_for_file(file),
                     Language::Java | Language::Kotlin | Language::Scala
                 );
-                let mut boundary_named = false;
+                // Classify only when a lookup finds candidates. Both the ID
+                // route and the post-filter binding check need the same facts.
+                let bare_site = std::cell::LazyCell::new(|| {
+                    raw_bare_call_site(
+                        analyzer,
+                        file,
+                        outcome.reference.as_ref()?,
+                        target != member_name,
+                    )
+                });
+                let mut id_candidates = Vec::new();
                 let mut matched = if doubtful_selection_blocked {
                     brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayMatch {
                         records: Vec::new(),
@@ -2718,7 +2737,17 @@ pub(crate) fn render_definition_lookup(
                                 .as_deref()
                                 .map(|target| overlay.symbols_named_in_family(target, model_language, SemanticModelNamespace::Unknown))
                         })
-                        .unwrap_or_else(|| overlay.symbols_with_id_in_family(target, model_language));
+                        .unwrap_or_else(|| {
+                            let mut by_id = overlay.symbols_with_id_in_family(target, model_language);
+                            // At a bare call keep IDs only for diagnostics
+                            // before the name fallback (#22620). JVM files
+                            // have no such fallback and keep ID precedence.
+                            if !jvm_reference && !by_id.records.is_empty() && *bare_site != Some(false) {
+                                id_candidates = std::mem::take(&mut by_id.records);
+                                by_id = by_id.in_namespace(SemanticModelNamespace::Unknown);
+                            }
+                            by_id
+                        });
                     // A visible explicit import names the binding. Its absence
                     // from the overlay must not select an unrelated declaration
                     // that merely shares the imported name (#3500).
@@ -2732,7 +2761,6 @@ pub(crate) fn render_definition_lookup(
                                     analyzer, file, target,
                                 )
                             {
-                                boundary_named = true;
                                 matched = overlay.symbols_named_in_family(&external_target, model_language, SemanticModelNamespace::Unknown);
                             }
                         } else {
@@ -2771,11 +2799,14 @@ pub(crate) fn render_definition_lookup(
                 // What the lookups found for the written name, before any filter.
                 // On the JVM a posted leaf name alone is no evidence, because the
                 // boundary ladder decides there.
-                let candidates = if jvm_reference || same_leaf.records.is_empty() {
+                let mut candidates = if jvm_reference || same_leaf.records.is_empty() {
                     matched.records.clone()
                 } else {
                     same_leaf.records
                 };
+                // The same declaration may appear in both indexes.
+                id_candidates.retain(|record| !candidates.contains(record));
+                candidates.extend(id_candidates);
                 if language_for_file(file) == Language::Rust {
                     let rust = rust_language_support("is_generated_function");
                     matched
@@ -2869,21 +2900,17 @@ pub(crate) fn render_definition_lookup(
                     };
                 }
                 // At a bare call the written name alone says nothing about which
-                // record the call binds (#22346). An explicit import names one,
-                // and so do the JVM boundary ladder and a resolver that rewrote
-                // the target to a qualified identity. For every other bare call
+                // record the call binds (#22346). The JVM boundary ladder can
+                // name an implicit type without proving a callable (#23737).
+                // Unless an import or a resolver rewrite names the binding,
                 // this check decides, after all lookups and filters above: the
                 // records stay only if the resolver claims one of them, as it
                 // does for a language builtin. The claim ranks nothing, so other
                 // records of that name keep the answer ambiguous. A site whose
                 // structure cannot be read may be a bare call and accepts no
                 // claim.
-                if !candidates.is_empty()
-                    && !boundary_named
-                    && imported_model_target.is_none()
-                    && let Some(reference) = outcome.reference.as_ref()
-                {
-                    let bare = raw_bare_call_site(analyzer, file, reference, target != member_name);
+                if !candidates.is_empty() && imported_model_target.is_none() {
+                    let bare = *bare_site;
                     let claimed = bare == Some(true)
                         && matched.records.iter().any(|record| {
                             diagnostics
@@ -3343,7 +3370,7 @@ fn structured_receiver_owner(
     let Some(((line, column), receiver_is_reference)) = receiver else {
         return ReceiverOwner::Absent;
     };
-    let (result, model_ids) = get_type_by_location_with_model_ids(
+    let (result, owners) = get_type_by_location_with_owners(
         analyzer,
         GetTypeParams {
             references: vec![TypeReferenceQuery {
@@ -3365,30 +3392,45 @@ fn structured_receiver_owner(
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.kind == ANALYSIS_INCOMPLETE_DIAGNOSTIC);
-    // A type without a model ID (for example a source declaration) maps to
-    // the one top-level model type record with exactly its qualified name.
-    // An open overlay or several such records give no ID.
-    let bridge = |fqn: &str| {
+    // A declaration without a model ID can only veto a negative via a
+    // unique, top-level record in the same owner domain (#22418).
+    let bridge = |definition: &DefinitionCandidate| {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            SemanticModelOverlayDisposition, SemanticModelSymbolKind,
+        };
+
+        let module = match definition.kind.as_str() {
+            "module" => true,
+            "type" | "class" | "struct" | "interface" | "enum" | "trait" => false,
+            _ => return None,
+        };
+        let fqn = definition.fqn.as_deref()?;
+        let dialect =
+            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(file.language());
+        if !dialect.accepts_semantic_pack_language(&definition.language) {
+            return None;
+        }
         let overlay = analyzer.semantic_model_overlay_read().published()?;
-        let language =
-            brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(file.language())
-                .semantic_pack_label();
-        let matched =
-            overlay.symbols_named_in_family(fqn, language, SemanticModelNamespace::TypeOrModule);
+        let matched = overlay.symbols_named_in_family(
+            fqn,
+            dialect.semantic_pack_label(),
+            SemanticModelNamespace::TypeOrModule,
+        );
         if matches!(
             matched.disposition,
-            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Open(
-                _
-            )
+            SemanticModelOverlayDisposition::Open(_)
         ) {
             return None;
         }
-        let mut records = matched
-            .records
-            .iter()
-            .filter(|record| record.owner_id.is_none() && record.qualified_name == fqn);
+        // A closed name bucket can include unrelated qualified names. Judge
+        // uniqueness only after narrowing to the declaration's domain.
+        let mut records = matched.records.iter().filter(|record| {
+            record.owner_id.is_none()
+                && record.qualified_name == fqn
+                && (record.kind == SemanticModelSymbolKind::Module) == module
+        });
         let record = records.next()?;
-        records.next().is_none().then(|| record.id.clone())
+        (records.next().is_none() && !record.provenance.ambiguous).then(|| record.id.clone())
     };
     if result.status == "resolved"
         && let [candidate] = result.types.as_slice()
@@ -3405,11 +3447,14 @@ fn structured_receiver_owner(
         let id = if type_read_gap {
             None
         } else {
-            model_ids
-                .into_iter()
-                .next()
-                .flatten()
-                .or_else(|| bridge(fqn))
+            match (
+                owners.into_iter().next().flatten(),
+                candidate.definitions.as_slice(),
+            ) {
+                (Some(TypeOwner::Model(id)), _) => Some(id),
+                (Some(TypeOwner::SingleDeclaration), [definition]) => bridge(definition),
+                _ => None,
+            }
         };
         return ReceiverOwner::Proven {
             id,
@@ -3459,13 +3504,11 @@ fn structured_receiver_owner(
             && let Some(fqn) = candidate.fqn.as_ref()
         {
             return ReceiverOwner::Proven {
-                id: (!type_read_gap
-                    && matches!(
-                        candidate.kind.as_str(),
-                        "type" | "class" | "struct" | "interface" | "enum" | "trait" | "module"
-                    ))
-                .then(|| bridge(fqn))
-                .flatten(),
+                id: if type_read_gap {
+                    None
+                } else {
+                    bridge(candidate)
+                },
                 fqn: fqn.clone(),
             };
         }

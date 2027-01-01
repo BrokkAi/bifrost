@@ -268,7 +268,7 @@ fn go_readiness_revalidates_and_fails_closed_after_concurrent_context_replacemen
         if ensure {
             assert_eq!(
                 go.ensure_resolution_context(&store, &token).unwrap(),
-                ResolutionContextEnsureOutcome::NotPrepared
+                ResolutionContextEnsureOutcome::NotPrepared(brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite::SummaryVerificationFailed)
             );
         } else {
             assert!(
@@ -397,7 +397,7 @@ fn go_readiness_fails_closed_on_context_replacement_while_writer_active() {
         if ensure {
             assert_eq!(
                 go.ensure_resolution_context(&store, &token).unwrap(),
-                ResolutionContextEnsureOutcome::NotPrepared
+                ResolutionContextEnsureOutcome::NotPrepared(brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite::SummaryVerificationFailed)
             );
         } else {
             assert!(
@@ -617,7 +617,12 @@ fn go_summary_receipt_refuses_replaced_context_after_reconciliation() {
     let outcome = go
         .ensure_resolution_context(&store, &brokk_bifrost_core::CancellationToken::new())
         .unwrap();
-    assert_eq!(outcome, ResolutionContextEnsureOutcome::NotPrepared);
+    assert_eq!(
+        outcome,
+        ResolutionContextEnsureOutcome::NotPrepared(
+            brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite::SummaryVerificationFailed
+        )
+    );
     assert!(go.summary_receipts.lock().unwrap().is_empty());
     assert!(
         go.requires_full_summary_reconciliation
@@ -1944,6 +1949,7 @@ fn go_lazy_resolution_reconciles_all_selected_domains() {
         &token,
         GoReconciliationTrigger::ExplicitRefresh,
     )
+    .expect("Go reconciliation store access")
     .unwrap();
     assert!(outcome.complete && !outcome.cancelled, "{outcome:?}");
     let snapshot = go.selected_snapshot_for_test().unwrap();
@@ -2011,6 +2017,7 @@ fn go_summary_bulk_admission_survives_an_unrelated_workspace_update() {
             &cancellation,
             GoReconciliationTrigger::DependencyActivation,
         )
+        .expect("Go reconciliation store access")
         .unwrap();
         assert!(!outcome.cancelled, "{outcome:?}");
         let outcome = workspace

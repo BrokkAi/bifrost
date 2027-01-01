@@ -55,6 +55,10 @@ impl ChangeDelta {
 
 #[derive(Default)]
 struct PendingChanges {
+    // Each ancestor-only watch records every directly watched child in
+    // the registration batch, including intermediate ancestor directories.
+    // Events naming those directories still get ordinary handling.
+    ancestor_only: crate::hash::HashMap<PathBuf, HashSet<std::ffi::OsString>>,
     files: HashSet<ProjectFile>,
     requires_full_refresh: bool,
     revalidate_listing: bool,
@@ -208,10 +212,10 @@ impl ProjectChangeWatcher {
                 _watcher
                     .configure(watcher_config())
                     .map_err(|err| format!("Failed to configure project watcher: {err}"))?;
-                watch_project_paths(_watcher, project.as_ref(), claimed_files)?
+                watch_project_paths(_watcher, project.as_ref(), claimed_files, &pending)?
             }
             WatcherBackend::Poll { _watcher } => {
-                watch_project_paths(_watcher, project.as_ref(), claimed_files)?
+                watch_project_paths(_watcher, project.as_ref(), claimed_files, &pending)?
             }
         };
         let exclude_target = git_exclude_target(project.as_ref());
@@ -767,7 +771,25 @@ fn handle_event_with_exclude_directory(
         match git_internal_disposition(project.as_ref(), path) {
             Some(GitInternalPath::RefState) => git_ref_state_changed = true,
             Some(GitInternalPath::Churn) => {}
-            None => paths.push(path.as_path()),
+            None => {
+                // An ancestor-only watch exists for configuration probes, not
+                // every sibling build artifact. Filter before listing mutation.
+                let unrelated = normalized.parent().zip(normalized.file_name()).is_some_and(
+                    |(parent, name)| {
+                        name != BIFROST_IGNORE_FILE_NAME
+                            && name != GITIGNORE_FILE_NAME
+                            && pending
+                                .lock()
+                                .expect("project watcher pending state poisoned")
+                                .ancestor_only
+                                .get(parent)
+                                .is_some_and(|watched| !watched.contains(name))
+                    },
+                );
+                if !unrelated || is_configuration_path(project.as_ref(), &normalized) {
+                    paths.push(path.as_path());
+                }
+            }
         }
     }
 
@@ -818,7 +840,7 @@ fn handle_event_with_exclude_directory(
         });
     }
 
-    let mut saw_refresh_fallback_path = false;
+    let mut refresh = false;
     for path in &paths {
         match classify_project_path(project.as_ref(), owned_paths, path) {
             PathDisposition::ProjectFile(project_file) => {
@@ -836,11 +858,16 @@ fn handle_event_with_exclude_directory(
                 state.revalidate_listing = true;
                 state.ignore_input_changed = true;
             }
-            PathDisposition::RefreshFallback => saw_refresh_fallback_path = true,
+            PathDisposition::RefreshFallback => {
+                // A new directory or refused link can make a configuration
+                // input unavailable. Never deliver the link as a source.
+                refresh |= triggers_refresh_fallback(&event)
+                    || (matches!(event.kind, EventKind::Create(_))
+                        && is_configuration_path(project.as_ref(), path));
+            }
         }
     }
-
-    if saw_refresh_fallback_path && triggers_refresh_fallback(&event) {
+    if refresh {
         mark_full_refresh(pending);
     }
 }
@@ -912,6 +939,16 @@ fn update_listing_incrementally(project: &dyn Project, event: &Event, paths: &[&
             path.strip_prefix(project.root())
                 .is_ok_and(|rel_path| project.update_cached_listing_for_path(rel_path))
         })
+}
+
+fn is_configuration_path(project: &dyn Project, path: &Path) -> bool {
+    path.strip_prefix(project.root()).is_ok_and(|rel| {
+        let file = ProjectFile::new(project.root(), rel);
+        project
+            .analyzer_languages()
+            .iter()
+            .any(|language| is_language_configuration_input(*language, &file))
+    })
 }
 
 /// Event kinds that can invalidate more than the paths they name, so a path
@@ -1533,6 +1570,11 @@ fn classify_project_path(
         return PathDisposition::ProjectFile(file);
     }
     match project.is_bifrostignored(rel_path) {
+        // Literal configuration probes can retain ignored paths. Recapture
+        // them without treating the ignored entry as a source.
+        Ok(true) if is_configuration_path(project, &path) => {
+            return PathDisposition::RefreshFallback;
+        }
         Ok(true) => return PathDisposition::IgnoredInternal,
         Ok(false) => {}
         Err(_) => return PathDisposition::RefreshFallback,
@@ -1568,16 +1610,13 @@ fn watch_project_paths(
     watcher: &mut impl Watcher,
     project: &dyn Project,
     claimed_files: &[ProjectFile],
+    pending: &Mutex<PendingChanges>,
 ) -> Result<Vec<PathBuf>, String> {
     ensure_real_directory(project.root(), project.root())?;
     let recursive_roots = watch_roots(project, claimed_files)?;
     let mut operations = Vec::new();
 
-    // Recursive roots cover only directories that hold analyzed sources. A
-    // configuration input often sits above all of them (`crates/x/Cargo.toml`
-    // over `crates/x/src`, a nested `go.mod` or `tsconfig.json`), so each
-    // directory holding one gets its own non-recursive watch, as does each
-    // directory holding a `.bifrostignore`, and the root.
+    // Include listed configuration directories even outside source trees.
     let languages = project.analyzer_languages();
     let mut candidate_config_directories = crate::hash::HashSet::default();
     for file in project
@@ -1602,9 +1641,25 @@ fn watch_project_paths(
     }
     let mut configuration_directories = crate::hash::HashSet::default();
     configuration_directories.insert(project.root().to_path_buf());
-    for directory in candidate_config_directories {
-        if is_relative_contained_real_directory(project.root(), &directory) {
-            configuration_directories.insert(directory);
+    configuration_directories.extend(
+        candidate_config_directories
+            .into_iter()
+            .filter(|dir| is_relative_contained_real_directory(project.root(), dir)),
+    );
+    // Walk only validated source and configuration paths, before adding
+    // potentially external Git authorities. Stop on a shared ancestor.
+    let mut ancestor_only = crate::hash::HashMap::default();
+    for directory in recursive_roots.iter().chain(&configuration_directories) {
+        for ancestor in directory.ancestors().skip(1) {
+            if !ancestor.starts_with(project.root()) || ancestor == project.root() {
+                break;
+            }
+            if ancestor_only
+                .insert(ancestor.to_path_buf(), HashSet::default())
+                .is_some()
+            {
+                break;
+            }
         }
     }
     if let Some(exclude) = git_exclude_target(project) {
@@ -1623,6 +1678,15 @@ fn watch_project_paths(
             &index.watch_target,
         )?);
     }
+    ancestor_only.retain(|dir, _| {
+        !configuration_directories.contains(dir)
+            && !recursive_roots.iter().any(|root| dir.starts_with(root))
+    });
+    operations.extend(
+        ancestor_only
+            .keys()
+            .map(|dir| PathOp::Watch(dir.clone(), non_recursive_watch_config())),
+    );
     for directory in configuration_directories {
         if !recursive_roots
             .iter()
@@ -1635,6 +1699,24 @@ fn watch_project_paths(
     for path in &recursive_roots {
         operations.push(PathOp::watch_recursive(path.clone()));
     }
+
+    for operation in &operations {
+        if let PathOp::Watch(directory, _) = operation
+            && let Some(parent) = directory.parent()
+            && let Some(watched) = ancestor_only.get_mut(parent)
+        {
+            watched.insert(
+                directory
+                    .file_name()
+                    .expect("child directory name")
+                    .to_owned(),
+            );
+        }
+    }
+    pending
+        .lock()
+        .expect("project watcher pending state poisoned")
+        .ancestor_only = ancestor_only;
 
     // FSEvents represents all paths in one stream. Adding them one at a time
     // stops and restarts that stream between calls, which can race the run-loop
@@ -2237,7 +2319,7 @@ mod tests {
         let (_temp, project) = project_with_files(&["src/main.rs", "tests/a.rs"]);
         let mut watcher = BatchOnlyWatcher::default();
 
-        watch_project_paths(&mut watcher, project.as_ref(), &[]).unwrap();
+        watch_project_paths(&mut watcher, project.as_ref(), &[], &Mutex::default()).unwrap();
 
         assert_eq!(watcher.batches.len(), 1);
         let batch = &watcher.batches[0];
@@ -2249,6 +2331,151 @@ mod tests {
                 path == &project.root().join(directory) && *mode == notify::RecursiveMode::Recursive
             }));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22427: ancestor-only watches dropped metadata changes on intermediate directories")]
+    fn ancestor_watch_preserves_intermediate_directory_events() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        fs::create_dir_all(root.join("pkg/mid/src")).unwrap();
+        fs::write(root.join("pkg/mid/src/main.py"), "pass\n").unwrap();
+        fs::create_dir(root.join("pkg/output")).unwrap();
+        let cache = Arc::new(crate::WorkspaceFileListingCache::new(root.clone()));
+        let project: Arc<dyn Project> = Arc::new(
+            FilesystemProject::with_cached_listing(root.clone(), Arc::clone(&cache)).unwrap(),
+        );
+        let watcher = ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&project)).unwrap();
+        // An unreported file makes invalidation observable without relying on
+        // permission checks or directory timestamp resolution.
+        let extra = ProjectFile::new(&root, "pkg/mid/src/extra.py");
+        cache.files().unwrap();
+        fs::write(extra.abs_path(), "pass\n").unwrap();
+        let metadata = |path: &str| {
+            let kind = EventKind::Modify(ModifyKind::Metadata(
+                notify::event::MetadataKind::Permissions,
+            ));
+            watcher.deliver_event_for_tests(&project, Event::new(kind).add_path(root.join(path)));
+            watcher.take_changed_files()
+        };
+        let sibling = metadata("pkg/output");
+        assert!(sibling.is_empty(), "{sibling:?}");
+        assert!(!cache.files().unwrap().contains(&extra));
+
+        let intermediate = metadata("pkg/mid");
+        assert!(intermediate.requires_full_refresh, "{intermediate:?}");
+        assert!(cache.files().unwrap().contains(&extra));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#22427: ancestor-only watches rebuilt on ignored sibling writes")]
+    fn ancestor_watch_skips_unrelated_sibling_writes() {
+        let (_temp, project) = project_with_files(&["pkg/src/main.py", "pkg/build.log"]);
+        let root = project.root();
+        git2::Repository::init(root).unwrap();
+        fs::write(root.join(".gitignore"), "pkg/build.log\n").unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(project.is_gitignored(std::path::Path::new("pkg/build.log")));
+        let watcher = ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&project)).unwrap();
+        let log = root.join("pkg/build.log");
+        fs::write(&log, "new output").unwrap();
+        std::fs::File::open(&log)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        watcher.poll_once_for_tests();
+        let delta = watcher.take_changed_files();
+        assert!(delta.is_empty(), "{delta:?}");
+
+        fs::write(root.join("pkg/pyproject.toml"), "[project]").unwrap();
+        watcher.poll_once_for_tests();
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta
+                .files
+                .contains(&ProjectFile::new(root, "pkg/pyproject.toml")),
+            "{delta:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#22427: ignored ancestor manifest changes left unavailable rows stale")]
+    fn ancestor_watch_refreshes_ignored_configuration() {
+        let (_temp, project) = project_with_files(&["pkg/src/main.py"]);
+        let root = project.root();
+        fs::write(root.join(BIFROST_IGNORE_FILE_NAME), "pkg/setup.py\n").unwrap();
+        let manifest = root.join("pkg/setup.py");
+        fs::create_dir(&manifest).unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(
+            project
+                .is_bifrostignored(std::path::Path::new("pkg/setup.py"))
+                .unwrap()
+        );
+        let watcher = ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&project)).unwrap();
+        let assert_refresh = || {
+            watcher.poll_once_for_tests();
+            let delta = watcher.take_changed_files();
+            assert!(
+                delta.requires_full_refresh
+                    && !delta
+                        .files
+                        .contains(&ProjectFile::new(root, "pkg/setup.py")),
+                "{delta:?}"
+            );
+        };
+        fs::remove_dir(&manifest).unwrap();
+        assert_refresh();
+        fs::create_dir(&manifest).unwrap();
+        assert_refresh();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#22427: unlisted ancestor manifests did not reach the watcher")]
+    fn watcher_reports_unlisted_ancestor_manifests() {
+        let (_temp, project) = project_with_files(&[
+            "pkg/deep/src/main.py",
+            "js/vendor/package.json",
+            "web/site.js",
+        ]);
+        let lock = project.root().join("js/yarn.lock");
+        fs::create_dir(&lock).unwrap();
+        let dir = project.root().join("pkg/setup.py");
+        let link = project.root().join("pkg/deep/pyproject.toml");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let watcher = ProjectChangeWatcher::start_unpolled_for_tests(Arc::clone(&project)).unwrap();
+
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(&lock).unwrap();
+        fs::remove_file(&link).unwrap();
+        watcher.poll_once_for_tests();
+        let delta = watcher.take_changed_files();
+        for path in [&dir, &link, &lock] {
+            assert!(
+                delta.files.iter().any(|file| file.abs_path() == *path),
+                "{path:?} removal: {delta:?}"
+            );
+        }
+
+        let assert_created = |path: &std::path::Path| {
+            watcher.poll_once_for_tests();
+            let delta = watcher.take_changed_files();
+            assert!(
+                delta.requires_full_refresh
+                    && delta.files.iter().all(|file| file.abs_path() != path),
+                "{path:?} creation: {delta:?}"
+            );
+        };
+        fs::create_dir(&dir).unwrap();
+        assert_created(&dir);
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        assert_created(&link);
     }
 
     /// A language's configuration input often sits one directory above every

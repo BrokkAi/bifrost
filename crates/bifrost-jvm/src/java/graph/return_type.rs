@@ -501,7 +501,9 @@ fn java_declared_source_type_fqn(
     let mut current = root;
     loop {
         current = match &mounted.facts.types.get(current.index())?.shape {
-            JavaTypeSyntaxShape::Named { name, parameter } => {
+            JavaTypeSyntaxShape::Named {
+                name, parameter, ..
+            } => {
                 if parameter.is_some() {
                     return None;
                 }
@@ -729,66 +731,113 @@ pub(super) fn annotation_owner_doubt(
                 }
             }
         }
-        // Bound proof work even when its caller has no cancellation or budget.
-        const INHERITED_ANNOTATION_VISIT_CAP: usize = 64;
-        let mut seen = brokk_bifrost_core::hash::HashSet::default();
-        let mut pending = vec![owner.clone()];
-        let mut visits = 0;
-        while let Some(current) = pending.pop() {
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            if !step() {
-                return Some(
-                    "annotation proof stopped before inherited member types were proven".into(),
-                );
-            }
-            visits += 1;
-            if visits > INHERITED_ANNOTATION_VISIT_CAP {
-                return Some(
-                    "inherited annotation member types exceed the proof's visit cap".into(),
-                );
-            }
-            if current != owner {
-                let children = if current.source() == file {
-                    let prepared =
-                        prepared.get_or_insert_with(|| java.prepared_syntax(token, file));
-                    java_direct_children_in_file(java, prepared.as_deref(), &current)
-                } else {
-                    std::borrow::Cow::Owned(index.get_direct_children(&current))
-                };
-                for shadow in children.iter() {
-                    if !step() {
-                        return Some(
-                            "annotation proof stopped before inherited member types were proven"
-                                .into(),
-                        );
-                    }
-                    if shadow.is_class() && shadow.identifier() == head {
-                        return Some(format!(
-                            "inherited member types {:?} shadow annotation name {head}",
-                            [shadow.fq_name()]
-                        ));
-                    }
+        if let Err(stop) = visit_written_ancestors(java, hierarchy, &owner, step, |current| {
+            let children = if current.source() == file {
+                let prepared = prepared.get_or_insert_with(|| java.prepared_syntax(token, file));
+                java_direct_children_in_file(java, prepared.as_deref(), current)
+            } else {
+                std::borrow::Cow::Owned(index.get_direct_children(current))
+            };
+            for shadow in children.iter() {
+                if !step() {
+                    return Err(
+                        "annotation proof stopped before inherited member types were proven".into(),
+                    );
+                }
+                if shadow.is_class() && shadow.identifier() == head {
+                    return Err(format!(
+                        "inherited member types {:?} shadow annotation name {head}",
+                        [shadow.fq_name()]
+                    ));
                 }
             }
-            let written = java.raw_supertypes_of(&current);
-            let ancestors = hierarchy.get_direct_ancestors(&current);
-            if !ancestors.is_complete() || ancestors.edges.len() != written.len() {
-                return Some(format!(
+
+            Ok(true)
+        }) {
+            return Some(match stop {
+                AncestorWalkStop::Stopped => {
+                    "annotation proof stopped before inherited member types were proven".into()
+                }
+                AncestorWalkStop::VisitCap => {
+                    "inherited annotation member types exceed the proof's visit cap".into()
+                }
+                AncestorWalkStop::Uncovered {
+                    owner,
+                    written,
+                    resolved,
+                } => format!(
                     "inherited annotation member types of {} are unproven: supertypes {written:?} resolve only to workspace types {:?}",
-                    current.fq_name(),
-                    ancestors
-                        .edges
-                        .iter()
-                        .map(CodeUnit::fq_name)
-                        .collect::<Vec<_>>()
-                ));
-            }
-            pending.extend(ancestors.edges);
+                    owner.fq_name(),
+                    resolved.iter().map(CodeUnit::fq_name).collect::<Vec<_>>()
+                ),
+                AncestorWalkStop::Visit(reason) => reason,
+            });
         }
     }
     None
+}
+
+/// Why [`visit_written_ancestors`] stopped before it proved the whole closure.
+/// Callers word their own diagnostics.
+pub(super) enum AncestorWalkStop<E> {
+    /// The caller's step predicate asked the walk to stop.
+    Stopped,
+    /// The closure is larger than the walk's visit cap.
+    VisitCap,
+    /// `owner` writes a supertype that did not resolve to a workspace type.
+    Uncovered {
+        owner: CodeUnit,
+        written: Vec<String>,
+        resolved: Vec<CodeUnit>,
+    },
+    /// The caller's visitor rejected an ancestor.
+    Visit(E),
+}
+
+/// Visit every proper ancestor of `owner`, checking coverage at each hop. A
+/// complete legacy answer can still omit a written supertype that did not
+/// resolve to a workspace declaration, so the walk compares the resolved
+/// edges with the written supertypes and stops when they differ. A visitor
+/// that answers `Ok(false)` ends its path: that ancestor's own supertypes are
+/// neither read nor checked.
+pub(super) fn visit_written_ancestors<E>(
+    java: &dyn JavaSource,
+    hierarchy: &dyn brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider,
+    owner: &CodeUnit,
+    step: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&CodeUnit) -> Result<bool, E>,
+) -> Result<(), AncestorWalkStop<E>> {
+    // Bound proof work even when its caller has no cancellation or budget.
+    const ANCESTOR_VISIT_CAP: usize = 64;
+    let mut seen = brokk_bifrost_core::hash::HashSet::default();
+    let mut pending = vec![owner.clone()];
+    let mut visits = 0;
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        if !step() {
+            return Err(AncestorWalkStop::Stopped);
+        }
+        visits += 1;
+        if visits > ANCESTOR_VISIT_CAP {
+            return Err(AncestorWalkStop::VisitCap);
+        }
+        if &current != owner && !visit(&current).map_err(AncestorWalkStop::Visit)? {
+            continue;
+        }
+        let written = java.raw_supertypes_of(&current);
+        let ancestors = hierarchy.get_direct_ancestors(&current);
+        if !ancestors.is_complete() || ancestors.edges.len() != written.len() {
+            return Err(AncestorWalkStop::Uncovered {
+                owner: current,
+                written,
+                resolved: ancestors.edges,
+            });
+        }
+        pending.extend(ancestors.edges);
+    }
+    Ok(())
 }
 
 pub(super) fn java_enclosing_declaration_for_node(
@@ -1084,7 +1133,7 @@ fn java_local_type_visible_at(
 
 pub fn java_local_type_scope_contains(mut declaration: Node<'_>, byte: usize) -> bool {
     loop {
-        if is_java_local_type_scope_node(declaration.kind()) {
+        if is_java_local_class_scope_node(declaration.kind()) {
             return declaration.start_byte() <= byte && byte < declaration.end_byte();
         }
         let Some(parent) = declaration.parent() else {
@@ -1094,6 +1143,18 @@ pub fn java_local_type_scope_contains(mut declaration: Node<'_>, byte: usize) ->
     }
 }
 
+/// JLS 6.3: a local class or interface is in scope for the rest of its
+/// immediately enclosing block or switch block statement group. A class under
+/// `case 1:` is therefore not in scope under a later `case 2:` of the same
+/// switch block, nor after the switch.
+pub fn is_java_local_class_scope_node(kind: &str) -> bool {
+    kind == "switch_block_statement_group" || is_java_local_type_scope_node(kind)
+}
+
+/// Lexical scopes of Java local bindings. A switch block statement group is
+/// deliberately absent: a local variable declared under one case label stays
+/// in scope for later groups of the same switch block, so the group bounds
+/// only local classes (`is_java_local_class_scope_node`).
 pub fn is_java_local_type_scope_node(kind: &str) -> bool {
     matches!(
         kind,

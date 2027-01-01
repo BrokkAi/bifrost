@@ -306,11 +306,40 @@ fn python_method_binding_with_step(
     source: &str,
     scope_step: &mut impl FnMut() -> bool,
 ) -> Option<PythonMethodBinding> {
-    let Some(decorated) = owner.parent().filter(|parent| {
+    let decorated = owner.parent().filter(|parent| {
         parent.kind() == "decorated_definition"
             && parent.child_by_field_name("definition") == Some(owner)
-    }) else {
-        return Some(PythonMethodBinding::Instance);
+    });
+    // Without `@staticmethod` or `@classmethod` the name decides: Python makes
+    // `__new__` in a class namespace static, so `Fac.__new__(Other)` binds `cls`
+    // to `Other` and a `cls.x = ...` store is not a write on `Fac` (#22976). The
+    // class namespace includes class-level suites such as `if`, `try` and `with`;
+    // the nearest enclosing function or class decides.
+    let implicit_binding = |scope_step: &mut dyn FnMut() -> bool| {
+        let is_new = owner
+            .child_by_field_name("name")
+            .and_then(|name| source.get(name.byte_range()))
+            .is_some_and(
+                brokk_bifrost_python::declarations::python_method_name_is_implicitly_static,
+            );
+        if !is_new {
+            return Some(PythonMethodBinding::Instance);
+        }
+        let mut scope = owner.parent();
+        while let Some(node) = scope {
+            if !scope_step() {
+                return None;
+            }
+            match node.kind() {
+                "class_definition" => return Some(PythonMethodBinding::Static),
+                "function_definition" | "lambda" => break,
+                _ => scope = node.parent(),
+            }
+        }
+        Some(PythonMethodBinding::Instance)
+    };
+    let Some(decorated) = decorated else {
+        return implicit_binding(scope_step);
     };
     let mut stack = Vec::new();
     let mut cursor = decorated.walk();
@@ -337,7 +366,7 @@ fn python_method_binding_with_step(
             return None;
         }
     }
-    Some(PythonMethodBinding::Instance)
+    implicit_binding(scope_step)
 }
 
 #[doc(hidden)]

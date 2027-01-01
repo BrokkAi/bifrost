@@ -522,8 +522,8 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
   ON mount.storage_language=mask.storage_language
  AND mount.persisted_relative_path=mask.persisted_relative_path
  WHERE mask.storage_language='rust' AND base.id IS NOT mount.blob_id
-), roots(summary_id, rel_path, root_module, atoms) AS MATERIALIZED (
- SELECT DISTINCT member.summary_id, changed.rel_path, attribute.module_path, json(context.cfg_atoms)
+), roots(summary_id, rel_path, root_module, included, atoms) AS MATERIALIZED (
+ SELECT DISTINCT member.summary_id, changed.rel_path, attribute.module_path, attribute.source_kind='include', json(context.cfg_atoms)
  FROM changed
  CROSS JOIN main.resolution_unit_summary_members AS member
   INDEXED BY resolution_unit_summary_members_path ON member.rel_path=changed.rel_path
@@ -541,7 +541,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
 ), ancestors(summary_id, module_path) AS (
  -- The modules a root sits in and the modules above them, by point seeks up the
  -- container tree, so the work follows the changed files and their depth.
- SELECT DISTINCT summary_id, root_module FROM roots
+ SELECT DISTINCT summary_id, root_module FROM roots WHERE NOT included
  UNION
  SELECT child.summary_id, CASE child.parent_container_path WHEN '' THEN 'crate' ELSE child.parent_container_path END
  FROM ancestors AS up
@@ -556,8 +556,8 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  -- it mounted, and `cr_module_file_dir` inverts that step. An inline module has
  -- no opening file and takes the walk's inline step (`cr_module_candidate` with
  -- an empty suffix) from its parent's directories and its own declaration in the
- -- persisted blob of the file that declares it. An included file belongs to its
- -- host's module, so it is judged by that module's directories.
+ -- persisted blob of the file that declares it. An included root instead
+ -- starts both searches in its own directory, regardless of the host.
  SELECT opening.summary_id, opening.module_path,
         cr_module_file_dir(opening.placement, opener.rel_path), cr_parent(opener.rel_path)
  FROM ancestors
@@ -598,7 +598,9 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  -- Unknown directories (a module whose opener the persisted rows do not hold)
  -- leave NULLs, never a missing row: the edge and its gaps are still emitted,
  -- with a NULL target.
- SELECT DISTINCT roots.summary_id, roots.rel_path, roots.root_module, dirs.module_dir, dirs.path_dir
+ SELECT DISTINCT roots.summary_id, roots.rel_path, roots.root_module,
+        CASE WHEN roots.included THEN cr_parent(roots.rel_path) ELSE dirs.module_dir END,
+        CASE WHEN roots.included THEN cr_parent(roots.rel_path) ELSE dirs.path_dir END
  FROM roots
  LEFT JOIN container_dirs AS dirs
   ON dirs.summary_id=roots.summary_id AND dirs.module_path=roots.root_module

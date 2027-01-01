@@ -66,7 +66,8 @@ pub struct RustCrateTarget {
     /// Whether the Cargo configuration that builds this target can supply an
     /// extern-prelude root that no dependency row names: a rustflags
     /// `--extern`, or an incompletely acquired configuration
-    /// (`RustCargoConfiguration::has_extern_flags`). While set, Drop and Copy
+    /// (`RustCargoConfiguration::has_extern_flags`), in the crate's own Cargo
+    /// workspace or in any selected one that builds it. While set, Drop and Copy
     /// absence certify no standard macro, qualified or bare (#14451).
     pub extern_prelude_open: bool,
 }
@@ -271,6 +272,14 @@ fn discover_rust_crate_targets(
         None,
         Some(&root_members),
         Some(&root_failures),
+        check,
+    )?;
+    let extern_prelude_open = extern_prelude_open_manifests(
+        &root_members,
+        &input.manifests,
+        &cargo_manifests,
+        configuration,
+        failures,
         check,
     )?;
     let mut targets = Vec::new();
@@ -498,6 +507,7 @@ fn discover_rust_crate_targets(
             .collect();
         let extern_prelude_open = owner_unavailable
             || workspace_error.is_some()
+            || extern_prelude_open.contains(&profile.manifest_path)
             || configuration.has_extern_flags(&configuration_directory);
         let inventory_complete = !owner_unavailable
             && workspace_error.is_none()
@@ -653,7 +663,6 @@ pub struct RustTargetConfiguration {
     pub enabled_dependencies: BTreeSet<String>,
     pub edition: RustCargoEdition,
     pub extern_names: BTreeSet<String>,
-    pub rustflags_extern: bool,
     pub complete: bool,
 }
 
@@ -892,7 +901,6 @@ pub fn rust_target_configuration_before_preparation(
         enabled_dependencies: features[manifest_path].dependencies.clone(),
         edition,
         extern_names,
-        rustflags_extern: configuration.has_extern_rustflags(&workspace),
         complete: features[manifest_path].inventory_complete,
     })
 }
@@ -1281,9 +1289,39 @@ pub(super) fn validate_feature_root(
     failures: &RustSelectedWorkspaceFailures,
     check: &mut impl FnMut() -> Result<(), String>,
 ) -> Result<RootValidation, String> {
+    let status = invocation_reach(
+        root,
+        members,
+        manifests,
+        cargo_manifests,
+        configuration,
+        failures,
+        &mut |_| true,
+        check,
+    )?;
+    Ok(match status {
+        Err(ReachingClosureFailure::InvalidWorkspace(error)) => RootValidation::Invalid(error),
+        Err(ReachingClosureFailure::WorkspaceUncertain(error)) => RootValidation::Uncertain(error),
+        _ => RootValidation::Valid,
+    })
+}
+
+/// The manifests one already-expanded invocation builds. The outer error is a
+/// stopped `check`; the inner one is why the reach is unknown or invalid.
+#[allow(clippy::too_many_arguments)]
+fn invocation_reach(
+    root: &Path,
+    members: &BTreeSet<PathBuf>,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    cargo_manifests: &CargoHashMap<PathBuf, RustCargoManifestDocument>,
+    configuration: &RustCargoConfiguration,
+    failures: &RustSelectedWorkspaceFailures,
+    absent_dependency: &mut impl FnMut(&Path) -> bool,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<Result<BTreeSet<PathBuf>, ReachingClosureFailure>, String> {
     check()?;
     let mut stopped = None;
-    let status = invocation_validation_for_inputs(
+    let reach = invocation_validation_for_inputs(
         Path::new(""),
         root,
         members,
@@ -1292,7 +1330,7 @@ pub(super) fn validate_feature_root(
         Some(configuration),
         false,
         failures,
-        &mut |_| true,
+        absent_dependency,
         &mut || match check() {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1305,11 +1343,154 @@ pub(super) fn validate_feature_root(
         return Err(error);
     }
     check()?;
-    Ok(match status {
-        Err(ReachingClosureFailure::InvalidWorkspace(error)) => RootValidation::Invalid(error),
-        Err(ReachingClosureFailure::WorkspaceUncertain(error)) => RootValidation::Uncertain(error),
-        _ => RootValidation::Valid,
-    })
+    Ok(reach)
+}
+
+/// Whether Cargo may read dependencies here from a table that discovery does
+/// not: its `[project]` package alias or an underscore dependency table.
+fn has_unmodeled_dependency_table(manifest: &RustSelectedManifestMount) -> bool {
+    let document = &manifest.document;
+    let targets = document.get("target").and_then(toml::Value::as_table);
+    document.get("project").is_some()
+        || ["dev_dependencies", "build_dependencies"]
+            .iter()
+            .any(|key| {
+                document.get(key).is_some()
+                    || targets.is_some_and(|targets| {
+                        targets.values().any(|scope| scope.get(key).is_some())
+                    })
+            })
+}
+
+/// The packages whose extern prelude a rustflags `--extern` may extend. Cargo
+/// passes the invoking workspace's rustflags to every package it builds, path
+/// dependencies in other workspaces included (#14969). Cargo started in a member
+/// directory also reads that member's configuration, so a root opens its whole
+/// reach if its own configuration or any member's may hold the flag. With an
+/// explicit `--target`, Cargo leaves host units without the flags; without one
+/// it does not, so host units open too. A root Cargo rejects builds nothing.
+///
+/// A package stays closed only if every build that may pass the flag is known.
+/// `root_members` serves feature unification and leaves out some packages, such
+/// as excluded ones that build alone and members outside the root's directory.
+/// If one of those may pass the flag or join a build that does, every package
+/// opens. So does a table that discovery does not model (#16529), a member with
+/// no selected manifest, an unknown reach, or a configuration that may redirect
+/// dependencies to packages no manifest names.
+///
+/// The builds considered are the ones that
+/// [`RustCargoConfiguration::standard_root_gaps`] models: Cargo started at the
+/// workspace root or in a member-package directory, with recorded inputs. A
+/// start below a manifest directory is outside that claim, and so is a member
+/// that the selection leaves out although its glob has another match. Only the
+/// `build` and `target` rustflags are read, not those of a `[profile]` or an
+/// `@file` argument (#22915).
+fn extern_prelude_open_manifests(
+    root_members: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    cargo_manifests: &CargoHashMap<PathBuf, RustCargoManifestDocument>,
+    configuration: &RustCargoConfiguration,
+    failures: &RustSelectedWorkspaceFailures,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let every_manifest = || Ok(manifests.keys().cloned().collect());
+    let mut flagged = BTreeSet::new();
+    for directory in manifests.keys().filter_map(|path| path.parent()) {
+        check()?;
+        if configuration.has_extern_flags(directory) {
+            if configuration.may_redirect_dependencies(directory) {
+                return every_manifest();
+            }
+            flagged.insert(directory);
+        }
+    }
+    if flagged.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let flagged_roots: BTreeMap<&Path, &BTreeSet<PathBuf>> = root_members
+        .iter()
+        .filter(|(root, members)| {
+            members
+                .iter()
+                .filter_map(|manifest| manifest.parent())
+                .chain([root.as_path()])
+                .any(|directory| flagged.contains(directory))
+        })
+        .map(|(root, members)| (root.as_path(), members))
+        .collect();
+    let indexed: BTreeSet<&PathBuf> = root_members.values().flatten().collect();
+    for (path, manifest) in manifests {
+        check()?;
+        if has_unmodeled_dependency_table(manifest) {
+            return every_manifest();
+        }
+        let directory = path.parent().expect("manifest has a directory");
+        if indexed.contains(path) || root_members.contains_key(directory) {
+            continue;
+        }
+        let package = manifest.document.get("package");
+        if flagged.contains(directory)
+            || package.is_some_and(|package| {
+                package.get("workspace").is_some()
+                    || directory
+                        .ancestors()
+                        .any(|ancestor| flagged_roots.contains_key(ancestor))
+            })
+        {
+            return every_manifest();
+        }
+    }
+    let mut open = BTreeSet::new();
+    for (root, members) in flagged_roots {
+        check()?;
+        let Some(manifest) = manifests.get(&root.join("Cargo.toml")) else {
+            return every_manifest();
+        };
+        if manifest.document.get("replace").is_some() {
+            return every_manifest();
+        }
+        for member in &manifest.facts.workspace_members {
+            check()?;
+            let Some(literal) =
+                crate::cargo_routes::cargo_selected_path(Path::new(""), root, member)
+            else {
+                return every_manifest();
+            };
+            if manifests.contains_key(&literal.join("Cargo.toml")) {
+                continue;
+            }
+            let mut selected = false;
+            for directory in manifests.keys().filter_map(|path| path.parent()) {
+                check()?;
+                if workspace_member_pattern_matches(root, member, directory) {
+                    selected = true;
+                    break;
+                }
+            }
+            if !selected {
+                return every_manifest();
+            }
+        }
+        match invocation_reach(
+            root,
+            members,
+            manifests,
+            cargo_manifests,
+            configuration,
+            failures,
+            &mut |_| false,
+            check,
+        )? {
+            Ok(reached) => open.extend(reached),
+            Err(ReachingClosureFailure::InvalidWorkspace(_)) => {}
+            Err(
+                ReachingClosureFailure::Deterministic(_)
+                | ReachingClosureFailure::Transient(_)
+                | ReachingClosureFailure::WorkspaceUncertain(_),
+            ) => return every_manifest(),
+        }
+    }
+    Ok(open)
 }
 
 /// Resolve one owning invocation from an already expanded membership index.
@@ -2565,7 +2746,6 @@ impl RustTargetConfigurationWorkspace {
             enabled_dependencies: feature.dependencies.clone(),
             edition,
             extern_names,
-            rustflags_extern: configuration.has_extern_rustflags(&workspace),
             complete: feature.inventory_complete,
         };
         require_locked_patch_selection(
@@ -6206,6 +6386,174 @@ mod tests {
                 .find(|target| target.manifest_path == Path::new("good/Cargo.toml"))
                 .unwrap();
             assert!(good.cfg_atoms.contains("decoy_root"));
+        }
+    }
+
+    /// Which crates another workspace's `--extern` opens, by the edge that
+    /// reaches them. `cargo check -v` passes the flags along each of these.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14969: a dependent workspace's --extern left its path dependency's premise closed"
+    )]
+    fn dependent_workspace_extern_opens_exactly_the_crates_it_builds() {
+        use super::*;
+        use crate::cargo_config::RustCargoConfigDocument;
+        let document =
+            |source: &str| RustCargoConfigDocument::from_source_bytes(source.as_bytes()).unwrap();
+        let configured = |directory: &str, source: &str| {
+            RustCargoConfiguration::from_files([(
+                PathBuf::from(format!("{directory}/.cargo/config.toml")),
+                document(source),
+            )])
+            .with_acquisition_complete(true)
+        };
+        fn closed(config: &RustCargoConfiguration, manifests: &[(&str, &str)]) -> Vec<String> {
+            let targets = rust_crate_targets(
+                manifests
+                    .iter()
+                    .map(|(name, _)| (PathBuf::from(format!("{name}/src/lib.rs")), Oid::zero())),
+                manifests
+                    .iter()
+                    .map(|(name, tables)| {
+                        RustSelectedManifestMount::from_source(
+                            format!("{name}/Cargo.toml"),
+                            &format!(
+                                "[package]\nname='{}'\nversion='0.1.0'\n{tables}",
+                                name.replace('/', "_")
+                            ),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+                config,
+            )
+            .unwrap();
+            assert_eq!(targets.len(), manifests.len());
+            targets
+                .into_iter()
+                .filter(|target| !target.extern_prelude_open)
+                .map(|target| target.name)
+                .collect()
+        }
+        const FLAGS: &str = "[target.'cfg(unix)']\nrustflags=['--extern','alloc=x']\n";
+        let manifests = [
+            (
+                "a",
+                "[dependencies]\nnormal={path='../normal'}\noptional={path='../optional',optional=true}\nregistry='1'\n\
+                 [build-dependencies]\nbuilding={path='../building'}\n\
+                 [dev-dependencies]\ntesting={path='../testing'}\n\
+                 [target.'cfg(windows)'.dependencies]\nplatform={path='../platform'}\n\
+                 [patch.crates-io]\nregistry={path='../registry'}\n",
+            ),
+            (
+                "normal",
+                "[dependencies]\ndeep={path='../deep'}\n[dev-dependencies]\nuntested={path='../untested'}\n",
+            ),
+            ("deep", "[dev-dependencies]\na={path='../a'}\n"),
+            ("optional", ""),
+            ("building", ""),
+            ("testing", ""),
+            ("platform", ""),
+            ("registry", ""),
+            ("untested", ""),
+            ("consumer", "[dependencies]\na={path='../a'}\n"),
+        ];
+        assert_eq!(
+            closed(&configured("a", FLAGS), &manifests),
+            ["consumer", "untested"]
+        );
+        // Cargo started in the member directory reads the member's flags too.
+        let member = [
+            ("w", "[workspace]\nmembers=['m']\n"),
+            ("w/m", "[dependencies]\nb={path='../../b'}\nc='1'\n"),
+            ("b", ""),
+            ("c", ""),
+        ];
+        assert_eq!(closed(&configured("w/m", FLAGS), &member), ["c"]);
+        // These can hand a build a package that no manifest names.
+        let patched = format!("{FLAGS}[patch.crates-io]\nc={{path='../../c'}}\n");
+        assert!(closed(&configured("w/m", &patched), &member).is_empty());
+        let unnamed = [("a", "[dependencies]\nb='1'\n"), ("b", "")];
+        assert_eq!(closed(&configured("a", FLAGS), &unnamed), ["b"]);
+        let overridden = format!("paths=['../b']\n{FLAGS}");
+        assert!(closed(&configured("a", &overridden), &unnamed).is_empty());
+        let vendored = format!("{FLAGS}[source.crates-io]\nreplace-with='vendored'\n");
+        assert!(closed(&configured("a", &vendored), &unnamed).is_empty());
+        let replaced = format!("[replace]\n'b:0.1.0'={{path='../b'}}\n{FLAGS}");
+        assert!(closed(&configured("a", &replaced), &unnamed).is_empty());
+        let unclassified = format!("[unclassified]\nkey=true\n{FLAGS}");
+        assert!(closed(&configured("a", &unclassified), &unnamed).is_empty());
+        let unread = format!("include=['more.toml']\n{FLAGS}");
+        assert!(closed(&configured("a", &unread), &unnamed).is_empty());
+        for hidden in [
+            "[dependencies]\nb='1'\n[replace]\n'b:0.1.0'={path='../b'}\n",
+            "[dev_dependencies]\nb={path='../b'}\n",
+            "[target.'cfg(unix)'.build_dependencies]\nb={path='../b'}\n",
+            "workspace='../unselected'\n[dependencies]\nb={path='../b'}\n",
+        ] {
+            let manifests = [("a", hidden), ("b", "")];
+            assert!(closed(&configured("other", FLAGS), &manifests).contains(&"b".to_owned()));
+            assert!(
+                closed(&configured("a", FLAGS), &manifests).is_empty(),
+                "{hidden}"
+            );
+        }
+        // `lib` is built by a package that feature unification leaves out of `w`,
+        // or by a build that such a package may join.
+        let lib = "[dependencies]\nlib={path='../lib'}\n";
+        let nested = "[dependencies]\nlib={path='../../lib'}\n";
+        for (workspace, member, tables, flags) in [
+            ("exclude=['m']", "w/m", nested, "w/m"),
+            ("exclude=['m']", "w/m", nested, "w"),
+            ("members=['m']\nexclude=['m']", "w/m", nested, "w"),
+            ("members=['../m']", "m", lib, "w"),
+            ("members=['../m']", "m", lib, "m"),
+            ("members=['../m','absent']", "m", "", "w"),
+        ] {
+            let pointer = if member == "m" {
+                "workspace='../w'\n"
+            } else {
+                ""
+            };
+            let manifests = [
+                ("w", format!("[workspace]\n{workspace}\n")),
+                (member, format!("{pointer}{tables}")),
+                ("lib", String::new()),
+            ];
+            let manifests = manifests
+                .each_ref()
+                .map(|(name, text)| (*name, text.as_str()));
+            assert!(
+                closed(&configured(flags, FLAGS), &manifests).is_empty(),
+                "{workspace} {flags}"
+            );
+        }
+        // An excluded package elsewhere does not hide a build of `a`.
+        let elsewhere = [
+            ("a", "[dependencies]\nb={path='../b'}\n"),
+            ("b", ""),
+            ("w", "[workspace]\nexclude=['m']\n"),
+            ("w/m", nested),
+            ("lib", ""),
+        ];
+        assert_eq!(
+            closed(&configured("a", FLAGS), &elsewhere),
+            ["lib", "w", "w_m"]
+        );
+        // The recorded view keeps no text of a configuration outside the project.
+        for (external, expected) in [("", &["b"][..]), ("paths=['/b']\n", &[])] {
+            let read = configured("a", FLAGS)
+                .with_base_layers([(PathBuf::from("cargo-home"), document(external))]);
+            let mut view = crate::cargo_config::acquired::RustCargoAcquiredConfigView {
+                complete: true,
+                ..Default::default()
+            };
+            for owner in ["a", "b"].map(PathBuf::from) {
+                let facts = read.acquired_owner_facts(&owner, owner.clone(), Vec::new());
+                view.owners.insert(owner, facts);
+            }
+            let recorded = RustCargoConfiguration::from_acquired_view(&view, std::iter::empty());
+            assert_eq!(closed(&recorded, &unnamed), expected, "{external}");
         }
     }
 

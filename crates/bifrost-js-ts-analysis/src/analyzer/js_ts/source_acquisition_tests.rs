@@ -297,6 +297,7 @@ fn refused_later_package_probe_does_not_certify_import_edges() {
 }
 
 #[test]
+#[hardwon("#21769: a root fallback array nested under a condition did not order its alternatives")]
 fn root_fallback_origin_changes_invalidate_receipts_in_both_directions() {
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers,
@@ -307,54 +308,62 @@ fn root_fallback_origin_changes_invalidate_receipts_in_both_directions() {
     use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
     let conditional =
         r#"{"name":"p","exports":{".":{"browser":"./first.mjs","default":"./fallback.ts"}}}"#;
-    let array = r#"{"name":"p","exports":{".":["./first.mjs","./fallback.ts"]}}"#;
-    let fixture = InlineTestProject::new()
-        .file("package.json", conditional)
-        .file("first.mjs", "export const x = 1;")
-        .file("fallback.ts", "export const x = 1;")
-        .file("app.ts", "import 'p';")
-        .build();
-    let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-    let capture = |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
-        let host =
-            super::providers::resolve_js_ts_source(workspace.analyzer(), Language::TypeScript)
-                .unwrap();
-        let file = ProjectFile::new(host.project().root(), "app.ts");
-        capture_query_reads(workspace.analyzer(), || {
-            resolve_js_ts_binder_module(
-                host.project(),
-                &file,
-                "p",
-                Language::TypeScript,
-                Some(host.alias_resolver()),
-            )
-        })
-    };
-    let (first, first_reads) = capture(&base);
-    assert!(
-        matches!(first, JsTsModuleResolution::Resolved(_)),
-        "{first:?}"
-    );
-    fixture.file("package.json").write(array).unwrap();
-    let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-    let (second, second_reads) = capture(&head);
-    assert!(
-        matches!(second, JsTsModuleResolution::Unanalyzed(_)),
-        "{second:?}"
-    );
-    for (old, new, reads) in [
-        (&base, &head, first_reads.keys()),
-        (&head, &base, second_reads.keys()),
+    // The nested array is the #21769 shape: a fallback array under a condition.
+    for array in [
+        r#"{"name":"p","exports":{".":["./first.mjs","./fallback.ts"]}}"#,
+        r#"{"name":"p","exports":{".":{"import":["./first.mjs","./fallback.ts"]}}}"#,
     ] {
-        let result = brokk_bifrost_analysis::analyzer::read_verification::verify_read_set(
-            new,
-            &ChangedFacts::between(old, new),
-            &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
-            &reads,
-            LookupReplayLimits::default(),
-            &NoSummaryAnswers,
-            &mut LookupMemo::new(),
+        let fixture = InlineTestProject::new()
+            .file("package.json", conditional)
+            .file("first.mjs", "export const x = 1;")
+            .file("fallback.ts", "export const x = 1;")
+            .file("app.ts", "import 'p';")
+            .build();
+        let base = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let capture =
+            |workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer| {
+                let host = super::providers::resolve_js_ts_source(
+                    workspace.analyzer(),
+                    Language::TypeScript,
+                )
+                .unwrap();
+                let file = ProjectFile::new(host.project().root(), "app.ts");
+                capture_query_reads(workspace.analyzer(), || {
+                    resolve_js_ts_binder_module(
+                        host.project(),
+                        &file,
+                        "p",
+                        Language::TypeScript,
+                        Some(host.alias_resolver()),
+                    )
+                })
+            };
+        let (first, first_reads) = capture(&base);
+        assert!(
+            matches!(first, JsTsModuleResolution::Resolved(_)),
+            "{first:?}"
         );
-        assert_ne!(result, ReadVerdict::Unchanged);
+        fixture.file("package.json").write(array).unwrap();
+        let head = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let (second, second_reads) = capture(&head);
+        assert!(
+            matches!(second, JsTsModuleResolution::Unanalyzed(_)),
+            "{second:?}"
+        );
+        for (old, new, reads) in [
+            (&base, &head, first_reads.keys()),
+            (&head, &base, second_reads.keys()),
+        ] {
+            let result = brokk_bifrost_analysis::analyzer::read_verification::verify_read_set(
+                new,
+                &ChangedFacts::between(old, new),
+                &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+                &reads,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            );
+            assert_ne!(result, ReadVerdict::Unchanged);
+        }
     }
 }

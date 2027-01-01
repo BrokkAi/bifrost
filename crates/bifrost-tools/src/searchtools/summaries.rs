@@ -981,14 +981,28 @@ fn get_summaries_once(
     finish_summary_result(result, &analyzer_query, cancellation)
 }
 
-/// Fold the query scope's read completion into a summary result, so every
-/// public `SummaryResult` reports the same incompleteness: the first reason
-/// recorded while summarizing wins, then any read the scope saw fail.
+/// Keep the first summary gap unless an unavailable excerpt masks cancellation
+/// or a failed query read. For example, failed package admission can leave no
+/// declarations and no pinned bytes for the fallback excerpt.
 fn finish_summary_result(
     mut result: SummaryResult,
     analyzer_query: &AnalyzerQueryScope<'_>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> SummaryResult {
+    if matches!(
+        result.incomplete_reason,
+        Some(SummaryIncompleteReason::SourceUnavailable)
+    ) {
+        if let Some(token) = cancellation.filter(|token| token.is_cancelled()) {
+            result.incomplete_reason = Some(if token.is_timed_out() {
+                SummaryIncompleteReason::TimeBudget
+            } else {
+                SummaryIncompleteReason::Cancelled
+            });
+        } else if let Err(reason) = analyzer_query.read_completion() {
+            result.incomplete_reason = Some(summary_read_reason(reason, cancellation));
+        }
+    }
     result.complete =
         fold_read_completion(&mut result.incomplete_reason, analyzer_query, cancellation);
     result
@@ -1315,7 +1329,10 @@ pub(crate) fn summary_fallback_for_file(
         )));
     }
 
-    Ok(excerpt_fallback_elements(analyzer, file).map(|(elements, note)| (elements, Some(note))))
+    Ok(
+        excerpt_fallback_element(analyzer, file)?
+            .map(|(element, note)| (vec![element], Some(note))),
+    )
 }
 
 pub(crate) fn include_fallback_elements(
@@ -1373,17 +1390,17 @@ pub(crate) fn include_fallback_elements(
     Ok(elements)
 }
 
-pub(crate) fn excerpt_fallback_elements(
+pub(crate) fn excerpt_fallback_element(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
-) -> Option<(Vec<SummaryElement>, String)> {
-    let content = analyzer.project().read_source(file).ok()?;
+) -> std::io::Result<Option<(SummaryElement, String)>> {
+    let content = analyzer.project().read_source(file)?;
     let sampled = model_context::sample(&content);
     if sampled.text.is_empty() {
-        return None;
+        return Ok(None);
     }
     let note = sampled_excerpt_note(&sampled);
-    let elements = vec![SummaryElement {
+    let element = SummaryElement {
         path: rel_path_string(file),
         symbol: rel_path_string(file),
         kind: "excerpt".to_string(),
@@ -1392,8 +1409,8 @@ pub(crate) fn excerpt_fallback_elements(
         text: sampled.text,
         parent_symbol: None,
         presentation: Some("sampled_excerpt".to_string()),
-    }];
-    Some((elements, note))
+    };
+    Ok(Some((element, note)))
 }
 
 pub(crate) fn sampled_excerpt_note(sampled: &model_context::HeadTail) -> String {

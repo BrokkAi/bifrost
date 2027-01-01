@@ -1017,6 +1017,9 @@
 22717-rust-local-use-head-scope
 22866-rust-local-use-hidden-prelude
 22731-usage-graph-scope-independence
+
+# #14969: another workspace's rustflags --extern opens the crates it builds, so Rust call, derive, Drop and Copy proofs that relied on a closed prelude change.
+14969-dependent-workspace-extern-premise
 # #22792: a declared Rust field locator and a key-only one with the same key may name one field, so they add a possible flow.
 22792-rust-possible-field-match
 22767-rust-open-trait-path-calls
@@ -1056,8 +1059,16 @@
 22712-python-type-descriptors
 # #22618: a `::` operator in Python and Scala no longer joins the external callee.
 22618-reference-site-double-colon-language
+22743-rust-include-module-directory
 # #22899: a failed read of cfg-inactive Rust trait sites was stored as an incomplete answer.
 22899-rust-inactive-site-store-error
+23058-builtin-derive-config-gaps
+# #13531: Go type-or-value names of memberless defined and predeclared types now denote type objects.
+13531-go-type-or-value-memberless-types
+
+# #22607: a nearer lexical binding of a prelude name answers instead of the
+# prelude item; dispatch and definition answers change for unchanged bytes.
+22607-prelude-fall-through-yields-to-lexical
 # #22755: a `use` in a nearer block outranks an outer named Rust import.
 22755-rust-nearer-block-use
 16938-certified-directory-links
@@ -1082,6 +1093,7 @@
 
 # #22915: a rustflags @file argument or [profile] rustflags may supply --extern, so the extern prelude opens and certificates change for unchanged inputs.
 22915-rust-cargo-argfile-profile-rustflags
+22939-rust-undecided-trait-imports
 5320-trait-endpoint-owner-module
 22786-rust-generic-operator-primitive-filter
 21554-python-unrecorded-writes
@@ -1089,14 +1101,191 @@
 22787-python-decorated-class-write-open
 # A literal getattr is a certain Python use only when its callee is the builtin.
 22823-python-reverse-getattr-callee
+# #22868: Go reverse coverage reads unindexed files of a local directory replacement.
+22868-go-local-replace-unindexed-gaps
+# #23026: read Rust call receivers through expression attributes.
+23026-rust-expression-attribute-receivers
+23090-python-from-import-module-type-member
+7389-go-generic-value-receiver-metadata
+# #23157: Go non-method reverse queries read callers in every package the context sees, not only owned modules.
+23157-go-reverse-local-replace-nonmethod
+# #23121: a method call in an evaluated standard-macro operand gets the same exact proof as outside the macro.
+23121-rust-standard-macro-method-proofs
+23160-rust-reference-impl-rival
 21554-python-class-attribute-identity
 22680-go-type-conversion-calls
 # #22989: an import is not proven after a builtins write, a module __class__ swap or a builtins.__import__ replacement.
 22989-python-preserves-import-builtins
+# #22986: a write through a class name whose statement has a metaclass, keyword or base is an open write.
+22986-python-metaclass-class-write-open
 22747-rust-productive-cycle-decl-projection
 # #22918: valid Go build-file directives no longer fail Go discovery or withhold its context.
 22918-go-build-file-directives
+# #23125: under a disabled implicit prelude, a shadowable prelude-named reference with no target is incomplete, not a proved absence.
+23125-rust-disabled-prelude-shadowable-absence
+# #23139: Go reverse coverage of exported non-method declarations reads unindexed compiled source.
+23139-go-unsearched-source-nonmethod-reverse
+# #23165: Include Go member uses through indirect imports in usage discovery.
+23165-go-prepared-usage-nomination
+# #21528: a valid go.mod ignore directive no longer refuses failed go list receipts.
+21528-go-mod-ignore-directive
+# #23135: Go vendor listings the go command rejects or ignores no longer activate vendored modules.
+23135-go-vendor-consistency-explicit-require
+# #23140: Go module vendor listings under or used by a go.work no longer activate vendored modules.
+23140-go-gowork-blocks-module-vendor
+# #23169: an unread or omitted go.work no longer lets Go module vendor listings activate vendored modules; capped JVM/Rust barriers read as unavailable.
+23169-go-unread-gowork-caps
+# #4519 (83a7e530031): a go list -test main whose only errors come from dependencies is dropped as synthetic, so a cold module cache no longer leaves exported Go functions without a complete reverse answer.
+4519-go-synthetic-testmain-deps-errors
+# #23235: a Python keyword label whose first C3 binder shadows a declaration of the queried field on a class in the closed order stays open in reverse usages and graph withholding, not excluded.
+23235-python-reverse-dataclass-ancestor-label
+# #23227: an unannotated first C3 binder of a Python dataclass keyword reads as open, not as an absent parameter.
+23227-python-dataclass-unannotated-kwarg-open
+# Go usage answers now report possible references outside the selected build.
+23166-go-excluded-build-usage-advisories
+# #23258: Python keyword arguments bind the fields of a dataclass-generated __init__ inherited through the C3 order; an annotation-only __init__ in a dataclass body stays open.
+23258-python-inherited-dataclass-init
+# #23273: a Python class-constructor keyword argument stays open when a write may replace __init__ or __new__ on any visited class, including writes through an unknown receiver.
+23273-python-open-receiver-init-write
+# #23265: in-place and aliased dataclass(...) calls add member operations.
+23265-python-inplace-dataclass-ops
+# #23278: keep dataclass class reads open for potentially deleted fields.
+23278-python-dataclass-field-class-read
+# #20838: a Rust inherent-uniqueness rescue fails closed when any owner or member record it reads has a declaration guard that is not proven applicable.
+20838-rust-inherent-rescue-requires-proven-guards
 # #8046: a Go keyed literal whose owner no provider declares reports the unresolved owner again.
 8046-go-undeclared-literal-owner-reason
 # #13759: a Rust method call no longer leaves a same-named field's usage inventory open.
 13759-rust-method-call-excludes-field
+# #22657: Go receiver anchors match interface owners in their own file and follow a chained member after a binding initializer.
+22657-go-receiver-anchor-join-and-followup
+# #21724: a C# conditional expression and `??=` carry their values into the result and target.
+21724-csharp-conditional-and-coalescing-assignment-values
+# #21769: nested conditional root export fallback arrays order their alternatives.
+21769-nested-root-fallback-groups
+# #23299: keep dataclass instance reads open when the field may have no instance value.
+23299-python-dataclass-instance-field-read
+# #22259: a Java field lookup stays open when an unresolved supertype may declare the field.
+22259-java-inherited-field-receiver
+# #22765: import-call results can replace Python module members and invalidate mutation proofs.
+22765-python-dynamic-import-mutation-scanner
+# #22826: unknown-name getattr on a call result reads the callee's result value.
+22826-python-reverse-getattr-call-result-receiver
+# #22941: calls inside eagerly evaluated annotations are produced as value expressions.
+22941-python-eager-annotation-calls
+19128-go-new-shadowed-value-operand
+# #22437: an uncertified Go workspace listing with no omission rows no longer certifies a complete path index or graph; answers change for unchanged source.
+22437-go-batched-path-index-omission-cert
+23441-scala-package-member-scope
+# #22247: select an unqualified Java field receiver by its enclosing classes, not a positional walk of the file.
+22247-java-scoped-field-selection
+# #22109: Scala forward definition and type lookup follow export aliases for wildcard-imported terms and cross-file / multi-hop exported types.
+22109-scala-forward-export-aliases
+22150-jvm-exact-package-hosts
+# #23399: reads and assignment expressions in eagerly evaluated annotations follow CPython evaluation order (after the assignment store and def defaults).
+23399-python-eager-annotation-temporal-order
+21905-java-inherited-arity-rivals
+# #21900: Preserve witnessed Java widening through partial argument ancestry.
+21900-certified-graph-witnessed-ancestry
+# #23515: a Java array receiver resolves inherited methods on java.lang.Object (JLS 10.7), not on its element type; legacy call targets change for unchanged source.
+23515-java-array-receiver-object-root
+# #23502: Go point definitions and outgoing call relations no longer take a workspace fallback target for a caller placed by the selected store; unqualified calls into build-excluded files stop resolving for unchanged source.
+23502-go-selected-build-unqualified-calls
+# #22564: Go hierarchy reports incomplete when a nominated file declares a function-local type alias; answers change for unchanged source.
+22564-go-local-type-alias-hierarchy-fail-closed
+# #23400: strings in annotation calls are runtime values, and non-call escapes in eagerly evaluated annotations add member operations.
+23400-python-eager-annotation-strings-escapes
+# #22757: //go:embed patterns split on Unicode white space, so staged Go workspaces include the files go list embeds.
+22757-go-embed-unicode-whitespace
+# #23506: Source-inventory Go answers resolving into a build-constrained target stay open.
+23506-go-source-inventory-constrained-peer-open
+# #22048: Java RQL call-binding conversion proofs and lambda result-use typing fail closed when a Scala or Kotlin type matches a consulted name.
+22048-java-rql-peer-type-obligations
+# #22631: Windows go.work use and local replace paths now resolve below their file, changing Go workspace domains, provider checks and receipts for unchanged manifests.
+22631-go-windows-manifest-path-join
+# #22826: dynamic hasattr and walrus reads can expose inherited members.
+22826-python-reflective-walrus-hasattr
+# #23452/#23507 ci-fix: an unacquired Java lookup (or a Kotlin type lookup in a java.* package) whose name is an accessible selected subpackage of its parent is partial or proven absent again instead of an unacquired provider (JLS 7.1), so provider obligations and caller proofs change for unchanged source.
+23507-ci-fix-jvm-parent-package-selection
+# #23582: a Java switch-guard instanceof binding proven when true now scopes the rest of its arm, changing Java resolution bundles (epoch v105) and provider-derived answers for unchanged source.
+23582-java-guard-pattern-scope
+# #22085: retain unproven Java usages through ambiguous type prefixes.
+22085-java-usage-ambiguous-prefix
+# #23610: Java member-type lookup ignores supertype member types the owner does not inherit (private, or package-private across packages; JLS 8.5), so usage edges and unproven doubt change for unchanged source.
+23610-java-member-type-visibility
+# #23444: Account for unread ancestors and rebound variables in Java arity proofs.
+23444-java-arity-rival-surfaces
+# #20492: exclude unrelated ignored files from Go ignored-caller peer selection and receiver anchors
+20492-go-ignored-caller-peer-selection
+# #22762: Java chained calls through generic returns substitute the receiver's type arguments or fail closed instead of selecting the type-parameter bound; dispatch and policy answers change for unchanged source.
+22762-java-boxed-generic-return-dispatch
+# #23513: Raw Java receivers erase a type-variable return to its leftmost bound only, failing closed when that bound is unknown; dispatch and policy answers change for unchanged source.
+23513-java-raw-leftmost-bound-erasure
+# #20401: an immediately called Go function literal, including a parenthesized one, now proves its nested result count, and comments are no longer counted as call arguments, so Go dispatch and definition answers change for unchanged source.
+20401-go-func-literal-call-result-count
+# #23648: a Java intersection bound past an unindexed supertype keeps a member found on another bound incomplete, so definition answers change for unchanged source.
+23648-java-intersection-open-bound
+# #23526: Java chained calls through a method's own bounded type parameter with no arguments or explicit type arguments resolve against the inferred bounds instead of failing closed; dispatch and policy answers change for unchanged source.
+23526-java-method-type-variable-inference
+# #23547: //go:build tokens split only on space and tab, build tags are Unicode letters and decimal digits, overlong // +build lines and headers become unknown, and //go:embed after code on its line is staged, so build configurations and staged Go workspaces change for unchanged source.
+23547-go-build-embed-directive-rules
+# #23439: inherited fields obscure the package head of an external Java qualifier.
+23439-java-external-qualifier-head
+# #23565: a Java field hidden on one supertype path stays inherited along another, so the reference is ambiguous instead of the nearest declaration.
+23565-java-field-path-hiding
+# #23540: a tied Scala supertype no longer hides a field declared on the owner or a resolved intermediate class; RQL references-of/uses hits change for unchanged source.
+23540-scala-field-tier-before-tie
+# #23472 #23102 #23113: Go local replacements and module major versions follow modfile and its lexer, so go.mod and go.work files that Go rejects no longer yield Go discovery or failed go list receipts.
+23472-go-build-file-modfile-rules
+# #23589: Java member types declared along distinct supertype paths no longer hide each other, so ambiguous inherited member-type references lose their confident targets and dispatch answers change for unchanged inputs.
+23589-java-member-type-path-hiding
+# #23549: Java arity proofs read unread java.* ancestors from the JDK pack.
+23549-java-jdk-ancestor-rivals
+# #18231/#18278: source-admission-refused Python files are recorded as unknown module suppliers in the Python unit summary, so forward definitions/callees and reverse usage answers change for unchanged admitted source.
+18231-python-source-admission-refused
+# #23688: Java hierarchy revisits no longer exhaust the summary budget on a complete member miss.
+23688-java-distinct-ancestor-expansions
+# #23649: Inferred Java method bounds keep concrete arguments for chained calls, changing dispatch and policy answers for unchanged source.
+23649-java-inferred-bound-arguments
+23604-go-embed-quoted-escapes
+# #23103: Go vendor validation and workspace discovery change.
+23103-go-toolchain-version-order
+22577-special-file-symlink-provenance
+23628-kotlin-java-package-provider
+# #23639: a path-scoped Python usage scan whose in-scope callers reach a source-admission-refused file through their imports, directly or through admitted modules, is now incomplete instead of verified absent, so reverse usage answers change for unchanged source.
+23639-python-scoped-refused-reexport-bridge
+# #23658: a qualified Java field access or method reference that misses through an unindexed or external supertype now reports an import boundary, so definition answers change for unchanged source.
+23658-java-qualified-member-open-boundary
+# #23547: // +build lines are read with optional white space after // and only where go/build's header keeps them, and //go:build after a block comment on its line is ignored, so constrained files change for unchanged source.
+23547-go-plus-build-placement
+# #23673: a Java record's own and inherited member types are in scope in its component list (JLS 6.3), so header type references select the member type or fail closed instead of an imported or same-package type, and dependent dispatch answers change for unchanged inputs.
+23673-java-record-header-member-scope
+# #23566: Visible Java method-local supertypes change inherited member and dispatch targets for unchanged inputs.
+23566-java-method-local-supertypes
+# #23524: Go nested calls retain result counts even for unknown types.
+23524-go-signature-arity
+23494-java-catch-parameter-scope
+23727-cpp-local-enumerators
+# #20495: Builtin super lookups bypass instance __getattribute__ hooks.
+20495-python-super-instance-interception
+18365-exact-source-value-candidates
+# #18508: deferred Python annotation references exclude value-position strings.
+18508-python-annotation-string-position
+23722-java-qualified-return-arguments
+# #13249: Go nil bindings publish local flows instead of backing-store aliases.
+13249-go-builtin-nil-binding
+# #20815: Refused Python callable proofs no longer admit alternate exact receiver identities.
+20815-builtin-refusals
+# #20433: Go reverse confirmation follows the type identity of a named alias target.
+20433-go-alias-type-target
+# #23283: Definite Python keyword answers retain the dynamic receiver mutation obligation of the callee or constructor lookup.
+23283-python-keyword-dynamic-obligation
+# Unknown Go method receivers leave selection and satisfaction open.
+21125-go-unknown-method-receiver
+20575-rust-model-trait-multi-mounted
+# #23045: a cfg-gated let binding no longer supplies a receiver type, initializer or owner.
+23045-rust-cfg-gated-let-receiver
+# #23066: an outgoing call through a field reported the field's enclosing class as a proven callee.
+23066-outgoing-field-no-owner-climb
+# #23124: a Rust member lookup ignores an unrelated block-local impl owner's own projection gap.
+23124-rust-unrelated-block-local-owner-gap

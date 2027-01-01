@@ -142,6 +142,9 @@ type PythonVariableIndexCache = (
 type AssignmentBindingIndex = HashMap<(usize, usize), Option<usize>>;
 type AssignmentBindingIndexSlot = (ProjectFile, ContentIdentity, Arc<AssignmentBindingIndex>);
 
+/// Ancestry proofs by class and the builtin they were asked about.
+type PythonClassProofs =
+    HashMap<(crate::analyzer::CodeUnit, String), super::python_rule_facts::WorkspaceClassProof>;
 type PhpLocalValueSlot = (
     ProjectFile,
     std::sync::Weak<super::super::facts::FileFacts>,
@@ -165,6 +168,18 @@ pub(super) struct EnvironmentTraversalCache {
     // than one file.
     python_source: CaptureScopedMemo<Option<PythonSourceSlot>>,
     python_variable_index: CaptureScopedMemo<Option<PythonVariableIndexCache>>,
+    /// Method receiver evidence shared by each owner class's methods.
+    python_owner_classes: CaptureScopedMemo<
+        BoundedFileLru<
+            ProjectFile,
+            HashMap<
+                crate::analyzer::CodeUnit,
+                Arc<super::python_method_receiver::OwnerClassEvidence>,
+            >,
+        >,
+    >,
+    /// Proofs that a class of the file descends from a named builtin.
+    python_class_proofs: CaptureScopedMemo<BoundedFileLru<ProjectFile, PythonClassProofs>>,
     php_local_value: CaptureScopedMemo<Option<PhpLocalValueSlot>>,
     js_ts_resolved_value: CaptureScopedMemo<Option<JsTsResolvedValueSlot>>,
     assignment_binding_index: CaptureScopedMemo<Option<AssignmentBindingIndexSlot>>,
@@ -190,11 +205,11 @@ pub(super) struct EnvironmentTraversalCache {
     language_resolution_outcomes: HashMap<Language, ResolutionEnsureStatus>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ResolutionEnsureStatus {
     Ready,
     StillPreparing,
-    NotPrepared,
+    NotPrepared(brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause),
     Cancelled,
     Failed,
 }
@@ -699,8 +714,8 @@ impl EnvironmentTraversalCache {
         language: Language,
         wait_cancellation: Option<&CancellationToken>,
     ) -> ResolutionEnsureStatus {
-        if let Some(&status) = self.language_resolution_outcomes.get(&language) {
-            return status;
+        if let Some(status) = self.language_resolution_outcomes.get(&language) {
+            return status.clone();
         }
         let build = self.build_cancellation.clone().unwrap_or_default();
         let wait = wait_cancellation
@@ -716,14 +731,16 @@ impl EnvironmentTraversalCache {
                     ..
                 }) => ResolutionEnsureStatus::StillPreparing,
                 Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                    cause,
                     ..
-                }) => ResolutionEnsureStatus::NotPrepared,
+                }) => ResolutionEnsureStatus::NotPrepared(cause),
                 Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
                     ResolutionEnsureStatus::Cancelled
                 }
                 Err(_) => ResolutionEnsureStatus::Failed,
             };
-        self.language_resolution_outcomes.insert(language, status);
+        self.language_resolution_outcomes
+            .insert(language, status.clone());
         status
     }
 
@@ -744,7 +761,10 @@ impl EnvironmentTraversalCache {
         }
         let reason = match status {
             ResolutionEnsureStatus::StillPreparing => "is still being prepared",
-            ResolutionEnsureStatus::NotPrepared => "is not prepared for this snapshot",
+            ResolutionEnsureStatus::NotPrepared(cause) => &format!(
+                "is not prepared for this snapshot{}",
+                cause.message_suffix()
+            ),
             ResolutionEnsureStatus::Cancelled => "preparation was cancelled",
             ResolutionEnsureStatus::Failed => "preparation failed",
             ResolutionEnsureStatus::Ready => unreachable!(),
@@ -1030,6 +1050,61 @@ impl EnvironmentTraversalCache {
             memo.insert(file.clone(), Arc::clone(&derived))
         });
         derived
+    }
+
+    pub(super) fn python_class_proof(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        class: &crate::analyzer::CodeUnit,
+        expected: &str,
+    ) -> Option<super::python_rule_facts::WorkspaceClassProof> {
+        self.python_class_proofs
+            .read_mut(&memo_attribution(analyzer), |proofs| {
+                proofs
+                    .get(class.source())?
+                    .get(&(class.clone(), expected.to_owned()))
+                    .cloned()
+            })
+    }
+
+    pub(super) fn keep_python_class_proof(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        class: crate::analyzer::CodeUnit,
+        expected: String,
+        proof: super::python_rule_facts::WorkspaceClassProof,
+    ) {
+        self.python_class_proofs
+            .read_mut(&memo_attribution(analyzer), |proofs| {
+                proofs
+                    .get_or_insert_default(class.source())
+                    .insert((class, expected), proof);
+            });
+    }
+
+    pub(super) fn python_owner_class(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        owner: &crate::analyzer::CodeUnit,
+    ) -> Option<Arc<super::python_method_receiver::OwnerClassEvidence>> {
+        self.python_owner_classes
+            .read_mut(&memo_attribution(analyzer), |classes| {
+                classes.get(owner.source())?.get(owner).cloned()
+            })
+    }
+
+    pub(super) fn keep_python_owner_class(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        owner: crate::analyzer::CodeUnit,
+        evidence: Arc<super::python_method_receiver::OwnerClassEvidence>,
+    ) {
+        self.python_owner_classes
+            .read_mut(&memo_attribution(analyzer), |classes| {
+                classes
+                    .get_or_insert_default(owner.source())
+                    .insert(owner, evidence);
+            });
     }
 
     /// Python calls that make lexical reads dynamic within their containing
@@ -2346,6 +2421,197 @@ mod tests {
                 .python_return_binding_proof_for(analyzer, procedure)
                 .is_some()
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21815: repeated trace read failures retained uncharged diagnostics until result assembly"
+    )]
+    fn trace_read_gaps_share_charged_groups_without_losing_sites_or_reasons() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use super::super::{ReuseVerdict, SeedMemo, pipeline, row_relations};
+        use crate::analyzer::{AnalyzerConfig, QueryReadIncomplete};
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_rql_api::structural::results::GapSiteCapture;
+
+        let project = InlineTestProject::new()
+            .file("main.py", "def f(): pass\nf()\nf()\nf()\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.py");
+        let mut cache = EnvironmentTraversalCache::default();
+        let mut traced = cache.traced_occurrences_for(analyzer, &file, None).unwrap();
+        let rows: Vec<_> = Arc::make_mut(&mut traced)
+            .rows
+            .iter_mut()
+            .filter(|row| row.raw_spelling == "f" && row.candidates.is_some())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        // Inject two distinct failures with the same Provider cause in the
+        // query-local trace. Visit the later duplicate first.
+        let mut inputs = Vec::new();
+        for (index, row) in rows.into_iter().enumerate() {
+            row.candidates.as_mut().unwrap().read_incompleteness = Some(if index == 2 {
+                QueryReadIncomplete::SemanticModelsPending
+            } else {
+                QueryReadIncomplete::ProviderNotPrepared
+            });
+            inputs.push(row.clone());
+        }
+        cache.traced.read_mut(&memo_attribution(analyzer), |memo| {
+            memo.insert(file.clone(), traced)
+        });
+        let mut groups = pipeline::OccurrenceTargetGroups::new();
+        let budget = ExecutionMemoryBudget::new(1 << 20, None);
+        let mut diagnostics = Vec::new();
+        let mut seed_cache = SeedMemo::default();
+        let mut reuse = ReuseVerdict::Content;
+        let capture = GapSiteCapture::enter();
+        let mut charges = Vec::new();
+        for index in [1, 0, 2] {
+            let mut exhausted = false;
+            let mut unknown = false;
+            row_relations::candidate_expansions(
+                analyzer,
+                &mut cache,
+                &inputs[index],
+                &brokk_bifrost_rql::CandidateFilter::default(),
+                None,
+                &mut diagnostics,
+                &mut exhausted,
+                Some(&mut unknown),
+                &mut groups,
+                &budget,
+                &mut seed_cache,
+                &mut reuse,
+            );
+            assert!(unknown && !exhausted);
+            charges.push(budget.local_live_bytes());
+        }
+        assert!(
+            diagnostics.is_empty(),
+            "{} immediate diagnostics, charges {charges:?}",
+            diagnostics.len()
+        );
+        assert!(charges[0] > 0 && charges[0] == charges[1] && charges[2] > charges[1]);
+        pipeline::flush_occurrence_target_sites(
+            &mut groups,
+            analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        );
+        assert_eq!(diagnostics.len(), 2);
+        for (reason, index) in [("ProviderNotPrepared", 0), ("SemanticModelsPending", 2)] {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|d| d.message.contains(reason))
+                .unwrap();
+            assert_eq!(
+                diagnostic.code,
+                CodeQueryDiagnosticCode::ResolutionTraceIncomplete
+            );
+            assert_eq!(
+                diagnostic.source.as_ref().unwrap().start_byte,
+                inputs[index].range.start_byte
+            );
+        }
+        let (sites, omitted) = capture.finish().select(10);
+        assert_eq!((sites.len(), omitted), (3, 0));
+        assert!(budget.local_live_bytes() > 0);
+        drop(diagnostics);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21815: a full prose allowance on top of each formatted trace read gap exhausted the step early"
+    )]
+    fn trace_read_gaps_fit_two_short_reasons_across_files() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use super::super::{ReuseVerdict, SeedMemo, pipeline, row_relations::TraceReadReporter};
+        use crate::analyzer::{AnalyzerConfig, QueryReadIncomplete};
+        use brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        use brokk_bifrost_rql_api::structural::results::UndecidedCallSites;
+
+        let project = InlineTestProject::new()
+            .file("a.py", "def f(): pass\nf()\n")
+            .file("b.py", "def g(): pass\ng()\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let mut cache = EnvironmentTraversalCache::default();
+        let mut groups = pipeline::OccurrenceTargetGroups::new();
+        let cases = [
+            (
+                project.file("a.py"),
+                QueryReadIncomplete::ProviderNotPrepared,
+            ),
+            (
+                project.file("b.py"),
+                QueryReadIncomplete::SemanticModelsPending,
+            ),
+        ];
+        // Allow both groups' non-message storage and only 1 KiB for their prose.
+        let overhead: usize = cases
+            .iter()
+            .map(|(file, _)| {
+                pipeline::occurrence_target_group_bytes(&groups, file)
+                    - 2 * MAX_DIAGNOSTIC_MESSAGE_BYTES
+            })
+            .sum();
+        let budget = ExecutionMemoryBudget::new(overhead + 1024, None);
+        let mut diagnostics = Vec::new();
+        let mut seed_cache = SeedMemo::default();
+        let mut reuse = ReuseVerdict::Content;
+        for (file, reason) in cases {
+            let traced = cache.traced_occurrences_for(analyzer, &file, None).unwrap();
+            let row = traced
+                .rows
+                .iter()
+                .find(|row| row.candidates.is_some())
+                .unwrap();
+            let mut trace = row.candidates.clone().unwrap();
+            trace.read_incompleteness = Some(reason);
+            let reporter = TraceReadReporter {
+                groups: &mut groups,
+                memory_budget: &budget,
+                seed_cache: &mut seed_cache,
+                diagnostics: &mut diagnostics,
+                reuse: &mut reuse,
+            };
+            assert!(
+                reporter.record(analyzer, row, &trace),
+                "{file:?}: {diagnostics:#?}"
+            );
+        }
+        let admitted = budget.local_live_bytes();
+        pipeline::flush_occurrence_target_sites(
+            &mut groups,
+            analyzer,
+            &mut diagnostics,
+            &mut reuse,
+        );
+        assert_eq!(diagnostics.len(), 2);
+        let mut retained = 0;
+        let mut prose = 0;
+        for (diagnostic, (path, reason)) in diagnostics.iter().zip([
+            ("a.py", "ProviderNotPrepared"),
+            ("b.py", "SemanticModelsPending"),
+        ]) {
+            let source = diagnostic.source.as_ref().unwrap();
+            assert_eq!(source.path, path);
+            assert!(diagnostic.message.contains(reason));
+            prose += diagnostic.message.capacity();
+            retained += size_of::<CodeQueryDiagnostic>()
+                + source.path.capacity()
+                + UndecidedCallSites::allocation_overhead();
+        }
+        assert_eq!(admitted, overhead + prose);
+        assert_eq!(budget.local_live_bytes(), retained + prose);
+        drop(diagnostics);
+        assert_eq!(budget.local_live_bytes(), 0);
     }
 
     #[test]

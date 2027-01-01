@@ -16347,6 +16347,559 @@ mod activation_read_tests {
         }
     }
 
+    /// Make the next `remaining` catalog publications see a foreign content
+    /// write from a second connection, as another process sharing the catalog.
+    fn arm_foreign_catalog_writes(
+        workspace: &Arc<crate::analyzer::workspace::WorkspaceAnalyzer>,
+        path: std::path::PathBuf,
+        remaining: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let weak = Arc::downgrade(workspace);
+        before_catalog_publication_for_test(workspace.analyzer(), move || {
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            assert!(
+                writer
+                    .execute(
+                        "UPDATE catalog_sources SET source_id = source_id || '-foreign'",
+                        []
+                    )
+                    .unwrap()
+                    > 0
+            );
+            if remaining.fetch_sub(1, Ordering::Relaxed) > 1 {
+                arm_foreign_catalog_writes(
+                    &weak.upgrade().unwrap(),
+                    path.clone(),
+                    Arc::clone(&remaining),
+                );
+            }
+        });
+    }
+
+    /// The bootstrap hook is a process-wide `OnceLock`; sibling fixture tests
+    /// may already have installed the same fixture in this process.
+    fn install_intrinsic_bootstrap_fixture() {
+        use crate::analyzer::packs_document::{
+            install_semantic_model_catalog_bootstrap, tests::bootstrap_intrinsic_fixtures,
+        };
+        let _ = install_semantic_model_catalog_bootstrap(bootstrap_intrinsic_fixtures);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17300: installed catalog contention left a settled owner without a read"
+    )]
+    fn installed_catalog_contention_retries_and_preserves_committed_reads() {
+        use super::super::{
+            SemanticModelOverlayStatus, catalog::publication_scopes_opened_for_test,
+        };
+        use crate::analyzer::packs_document::{
+            WorkspaceActivationError, WorkspaceActivationSources, parse_workspace_packs_config,
+            tests::workspace_at,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        install_intrinsic_bootstrap_fixture();
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        for attempts in [&[1, 3][..], &[3][..]] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("main.rs"), "pub struct Test;\n").unwrap();
+            let config = AnalyzerConfig::default();
+            let workspace = Arc::new(workspace_at(root.path(), config.clone()));
+            workspace
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models()
+                .mark_activation_pending();
+            let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+            let catalog = Arc::new(catalog);
+            for &writes in attempts {
+                let previous = workspace
+                    .semantic_model_activation_observation()
+                    .unwrap()
+                    .read;
+                let transaction = workspace.begin_semantic_model_activation();
+                let prepared = transaction
+                    .prepare_initial_catalog_source(
+                        Arc::clone(&catalog),
+                        &config,
+                        WorkspaceActivationSources {
+                            catalog_root: catalog.root(),
+                            workspace_model_root: None,
+                            config: Some(&packs),
+                            intrinsic_shipped_models: true,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let remaining = Arc::new(AtomicUsize::new(writes));
+                arm_foreign_catalog_writes(
+                    &workspace,
+                    catalog.root().join("catalog.db"),
+                    Arc::clone(&remaining),
+                );
+                let before = publication_scopes_opened_for_test();
+                let result = prepared
+                    .install()
+                    .and_then(|installed| installed.complete());
+                assert_eq!(remaining.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    publication_scopes_opened_for_test() - before,
+                    if writes == 1 { 2 } else { 3 }
+                );
+                if writes == 1 {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(WorkspaceActivationError::Catalog(
+                            super::super::CatalogError::ConcurrentCatalogChange
+                        ))
+                    ));
+                }
+                drop(transaction);
+                let observation = workspace.semantic_model_activation_observation().unwrap();
+                assert!(!observation.producer_live);
+                let read = observation.read.unwrap();
+                if let Some(previous) = previous {
+                    assert!(
+                        previous.same_activation(&read),
+                        "previous={:?} next={:?} writes={writes}",
+                        previous.status(),
+                        read.status()
+                    );
+                } else if writes == 1 {
+                    assert_eq!(read.status(), &SemanticModelOverlayStatus::Ready);
+                    assert!(workspace.selected_catalog_capability().is_some());
+                } else {
+                    assert!(matches!(
+                        read.status(),
+                        SemanticModelOverlayStatus::Unavailable { .. }
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17300: the public installed-stage entry published Unavailable after one transient catalog write"
+    )]
+    fn public_installed_entry_retries_transient_catalog_contention() {
+        use super::super::{
+            SemanticModelOverlayStatus, catalog::publication_scopes_opened_for_test,
+        };
+        use crate::analyzer::DependencyPackEcosystem;
+        use crate::analyzer::packs_document::{
+            WorkspaceActivationSources,
+            activate_selected_installed_workspace_semantic_sources_in_catalog,
+            parse_workspace_packs_config, tests::workspace_at,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        install_intrinsic_bootstrap_fixture();
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("main.rs"), "pub struct Test;\n").unwrap();
+        let config = AnalyzerConfig::default();
+        let workspace = Arc::new(workspace_at(root.path(), config.clone()));
+        workspace
+            .analyzer()
+            .snapshot_caches()
+            .unwrap()
+            .semantic_models()
+            .mark_activation_pending();
+        let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        arm_foreign_catalog_writes(
+            &workspace,
+            catalog.root().join("catalog.db"),
+            Arc::clone(&remaining),
+        );
+        let transaction = workspace.begin_semantic_model_activation();
+        let before = publication_scopes_opened_for_test();
+        let installed = activate_selected_installed_workspace_semantic_sources_in_catalog(
+            &transaction,
+            &config,
+            &catalog,
+            WorkspaceActivationSources {
+                catalog_root: catalog.root(),
+                workspace_model_root: None,
+                config: Some(&packs),
+                intrinsic_shipped_models: true,
+            },
+            &[],
+            &CancellationToken::default(),
+            &DependencyPackEcosystem::ALL,
+        )
+        .unwrap();
+        assert!(installed.is_some());
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(publication_scopes_opened_for_test() - before, 2);
+        drop(transaction);
+        let observation = workspace.semantic_model_activation_observation().unwrap();
+        assert!(!observation.producer_live);
+        assert_eq!(
+            observation.read.unwrap().status(),
+            &SemanticModelOverlayStatus::Ready
+        );
+    }
+
+    struct FixtureResolver(fn() -> Vec<super::super::dependency::ResolvedDependency>);
+
+    impl crate::analyzer::semantic_model::DependencyResolver for FixtureResolver {
+        fn adapter(&self) -> &'static dyn crate::analyzer::semantic_model::DependencyPackAdapter {
+            &NeverProducingAdapter
+        }
+
+        fn dependency_inputs(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn bounds(
+            &self,
+            _config: &AnalyzerConfig,
+        ) -> crate::analyzer::semantic_model::DependencyResolverBounds {
+            crate::analyzer::workspace::READS_FILES_ONLY
+        }
+
+        fn resolve(
+            &self,
+            _config: &AnalyzerConfig,
+            _project: &dyn crate::analyzer::Project,
+            _digests: &brokk_bifrost_core::content_digest::ContentDigestCache,
+            _verifications: &brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications,
+            _limits: &DependencyPackLimits,
+            _cancellation: Option<&CancellationToken>,
+        ) -> crate::analyzer::semantic_model::DependencyDiscoveryOutcome {
+            crate::analyzer::semantic_model::DependencyDiscoveryOutcome::complete((self.0)())
+        }
+    }
+
+    struct NeverProducingAdapter;
+
+    impl crate::analyzer::semantic_model::DependencyPackAdapter for NeverProducingAdapter {
+        fn adapter_name(&self) -> &str {
+            "fixture-empty"
+        }
+
+        fn producer(&self) -> crate::analyzer::semantic_model::Producer {
+            crate::analyzer::semantic_model::Producer {
+                name: "fixture-empty".to_owned(),
+                version: "1".to_owned(),
+            }
+        }
+
+        fn produce(
+            &self,
+            _dependency: &crate::analyzer::semantic_model::dependency::ResolvedDependency,
+            _artifacts: &[crate::analyzer::semantic_model::dependency::ExactDependencyArtifact],
+            _limits: &crate::analyzer::semantic_model::ArtifactProducerLimits,
+            _cancellation: Option<&CancellationToken>,
+        ) -> crate::analyzer::semantic_model::dependency::DependencyPackProduction {
+            unimplemented!("an empty discovery produces no dependency")
+        }
+    }
+
+    /// The pinned-view fixture's Ruby support with a dependency resolver.
+    struct ResolverSupport(&'static FixtureResolver);
+
+    impl crate::analyzer::store::StoreLanguageSupport for ResolverSupport {}
+
+    impl crate::analyzer::languages::LanguageSupport for ResolverSupport {
+        fn build_analyzer(
+            &self,
+            project: Arc<dyn crate::analyzer::Project>,
+            config: AnalyzerConfig,
+            store_context: crate::analyzer::AnalyzerStoreContext,
+            progress: Option<crate::analyzer::BuildProgress>,
+        ) -> Result<
+            crate::analyzer::multi_analyzer::AnalyzerDelegate,
+            crate::analyzer::store::StoreError,
+        > {
+            FIXTURE.build_analyzer(project, config, store_context, progress)
+        }
+
+        fn forward_query_provider<'a>(
+            &self,
+            analyzer: &'a dyn crate::analyzer::IAnalyzer,
+        ) -> Option<&'a dyn crate::analyzer::ForwardQueryProvider> {
+            FIXTURE.forward_query_provider(analyzer)
+        }
+
+        fn declaration_ranges_limited(
+            &self,
+            analyzer: &dyn crate::analyzer::IAnalyzer,
+            unit: &crate::analyzer::CodeUnit,
+            limit: usize,
+        ) -> Option<crate::analyzer::store::LimitedQueryRows<crate::analyzer::Range>> {
+            FIXTURE.declaration_ranges_limited(analyzer, unit, limit)
+        }
+
+        fn knowledge(
+            &self,
+        ) -> &'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge
+        {
+            FIXTURE.knowledge()
+        }
+
+        fn ecosystem(&self) -> crate::analyzer::usages::workspace_graph::UsageEcosystem {
+            FIXTURE.ecosystem()
+        }
+
+        fn reference_usage_strategy(
+            &self,
+        ) -> &'static dyn crate::analyzer::usages::GraphUsageAnalyzer {
+            FIXTURE.reference_usage_strategy()
+        }
+
+        fn reference_graph_backend(&self) -> crate::analyzer::languages::LanguageGraphBackend {
+            FIXTURE.reference_graph_backend()
+        }
+
+        fn dependency_pack_resolver(
+            &self,
+        ) -> Option<&'static dyn crate::analyzer::semantic_model::DependencyResolver> {
+            Some(self.0)
+        }
+    }
+
+    static RESOLVER_SUPPORT: ResolverSupport = ResolverSupport(&FixtureResolver(Vec::new));
+    use crate::analyzer::test_support::pinned_view_fixture::FIXTURE_SUPPORT as FIXTURE;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23343: transient catalog contention after staged discovery left completion unavailable"
+    )]
+    fn completion_retries_after_consuming_discovery_handoff() {
+        use super::super::{
+            SemanticModelOverlayStatus,
+            catalog::publication_scopes_opened_for_test,
+            dependency::{
+                ASSUMED_DEPENDENCY_PROVENANCE_KEY, DependencyProvenance, ResolvedDependency,
+            },
+        };
+        use crate::analyzer::packs_document::{
+            WorkspaceActivationError, WorkspaceActivationSources, parse_workspace_packs_config,
+            tests::workspace_at,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // An assumed dependency with no installed pack waits for acquisition,
+        // but full preparation may legitimately finish without it.
+        static DISCOVERIES: AtomicUsize = AtomicUsize::new(0);
+        static SUPPORT: ResolverSupport = ResolverSupport(&FixtureResolver(|| {
+            let index = DISCOVERIES.fetch_add(1, Ordering::Relaxed);
+            vec![ResolvedDependency {
+                id: "ruby:fixture".into(),
+                evidence: SemanticModelActivationEvidence {
+                    language: "ruby".into(),
+                    ecosystem: "rubygems".into(),
+                    package: Some(super::super::CatalogCoordinate {
+                        name: format!("fixture-{index}"),
+                        version: None,
+                    }),
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    authored_block: None,
+                    configuration: None,
+                    verified_raw_artifacts: vec![],
+                    production_input_digest: None,
+                },
+                provenance: vec![DependencyProvenance {
+                    key: ASSUMED_DEPENDENCY_PROVENANCE_KEY.into(),
+                    value: "fixture".into(),
+                }],
+                artifacts: vec![],
+                scope: crate::analyzer::semantic::topology::DependencyScope::Unknown,
+                declared_by: None,
+            }]
+        }));
+        let _rules = crate::analyzer::languages::neutral_fixture::language_rules_fixture(&SUPPORT);
+        install_intrinsic_bootstrap_fixture();
+        for writes in [1, 3] {
+            let start = DISCOVERIES.load(Ordering::Relaxed);
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("app.rb"), "VALUE = 1\n").unwrap();
+            // Select the intrinsic Rust fixture alongside the pending Ruby dependency.
+            std::fs::write(root.path().join("main.rs"), "pub struct Test;\n").unwrap();
+            let config = AnalyzerConfig::default();
+            let workspace = workspace_at(root.path(), config.clone());
+            let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+            let catalog = Arc::new(catalog);
+            let packs =
+                parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":["ruby"]}"#)
+                    .unwrap();
+            let initial = workspace.begin_semantic_model_activation();
+            let installed = initial
+                .prepare_initial_catalog_source(
+                    Arc::clone(&catalog),
+                    &config,
+                    WorkspaceActivationSources {
+                        catalog_root: catalog.root(),
+                        workspace_model_root: None,
+                        config: Some(&packs),
+                        intrinsic_shipped_models: true,
+                    },
+                    None,
+                )
+                .unwrap()
+                .install()
+                .unwrap();
+            let pending = installed.metadata().pending_acquisitions;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].dependency_id, "ruby:fixture");
+
+            assert_eq!(DISCOVERIES.load(Ordering::Relaxed) - start, 1);
+            let candidate = Arc::new(workspace_at(root.path(), config));
+            let cache = candidate
+                .analyzer()
+                .snapshot_caches()
+                .unwrap()
+                .semantic_models();
+            cache.mark_activation_pending();
+            let transaction = candidate.begin_semantic_model_activation();
+            let remaining = Arc::new(AtomicUsize::new(writes));
+            arm_foreign_catalog_writes(
+                &candidate,
+                catalog.root().join("catalog.db"),
+                Arc::clone(&remaining),
+            );
+            let before = publication_scopes_opened_for_test();
+            let result = installed.complete_on(&transaction);
+            drop(transaction);
+            assert_eq!(remaining.load(Ordering::Relaxed), 0);
+            let observation = candidate.semantic_model_activation_observation().unwrap();
+            assert!(!observation.producer_live);
+            let read = observation.read.unwrap();
+            let attempts = publication_scopes_opened_for_test() - before;
+            // A receipt may fail verification even on the first attempt.
+            // A retry must rediscover and only the winner may publish.
+            let discoveries = DISCOVERIES.load(Ordering::Relaxed);
+            assert!(discoveries - start >= attempts);
+            if writes == 3 {
+                assert_eq!(attempts, 3);
+                assert!(matches!(
+                    result,
+                    Err(WorkspaceActivationError::Catalog(
+                        super::super::CatalogError::ConcurrentCatalogChange
+                    ))
+                ));
+                assert!(matches!(
+                    read.status(),
+                    SemanticModelOverlayStatus::Unavailable { .. }
+                ));
+                assert!(
+                    cache
+                        .dependency_discovery_evidence(Language::Ruby)
+                        .is_none()
+                );
+                continue;
+            }
+            assert_eq!(
+                read.status(),
+                &SemanticModelOverlayStatus::Ready,
+                "error={:?}, attempts={attempts}",
+                result.as_ref().err()
+            );
+            let completed = result.unwrap();
+            assert_eq!(attempts, 2);
+            assert!(read.same_activation(&completed.metadata.activation_read));
+            assert!(completed.metadata.pending_acquisitions.is_empty());
+            assert!(candidate.selected_catalog_capability().is_some());
+            let outcomes = completed.activation.unwrap().outcome.ecosystems;
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].discovery.dependencies[0].id, "ruby:fixture");
+            assert!(outcomes[0].preparation.as_ref().unwrap().complete);
+            assert!(
+                cache
+                    .dependency_discovery_evidence(Language::Ruby)
+                    .unwrap()
+                    .declares_ruby_require_path(&format!("fixture-{}", discoveries - 1))
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#17300: one-shot installed contention replaced discovered ecosystem outcomes with not-attempted"
+    )]
+    fn one_shot_installed_contention_keeps_discovered_ecosystem_outcomes() {
+        use crate::analyzer::DependencyPackWorkspaceContext;
+        use crate::analyzer::packs_document::tests::workspace_at;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app.rb"), "VALUE = 1\n").unwrap();
+        let workspace = Arc::new(workspace_at(root.path(), AnalyzerConfig::default()));
+        let (catalog, _) = super::super::catalog::go_extraction_support_22::install_fixture();
+        let request = guard_fixture_request();
+        let cancellation = CancellationToken::default();
+        assert!(matches!(
+            acquire_active_semantic_models(
+                workspace.analyzer(),
+                &catalog,
+                None,
+                &request,
+                &cancellation
+            ),
+            SemanticModelRuntimeOutcome::Ready { .. }
+        ));
+        let before = workspace.current_semantic_model_activation_read().unwrap();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        arm_foreign_catalog_writes(
+            &workspace,
+            catalog.root().join("catalog.db"),
+            Arc::clone(&remaining),
+        );
+        // The unit-test language table links no dependency resolver, so
+        // supply one for the fixture's Ruby slot on this thread. Its
+        // discovery is complete and empty, unlike a not-attempted outcome.
+        let _rules =
+            crate::analyzer::languages::neutral_fixture::language_rules_fixture(&RESOLVER_SUPPORT);
+        let installed = workspace.activate_installed_dependency_packs(
+            &AnalyzerConfig::default(),
+            &[DependencyPackEcosystem::Ruby],
+            DependencyPackWorkspaceContext {
+                catalog: &catalog,
+                persistence: None,
+                activation: &request,
+                limits: DependencyPackLimits::default(),
+                cancellation: &cancellation,
+            },
+        );
+        assert_eq!(
+            remaining.load(Ordering::Relaxed),
+            0,
+            "the foreign write ran"
+        );
+        assert_eq!(installed.outcome.ecosystems.len(), 1);
+        assert!(
+            installed.outcome.ecosystems[0].discovery.complete
+                && installed.outcome.ecosystems[0].preparation.is_some(),
+            "discovery and preparation ran, so their outcome is not synthesized as not attempted: {:?}",
+            installed.outcome.ecosystems
+        );
+        assert!(
+            matches!(
+                &installed.outcome.runtime,
+                Some(SemanticModelRuntimeOutcome::Unavailable(report))
+                    if report.explanations.iter().any(|explanation| explanation
+                        .reason
+                        .contains("select catalog"))
+            ),
+            "{:?}",
+            installed.outcome.runtime
+        );
+        assert!(installed.pending.is_empty());
+        assert!(installed.discovery_handoff.is_none());
+        assert!(
+            before.same_activation(&workspace.current_semantic_model_activation_read().unwrap())
+        );
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#17513: retry discarded the owned catalog capability and left a Ready selection unreplayable"

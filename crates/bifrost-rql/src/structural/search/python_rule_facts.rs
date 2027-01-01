@@ -1659,6 +1659,24 @@ pub(super) mod find_exact_node_descents {
     }
 }
 
+/// Test-only count of class ancestry proofs derived on this thread.
+#[cfg(test)]
+pub(super) mod class_proof_derivations {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DERIVATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in super::super) fn record() {
+        DERIVATIONS.with(|derivations| derivations.set(derivations.get() + 1));
+    }
+
+    pub(in super::super) fn take() -> usize {
+        DERIVATIONS.with(|derivations| derivations.replace(0))
+    }
+}
+
 pub(super) fn python_first_docstring_expression(scope: Node<'_>) -> Result<Option<Node<'_>>, ()> {
     let body = match scope.kind() {
         "module" => scope,
@@ -5383,7 +5401,56 @@ fn python_call_callee_at(
     })
 }
 
+/// Stricter than `flow_state::classify_reason`, which still reports some
+/// mixed provider reasons as content (#23499).
+fn initialization_incompleteness(
+    reasons: &[brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason],
+) -> Incompleteness {
+    use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason as Reason;
+    reasons
+        .iter()
+        .fold(Incompleteness::Content, |cause, reason| {
+            cause.combine(match reason {
+                Reason::Cancelled => {
+                    Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+                }
+                Reason::BudgetExhausted { .. }
+                | Reason::PropertySnapshotBudgetExhausted { .. }
+                | Reason::LoweringGap {
+                    kind: crate::analyzer::semantic::SemanticGapKind::ExceededBudget,
+                    ..
+                } => Incompleteness::Operational(DerivationExecutionCause::Budget),
+                Reason::SourceGenerationChanged => {
+                    Incompleteness::Operational(DerivationExecutionCause::Snapshot)
+                }
+                Reason::NoSemanticProvider
+                | Reason::SemanticProviderFailed { .. }
+                | Reason::SemanticAnalysisPartial { .. }
+                | Reason::NoStructuralFacts
+                | Reason::PropertyProviderUnavailable
+                | Reason::PropertyProviderFailed { .. }
+                | Reason::PropertyAnalysisPartial { .. }
+                | Reason::BindingScopeLivenessUnavailable { .. }
+                | Reason::PropertyReaching { .. } => {
+                    Incompleteness::Operational(DerivationExecutionCause::Provider)
+                }
+                Reason::AxisUnsupported(_)
+                | Reason::ControlProjectionRejected { .. }
+                | Reason::ModeledControlProjectionIncomplete { .. }
+                | Reason::GoPanicTerminatorUnproven
+                | Reason::GoPredeclaredBuiltinUnproven
+                | Reason::LoweringGap { .. }
+                | Reason::PropertyBaseNotCanonical { .. }
+                | Reason::SelectedPropertyEndpointUnavailable { .. }
+                | Reason::BindingWithoutEstablishment { .. }
+                | Reason::BindingStateNotClosed { .. }
+                | Reason::PropertyAxesNotDerived => Incompleteness::Content,
+            })
+        })
+}
+
 fn report_uninitialized_variable_incomplete(
+    analyzer: &dyn IAnalyzer,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     incompleteness: Incompleteness,
     row: &crate::analyzer::structural::occurrence_rows::OccurrenceRow,
@@ -5402,29 +5469,33 @@ fn report_uninitialized_variable_incomplete(
     }) {
         return;
     }
-    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-        origin_paths: DiagnosticOriginPaths::Global,
-        ambiguity_sites: Vec::new(),
-        has_non_utf8_refusal: false,
-        refusal_sites: Default::default(),
-        undecided_call_sites: Default::default(),
-        call_relation_facts: None,
-        uses_omissions: Vec::new(),
-        incompleteness,
-        related: Vec::new(),
-        source: None,
-        code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
-        impact: CodeQueryDiagnosticImpact::Incomplete,
-        branch: Vec::new(),
-        language: "python",
-        message,
-        exhausted_roots: Vec::new(),
-        withheld_rows_path: None,
-        step_index: None,
-        step_op: None,
-        no_rows_reason: None,
-        cause_codes: Vec::new(),
-    }));
+    diagnostics.push(super::QueryExecutionState::diagnostic(
+        analyzer,
+        CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            undecided_call_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
+            incompleteness,
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::SemanticAnalysisPartial,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: "python",
+            message,
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: None,
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        }),
+        incompleteness.execution_cause(),
+    ));
 }
 
 /// Check one exact Python value reference against its lexical binding and the
@@ -5480,6 +5551,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         } => winner,
         crate::analyzer::structural::lexical_environment::BindingOfOutcome::NoBinding => {
             report_uninitialized_variable_incomplete(
+                analyzer,
                 diagnostics,
                 Incompleteness::Content,
                 row,
@@ -5489,6 +5561,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         }
         crate::analyzer::structural::lexical_environment::BindingOfOutcome::Incomplete(axis) => {
             report_uninitialized_variable_incomplete(
+                analyzer,
                 diagnostics,
                 Incompleteness::Content,
                 row,
@@ -5505,6 +5578,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
             | crate::analyzer::structural::resolution::BindingKind::LoopVariable
     ) {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5524,6 +5598,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         )
     ) {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5538,6 +5613,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
     let procedures = semantic.procedure_of_source_range(&row.file, row.range, row.content_identity);
     let [procedure] = procedures.as_slice() else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             row,
@@ -5550,6 +5626,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         || (procedure_span.end_byte() as usize) < binding_scope.range.end_byte
     {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5560,6 +5637,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
 
     let Ok(outcome) = semantic.materialized_outcome(&row.file) else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             row,
@@ -5581,6 +5659,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         .find(|derived| derived.procedure == procedure.handle.id())
     else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             row,
@@ -5626,6 +5705,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         .collect::<Vec<_>>();
     let [read] = matching_events.as_slice() else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5638,6 +5718,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
     };
     let brokk_bifrost_flow_api::flow_state::FlowSubject::Binding { value } = &read.subject else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5648,6 +5729,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
 
     let Some(semantic_value) = semantics.value(*value) else {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5662,6 +5744,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
             | crate::analyzer::semantic::SemanticValueKind::Receiver { .. }
     ) {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5684,6 +5767,7 @@ pub(super) fn uninitialized_variable_expansions<'a>(
     });
     if !maps_to_lexical_binding {
         report_uninitialized_variable_incomplete(
+            analyzer,
             diagnostics,
             Incompleteness::Content,
             row,
@@ -5731,46 +5815,9 @@ pub(super) fn uninitialized_variable_expansions<'a>(
             )))]
         }
         brokk_bifrost_flow_api::flow_state::BindingInitializationAnswer::Open { reasons } => {
-            use brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason as Reason;
-            let incompleteness = reasons
-                .iter()
-                .fold(Incompleteness::Content, |cause, reason| {
-                    cause.combine(match reason {
-                        Reason::Cancelled => {
-                            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
-                        }
-                        Reason::BudgetExhausted { .. }
-                        | Reason::PropertySnapshotBudgetExhausted { .. } => {
-                            Incompleteness::Operational(DerivationExecutionCause::Budget)
-                        }
-                        Reason::SourceGenerationChanged => {
-                            Incompleteness::Operational(DerivationExecutionCause::Snapshot)
-                        }
-                        Reason::NoSemanticProvider
-                        | Reason::SemanticProviderFailed { .. }
-                        | Reason::SemanticAnalysisPartial { .. }
-                        | Reason::NoStructuralFacts
-                        | Reason::PropertyProviderUnavailable
-                        | Reason::PropertyProviderFailed { .. }
-                        | Reason::PropertyAnalysisPartial { .. }
-                        | Reason::BindingScopeLivenessUnavailable { .. }
-                        | Reason::PropertyReaching { .. } => {
-                            Incompleteness::Operational(DerivationExecutionCause::Provider)
-                        }
-                        Reason::AxisUnsupported(_)
-                        | Reason::ControlProjectionRejected { .. }
-                        | Reason::ModeledControlProjectionIncomplete { .. }
-                        | Reason::GoPanicTerminatorUnproven
-                        | Reason::GoPredeclaredBuiltinUnproven
-                        | Reason::LoweringGap { .. }
-                        | Reason::PropertyBaseNotCanonical { .. }
-                        | Reason::SelectedPropertyEndpointUnavailable { .. }
-                        | Reason::BindingWithoutEstablishment { .. }
-                        | Reason::BindingStateNotClosed { .. }
-                        | Reason::PropertyAxesNotDerived => Incompleteness::Content,
-                    })
-                });
+            let incompleteness = initialization_incompleteness(&reasons);
             report_uninitialized_variable_incomplete(
+                analyzer,
                 diagnostics,
                 incompleteness,
                 row,
@@ -6748,7 +6795,7 @@ enum ResolvedExceptionClass {
 }
 
 #[derive(Debug, Clone)]
-struct WorkspaceClassProof {
+pub(super) struct WorkspaceClassProof {
     relation: ExceptionProof,
     default_metaclass: bool,
     premises: Vec<PythonHierarchyFactValue>,
@@ -6985,6 +7032,9 @@ fn known_non_exception_builtin_class(name: &str) -> bool {
     )
 }
 
+/// Whether a workspace class descends from the builtin `expected`. A module
+/// can raise one class thousands of times, so the request keeps each proof
+/// (#23259).
 fn workspace_class_subclass_of_builtin(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
@@ -6992,6 +7042,36 @@ fn workspace_class_subclass_of_builtin(
     expected: &str,
     cancellation: Option<&CancellationToken>,
 ) -> WorkspaceClassProof {
+    if let Some(proof) = environment_cache.python_class_proof(analyzer, selected, expected) {
+        return proof;
+    }
+    let proof = prove_workspace_class_subclass_of_builtin(
+        analyzer,
+        environment_cache,
+        selected,
+        expected,
+        cancellation,
+    );
+    if !cancellation.is_some_and(CancellationToken::is_cancelled) {
+        environment_cache.keep_python_class_proof(
+            analyzer,
+            selected.clone(),
+            expected.to_owned(),
+            proof.clone(),
+        );
+    }
+    proof
+}
+
+fn prove_workspace_class_subclass_of_builtin(
+    analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
+    selected: &CodeUnit,
+    expected: &str,
+    cancellation: Option<&CancellationToken>,
+) -> WorkspaceClassProof {
+    #[cfg(test)]
+    class_proof_derivations::record();
     let mut premises = Vec::new();
     let mut proof = (|| {
         let mut stack = vec![selected.clone()];
@@ -8184,4 +8264,28 @@ pub(super) fn python_special_method_raise_expansions(
     vec![pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(
         value,
     )))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23398: Python initialization classified lowering budget gaps as content"
+    )]
+    fn python_initialization_lowering_budget() {
+        use crate::analyzer::semantic::{SemanticCapability, SemanticGapKind};
+        assert_eq!(
+            initialization_incompleteness(&[
+                brokk_bifrost_flow_api::flow_state::FlowStateIncompleteReason::LoweringGap {
+                    gaps: vec![],
+                    capability: SemanticCapability::BasicBlocks,
+                    kind: SemanticGapKind::ExceededBudget,
+                    detail: String::new(),
+                }
+            ]),
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        );
+    }
 }

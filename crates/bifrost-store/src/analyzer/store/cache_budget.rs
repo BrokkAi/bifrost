@@ -5,6 +5,7 @@ use super::resolution_operation::PreparedMacroIncludeOverlay;
 use super::resolution_operation::go_named::{
     GoPreparedContextCacheKey, GoPreparedImportContextSnapshot,
 };
+use super::resolution_operation::python_demand::module_registry::Initialization;
 use super::schema_lease::{LastTemp, LastTempKey};
 
 use crate::analyzer::resolution::SharedNameId;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 pub use brokk_bifrost_core::retention_budget::{ENTRY_OVERHEAD_BYTES, RetainedBytes};
 
-#[derive(Clone, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct PythonBindingRowsKey {
     pub(super) blob_oid: [u8; 20],
     pub(super) format: i64,
@@ -147,6 +148,7 @@ pub struct StoreCacheBudget {
     go_prepared_contexts: BudgetRegion<GoPreparedContextCacheKey, GoPreparedImportContextSnapshot>,
     rust_macro_include_overlays: BudgetRegion<[u8; 32], PreparedMacroIncludeOverlay>,
     python_binding_rows: BudgetRegion<PythonBindingRowsKey, PythonBindingRows>,
+    python_initializations: BudgetRegion<PythonBindingRowsKey, Initialization>,
     last_temp_schemas: BudgetRegion<LastTempKey, LastTemp>,
     rust_foreign_witnesses: BudgetRegion<RustEvidenceKey, ForeignEvidenceArena>,
     rust_content_frontiers: BudgetRegion<[u8; 32], RustContentFrontier>,
@@ -224,6 +226,7 @@ impl StoreCacheBudget {
             go_prepared_contexts: budget.region("store.go-prepared-contexts", None),
             rust_macro_include_overlays: budget.region("store.rust-macro-include-overlays", None),
             python_binding_rows: budget.region("store.python-binding-rows", None),
+            python_initializations: budget.region("store.python-initialization-walks", None),
             last_temp_schemas: budget.region("store.last-temp-schemas", None),
             rust_foreign_witnesses: budget.region("store.rust-frontier-evidence", None),
             rust_content_frontiers: budget.region("store.rust-content-frontiers", None),
@@ -298,6 +301,10 @@ impl StoreCacheBudget {
                 self.python_binding_rows.stats(),
             ),
             (
+                self.python_initializations.name(),
+                self.python_initializations.stats(),
+            ),
+            (
                 self.last_temp_schemas.name(),
                 self.last_temp_schemas.stats(),
             ),
@@ -317,6 +324,20 @@ impl StoreCacheBudget {
         value: PythonBindingRows,
     ) -> BudgetedValue<PythonBindingRows> {
         self.python_binding_rows.insert(key, value)
+    }
+    pub(super) fn python_initialization(
+        &self,
+        key: &PythonBindingRowsKey,
+    ) -> Option<Retained<Initialization>> {
+        self.python_initializations.get(key)
+    }
+    /// Keep a complete walk; the caller never offers a stopped one.
+    pub(super) fn insert_python_initialization(
+        &self,
+        key: PythonBindingRowsKey,
+        value: Initialization,
+    ) -> BudgetedValue<Initialization> {
+        self.python_initializations.insert(key, value)
     }
 
     pub(super) fn last_temp_schema(&self, key: &LastTempKey) -> Option<Retained<LastTemp>> {

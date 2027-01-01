@@ -104,16 +104,23 @@ ORDER BY mounts.mount_ordinal,writes.site
 /// Canonical lookup name for one prepared source reference.
 pub(crate) const UNIVERSE_REFERENCE_NAME_SQL: &str = "SELECT name.spelling,site.source_site FROM resolution_semantic_sites site JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=site.blob_id AND lookup.semantic_key=site.semantic_key JOIN resolution_identities name ON name.id=lookup.identity_id WHERE site.blob_id=?1 AND site.semantic_key=?2 AND site.semantic_role='reference'";
 
-/// Retained lexical hazards and a structurally selected class namespace.
-/// Neither is a second authority for builtin-module mutation operations.
-pub(crate) const BUILTIN_NAMESPACE_CLOSED_SQL: &str = r#"
-WITH namespace_gap AS (
- SELECT gap.reason FROM resolution_gaps gap CROSS JOIN resolution_gap_reasons reason
- ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason
- WHERE gap.blob_id=?1 AND gap.covers IN (2,5) AND gap.lookup=0 AND reason.origin=?3
- ORDER BY gap.covers,gap.subject,gap.lookup,gap.gap LIMIT 1
-)
-SELECT NOT EXISTS (SELECT 1 FROM namespace_gap) AND NOT EXISTS (
+/// True for a `python_member_classes` row named `class` whose statement has a
+/// creation input: a metaclass, a keyword (including `**kw`), a base operand
+/// or a base list that did not parse. Without one the class is created by
+/// `type.__new__`, which returns the new class.
+macro_rules! python_class_creation_input_sql {
+    () => {
+        "(class.metaclass IS NOT NULL OR class.bases_complete=0
+ OR EXISTS(SELECT 1 FROM python_member_base_operands base WHERE base.blob_id=class.blob_id AND base.class=class.class)
+ OR EXISTS(SELECT 1 FROM python_member_class_keywords keyword WHERE keyword.blob_id=class.blob_id AND keyword.class=class.class))"
+    };
+}
+
+/// Whether the class body around site ?2 of blob ?1, if any, has an ordinary
+/// namespace. Only the owner class ?3 is exempt.
+pub(crate) const CLASS_NAMESPACE_CLOSED_SQL: &str = concat!(
+    r#"
+SELECT NOT EXISTS (
  SELECT 1 FROM python_member_sites site
  JOIN resolution_node_catalog node ON node.blob_id=site.blob_id AND node.source_scope=site.scope
  JOIN resolution_member_scope_properties scope ON scope.blob_id=node.blob_id
@@ -121,12 +128,40 @@ SELECT NOT EXISTS (SELECT 1 FROM namespace_gap) AND NOT EXISTS (
  JOIN resolution_semantic_sites definition ON definition.blob_id=scope.blob_id
  AND definition.semantic_key=scope.definition_semantic_key AND definition.semantic_role='definition'
  JOIN python_member_classes class ON class.blob_id=definition.blob_id AND class.class=definition.source_site
- WHERE site.blob_id=?1 AND site.site=?2 AND (?4 IS NULL OR definition.semantic_key<>?4)
- AND (class.metaclass IS NOT NULL OR class.bases_complete=0
- OR EXISTS(SELECT 1 FROM python_member_base_operands base WHERE base.blob_id=class.blob_id AND base.class=class.class)
- OR EXISTS(SELECT 1 FROM python_member_class_keywords keyword WHERE keyword.blob_id=class.blob_id AND keyword.class=class.class))
-), (SELECT reason FROM namespace_gap)
-"#;
+ WHERE site.blob_id=?1 AND site.site=?2 AND (?3 IS NULL OR definition.semantic_key<>?3)
+ AND "#,
+    python_class_creation_input_sql!(),
+    ")"
+);
+
+/// Whether a builtin name read at `site` of `blob` can only mean the builtin:
+/// neither a lexical hazard retained for the blob nor a class body with a
+/// custom namespace can intercept it. Neither is a second authority for
+/// builtin-module mutation operations.
+pub(super) fn builtin_namespace_closed(
+    conn: &rusqlite::Connection,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    blob: i64,
+    site: u32,
+    ordinary_class_namespace: Option<u32>,
+) -> Result<bool> {
+    if rows.builtin_namespace_gap.is_some() {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached(CLASS_NAMESPACE_CLOSED_SQL)?
+        .query_row(params![blob, site, ordinary_class_namespace], |row| {
+            row.get(0)
+        })?)
+}
+
+/// Whether the class statement at site ?2 of blob ?1 has no creation input.
+/// A class without a row has no proven inputs, so it is not plain.
+pub(crate) const PLAIN_CLASS_CREATION_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM python_member_classes class WHERE class.blob_id=?1 AND class.class=?2 AND NOT ",
+    python_class_creation_input_sql!(),
+    ")"
+);
 
 /// Structural nodes already retain the AST-decoded string at tuple field 16
 /// (`StructuralNodeJson`). Join the selected native name site's exact span;
@@ -360,7 +395,7 @@ pub fn publish(
         &sites,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member sites"));
+        return Err(StoreError::cancelled("cancelled retaining member sites"));
     }
     let slots = facts
         .type_slots
@@ -375,7 +410,7 @@ pub fn publish(
         &slots,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member slots"));
+        return Err(StoreError::cancelled("cancelled retaining member slots"));
     }
     let batch = facts
         .python_classes
@@ -396,7 +431,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_base_operands
@@ -422,7 +457,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_class_keywords
@@ -445,7 +480,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_member_roles
@@ -468,7 +503,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_decorators
@@ -500,7 +535,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_parameters
@@ -531,7 +566,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     // The call's Argument slot is anchored at the whole call, not its
     // operand. Retain the expression selected by the producer's Argument
@@ -575,7 +610,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_annotations
@@ -604,7 +639,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining member inputs"));
+        return Err(StoreError::cancelled("cancelled retaining member inputs"));
     }
     let batch = facts
         .python_super_contexts
@@ -627,7 +662,7 @@ pub fn publish(
         &batch,
         cancellation,
     )? {
-        return Err(StoreError::new("cancelled retaining super context"));
+        return Err(StoreError::cancelled("cancelled retaining super context"));
     }
     let super_members = facts
         .identifiers
@@ -647,14 +682,16 @@ pub fn publish(
         &super_members,
         cancellation,
     )? {
-        return Err(StoreError::new(
+        return Err(StoreError::cancelled(
             "cancelled retaining structured member receiver",
         ));
     }
     // Operation names need each generated operation ID from last_insert_rowid.
     for row in &facts.python_member_operations {
         if cancellation.is_cancelled() {
-            return Err(StoreError::new("cancelled retaining member operations"));
+            return Err(StoreError::cancelled(
+                "cancelled retaining member operations",
+            ));
         }
         let (_, names) = match &row.names {
             PythonMemberNames::Exact(names) => (0, names.as_slice()),
@@ -838,23 +875,13 @@ fn python_import_candidate(
         ("module", Some(member)) => member,
         _ => return Ok(None),
     };
-    let origin = super::resolution_prepare::resolution_rows::gap_origin_code(
-        crate::analyzer::resolution::LoweringGapOrigin::Extracted(
-            ResolutionGapKind::UnsupportedRoute,
-        ),
-    );
-    let namespace_closed: bool = conn
-        .prepare_cached(BUILTIN_NAMESPACE_CLOSED_SQL)?
-        .query_row(
-            params![
-                blob,
-                site,
-                origin,
-                ordinary_class_namespace.and_then(SemanticId::local_key)
-            ],
-            |row| row.get(0),
-        )?;
-    if !namespace_closed {
+    if !builtin_namespace_closed(
+        conn,
+        rows,
+        blob,
+        site,
+        ordinary_class_namespace.and_then(SemanticId::local_key),
+    )? {
         return Ok(None);
     }
     Ok(Some(PythonImportCandidate {
@@ -924,6 +951,41 @@ pub(crate) fn expression_import_identity_in_session(
     Ok((unwritten_identity(candidate, mutations)?, spelling))
 }
 
+// Both queries answer for one decorator, so neither may read the whole blob.
+// They seek with or without planner statistics, which a fresh store lacks: an
+// OR over two indexes, or a join SQLite can reorder, falls back to reading
+// every site of the blob there.
+
+/// The reference named by one decorator expression, or by its callee when the
+/// decorator is a call.
+pub(super) const DECORATOR_REFERENCE_SQL: &str = "WITH matched(semantic_key) AS (
+   SELECT semantic_key FROM resolution_semantic_sites
+    WHERE blob_id=?1 AND source_site=?2 AND semantic_role='reference'
+   UNION
+   SELECT obligation.callee_reference FROM resolution_semantic_catalog call
+    CROSS JOIN resolution_call_obligations obligation ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
+    WHERE call.blob_id=?1 AND likelihood(call.identity_digest=?3,0.000001))
+ SELECT semantic.semantic_key,semantic.source_site,name.spelling
+ FROM matched
+ CROSS JOIN resolution_semantic_sites semantic ON semantic.blob_id=?1 AND semantic.semantic_role='reference' AND semantic.semantic_key=matched.semantic_key
+ CROSS JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=semantic.blob_id AND lookup.semantic_key=semantic.semantic_key
+ CROSS JOIN resolution_identities name ON name.id=lookup.identity_id
+ ORDER BY semantic.semantic_key";
+
+/// The prefix references of one qualified reference.
+pub(super) const DECORATOR_QUALIFIER_PREFIX_SQL: &str = "WITH qualifier(slot) AS (
+   SELECT qualifier_slot FROM resolution_qualified_routes WHERE blob_id=?1 AND reference=?2
+   UNION ALL
+   SELECT transfer.source_slot FROM resolution_qualified_routes route
+    CROSS JOIN resolution_type_transfers transfer ON transfer.blob_id=route.blob_id AND transfer.target_slot=route.qualifier_slot
+    WHERE route.blob_id=?1 AND route.reference=?2)
+ SELECT DISTINCT prefix.source_site,name.spelling
+ FROM qualifier
+ CROSS JOIN resolution_binding_projections projection ON projection.blob_id=?1 AND projection.output_slot=qualifier.slot
+ CROSS JOIN resolution_semantic_sites prefix ON prefix.blob_id=projection.blob_id AND prefix.semantic_role='reference' AND prefix.semantic_key=projection.reference
+ CROSS JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=prefix.blob_id AND lookup.semantic_key=prefix.semantic_key
+ CROSS JOIN resolution_identities name ON name.id=lookup.identity_id";
+
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 fn expression_import_candidate(
@@ -954,38 +1016,26 @@ fn expression_import_candidate(
     let call =
         crate::analyzer::resolution::call_semantic_identity(ResolutionSiteId::new(expression_site))
             .fragment_local_digest();
-    let reference = conn.prepare_cached(
-            "SELECT semantic.semantic_key,semantic.source_site,name.spelling
-             FROM resolution_semantic_sites semantic
-             JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=semantic.blob_id AND lookup.semantic_key=semantic.semantic_key
-             JOIN resolution_identities name ON name.id=lookup.identity_id
-             WHERE semantic.blob_id=?1 AND semantic.semantic_role='reference' AND
-               (semantic.source_site=?2 OR semantic.semantic_key IN (
-                 SELECT obligation.callee_reference FROM resolution_semantic_catalog call
-                 JOIN resolution_call_obligations obligation ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
-                 WHERE call.blob_id=?1
-                   AND likelihood(call.identity_digest=?3,0.000001)))
-             ORDER BY semantic.semantic_key",
-        )?.query_map(params![blob, expression_site, call.as_slice()], |row|
-            Ok((row.get::<_,u32>(0)?,row.get::<_,u32>(1)?,row.get::<_,String>(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    let reference = conn
+        .prepare_cached(DECORATOR_REFERENCE_SQL)?
+        .query_map(params![blob, expression_site, call.as_slice()], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut candidate = None;
     let mut spelling = String::from("<unknown>");
     if let [(reference, reference_site, terminal)] = reference.as_slice() {
         // The AST qualifier is a receiver transfer from its prefix expression.
-        let prefixes = conn.prepare_cached(
-                "SELECT DISTINCT prefix.source_site,name.spelling
-                 FROM resolution_qualified_routes route
-                 JOIN resolution_binding_projections projection ON projection.blob_id=route.blob_id
-                  AND (projection.output_slot=route.qualifier_slot OR projection.output_slot IN (
-                    SELECT source_slot FROM resolution_type_transfers transfer
-                    WHERE transfer.blob_id=route.blob_id AND transfer.target_slot=route.qualifier_slot))
-                 JOIN resolution_semantic_sites prefix ON prefix.blob_id=projection.blob_id AND prefix.semantic_key=projection.reference AND prefix.semantic_role='reference'
-                 JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=prefix.blob_id AND lookup.semantic_key=prefix.semantic_key
-                 JOIN resolution_identities name ON name.id=lookup.identity_id
-                 WHERE route.blob_id=?1 AND route.reference=?2",
-            )?.query_map(params![blob, reference], |row| Ok((row.get::<_,u32>(0)?,row.get::<_,String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+        let prefixes = conn
+            .prepare_cached(DECORATOR_QUALIFIER_PREFIX_SQL)?
+            .query_map(params![blob, reference], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let root = match prefixes.as_slice() {
             [] => Some((*reference_site, terminal.as_str(), None)),
             [(site, name)] => Some((*site, name.as_str(), Some(terminal.as_str()))),
@@ -2247,16 +2297,21 @@ pub fn receiver_seed(
 pub(crate) enum DataclassKeywordInitializer {
     Ordinary,
     Fields,
-    Open,
+    /// May generate unless a body-owned __init__ survives. Only the lookup's
+    /// selected owner can settle whether that authored initializer wins.
+    Uncertain,
 }
 
-/// Only literal init options close synthesis. The selected call and argument
-/// rows supply syntax; the structural publication supplies the decoded boolean.
+/// Only literal options close a dataclass or field decision. The selected call
+/// and argument rows supply syntax; the structural publication supplies the
+/// decoded boolean. A bare decorator, or a call without `option`, has `default`.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn dataclass_init_option(
+fn dataclass_bool_option(
     selection: &SelectedResolutionMountInventory<'_>,
     blob: i64,
     expression: u32,
+    option: &str,
+    default: bool,
 ) -> Result<Option<bool>> {
     let conn = selection.connection();
     super::python_binding_rows::with_admitted_python_source(conn, blob, || {
@@ -2270,12 +2325,12 @@ fn dataclass_init_option(
          WHERE argument.blob_id=?1 AND argument.call=?2 ORDER BY argument.ordinal",
     )?.query_map(params![blob,expression], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,Option<String>>(1)?,row.get::<_,u32>(2)?,row.get::<_,u32>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut enabled = true;
+        let mut enabled = default;
         for (kind, name, start, end) in args {
             if kind != 1 {
                 return Ok(None);
             }
-            if name.as_deref() != Some("init") {
+            if name.as_deref() != Some(option) {
                 continue;
             }
             let values = conn
@@ -2309,16 +2364,6 @@ pub(crate) fn dataclass_keyword_initializer(
         return Ok(DataclassKeywordInitializer::Ordinary);
     };
     let mount = selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-    let conn = selection.connection();
-    let explicit: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM resolution_member_owner_properties
-         WHERE blob_id=?1 AND owner_definition_semantic_key=?2 AND member_name='__init__')",
-        )?
-        .query_row(params![mount.blob_id(), key], |row| row.get(0))?;
-    if explicit {
-        return Ok(DataclassKeywordInitializer::Ordinary);
-    }
     let Some(expression) = admitted_dataclass_expression(
         selection,
         environment,
@@ -2330,16 +2375,27 @@ pub(crate) fn dataclass_keyword_initializer(
     else {
         return Ok(DataclassKeywordInitializer::Ordinary);
     };
-    Ok(
-        match dataclass_init_option(selection, mount.blob_id(), expression)? {
-            Some(true) => DataclassKeywordInitializer::Fields,
-            Some(false) => DataclassKeywordInitializer::Ordinary,
-            None => DataclassKeywordInitializer::Open,
-        },
-    )
+    match dataclass_bool_option(selection, mount.blob_id(), expression, "init", true)? {
+        Some(false) => return Ok(DataclassKeywordInitializer::Ordinary),
+        None => return Ok(DataclassKeywordInitializer::Uncertain),
+        Some(true) => {}
+    }
+    // A property can describe an annotation or a binding deleted later in
+    // the class body. It cannot by itself prove that generation was suppressed.
+    let declared: bool = selection
+        .connection()
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM resolution_member_owner_properties
+         WHERE blob_id=?1 AND owner_definition_semantic_key=?2 AND member_name='__init__')",
+        )?
+        .query_row(params![mount.blob_id(), key], |row| row.get(0))?;
+    Ok(if declared {
+        DataclassKeywordInitializer::Uncertain
+    } else {
+        DataclassKeywordInitializer::Fields
+    })
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn admitted_dataclass_expression(
     selection: &SelectedResolutionMountInventory<'_>,
     environment: i64,
@@ -2348,6 +2404,28 @@ pub(crate) fn admitted_dataclass_expression(
     cancellation: &CancellationToken,
     mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
 ) -> Result<Option<u32>> {
+    Ok(admitted_dataclass_expressions(
+        selection,
+        environment,
+        owner,
+        rows,
+        cancellation,
+        mutations,
+    )?
+    .and_then(|(_, expressions)| expressions.first().copied()))
+}
+
+/// The owner's blob and every decorator expression admitted as
+/// `dataclasses.dataclass`, in decorator order. `None` for a non-source owner.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn admitted_dataclass_expressions(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    owner: SemanticId,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+) -> Result<Option<(i64, Vec<u32>)>> {
     let (Some(ordinal), Some(key)) = (owner.ordinal(), owner.local_key()) else {
         return Ok(None);
     };
@@ -2359,6 +2437,7 @@ pub(crate) fn admitted_dataclass_expression(
          WHERE owner.blob_id=?1 AND owner.semantic_key=?2 AND owner.semantic_role='definition' ORDER BY decorator.ordinal",
     )?.query_map(params![mount.blob_id(),key], |row| row.get::<_,u32>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut admitted = Vec::new();
     for expression in decorators {
         let (identity, _) = expression_import_identity(
             selection,
@@ -2375,10 +2454,10 @@ pub(crate) fn admitted_dataclass_expression(
             .as_ref()
             .is_some_and(|(module, name)| module == "dataclasses" && name == "dataclass")
         {
-            return Ok(Some(expression));
+            admitted.push(expression);
         }
     }
-    Ok(None)
+    Ok(Some((mount.blob_id(), admitted)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2435,7 +2514,11 @@ pub(crate) fn dataclass_keyword_field(
     )?.query_map(params![mount.blob_id(),key], |row| Ok((row.get::<_,u32>(0)?,row.get::<_,u32>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (annotation, value_site) = match annotations.as_slice() {
-        [] => return Ok(Some(false)),
+        // An unannotated first C3 binder does not decide the field set: a
+        // dataclass base can still supply the field, an earlier annotated
+        // write in the same body (`x: int = 1` then `x = 2`) still declares
+        // it, and `dataclass(Base)` can make an undecorated base a dataclass.
+        [] => return Ok(None),
         [annotation] => *annotation,
         _ => return Ok(None),
     };
@@ -2477,75 +2560,240 @@ pub(crate) fn dataclass_keyword_field(
     }
     // InitVar is intentionally accepted as a parameter declaration, without
     // claiming that it has instance storage. No value flow is changed here.
+    for expression in field_initializers(selection, mount.blob_id(), key)? {
+        if is_dataclasses_field(
+            selection,
+            environment,
+            &mount,
+            owner,
+            rows,
+            cancellation,
+            mutations,
+            expression,
+        )? {
+            return dataclass_bool_option(selection, mount.blob_id(), expression, "init", true);
+        }
+        // A factory or variable can hide a Field(init=False). Literal defaults
+        // cannot be Field objects; other unreadable values remain explicit open.
+        if !is_literal(selection, rows, mount.blob_id(), expression)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(true))
+}
+
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn field_initializers(
+    selection: &SelectedResolutionMountInventory<'_>,
+    blob: i64,
+    key: u32,
+) -> Result<Vec<u32>> {
+    let conn = selection.connection();
     let initializers = conn.prepare_cached(
         "SELECT slot.site FROM resolution_semantic_sites field
          JOIN resolution_binding_events event ON event.blob_id=field.blob_id AND event.authored=field.source_site
          JOIN python_member_type_slots slot ON slot.blob_id=event.blob_id AND slot.slot=event.value_slot
          WHERE field.blob_id=?1 AND field.semantic_key=?2 AND field.semantic_role='definition'",
-    )?.query_map(params![mount.blob_id(),key], |row| row.get::<_,u32>(0))?
+    )?.query_map(params![blob,key], |row| row.get::<_,u32>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for expression in initializers {
-        let (identity, _) = expression_import_identity(
-            selection,
-            environment,
-            mount.blob_id(),
-            mount.persisted_relative_path(),
-            expression,
-            rows,
-            cancellation,
-            Some(owner),
-            mutations,
-        )?;
-        if identity
-            .as_ref()
-            .is_some_and(|(module, name)| module == "dataclasses" && name == "field")
-        {
-            return dataclass_init_option(selection, mount.blob_id(), expression);
-        }
-        // A factory or variable can hide a Field(init=False). Literal defaults
-        // cannot be Field objects; other unreadable values remain explicit open.
-        use brokk_bifrost_core::analyzer::structural::{
-            code::VocabularyCode, kinds::NormalizedKind,
-        };
-        let Some(kinds) =
-            super::python_binding_rows::with_admitted_python_source(conn, mount.blob_id(), || {
-                let kinds = conn
-                    .prepare_cached(
-                        "SELECT node.value->>'$[0]' FROM python_member_sites site
-             JOIN source_structural_facts facts ON facts.blob_id=site.blob_id
-             CROSS JOIN json_each(facts.nodes) node
-             WHERE site.blob_id=?1 AND site.site=?2
-               AND node.value->>'$[3]'=site.start_byte AND node.value->>'$[4]'=site.end_byte",
-                    )?
-                    .query_map(params![mount.blob_id(), expression], |row| {
-                        row.get::<_, u8>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(Some(kinds))
-            })?
-        else {
-            return Ok(None);
-        };
-        if !kinds
-            .into_iter()
-            .filter_map(NormalizedKind::from_code)
-            .any(|kind| {
-                matches!(
-                    kind,
-                    NormalizedKind::StringLiteral
-                        | NormalizedKind::NumericLiteral
-                        | NormalizedKind::BooleanLiteral
-                        | NormalizedKind::NullLiteral
-                        | NormalizedKind::CollectionLiteral
-                        | NormalizedKind::TupleLiteral
-                        | NormalizedKind::ListLiteral
-                )
+    Ok(initializers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_dataclasses_field(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    mount: &super::resolution_selection::SelectedResolutionMountRecord,
+    owner: SemanticId,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+    expression: u32,
+) -> Result<bool> {
+    let (identity, _) = expression_import_identity(
+        selection,
+        environment,
+        mount.blob_id(),
+        mount.persisted_relative_path(),
+        expression,
+        rows,
+        cancellation,
+        Some(owner),
+        mutations,
+    )?;
+    Ok(identity
+        .as_ref()
+        .is_some_and(|(module, name)| module == "dataclasses" && name == "field"))
+}
+
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn is_literal(
+    selection: &SelectedResolutionMountInventory<'_>,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    blob: i64,
+    expression: u32,
+) -> Result<bool> {
+    // Callers supply the binding rows loaded for the same owner mount as the site.
+    let conn = selection.connection();
+    let span = super::python_binding_rows::with_admitted_python_source(conn, blob, || {
+        Ok(conn
+            .prepare_cached(
+                "SELECT start_byte, end_byte FROM python_member_sites
+                 WHERE blob_id=?1 AND site=?2",
+            )?
+            .query_row(params![blob, expression], |row| {
+                Ok((row.get(0)?, row.get(1)?))
             })
-        {
-            return Ok(None);
+            .optional()?)
+    })?;
+    Ok(span.is_some_and(|(start, end)| rows.is_literal_span(start, end)))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: reviewed freeze addition for #23278 field default reader"
+)]
+fn has_literal_default(
+    selection: &SelectedResolutionMountInventory<'_>,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    blob: i64,
+    expression: u32,
+) -> Result<bool> {
+    let conn = selection.connection();
+    let mut statement = conn.prepare_cached(
+        "SELECT argument.kind, label.label, slot.site
+         FROM python_member_call_arguments argument
+         LEFT JOIN python_member_type_slots slot ON slot.blob_id=argument.blob_id
+           AND slot.slot=argument.value
+         LEFT JOIN resolution_call_arguments label ON label.blob_id=argument.blob_id
+           AND label.call_site=argument.call AND label.ordinal=argument.ordinal
+         WHERE argument.blob_id=?1 AND argument.call=?2 ORDER BY argument.ordinal",
+    )?;
+    let mut args = statement.query(params![blob, expression])?;
+    let mut default = None;
+    while let Some(arg) = args.next()? {
+        let (1, Some(name), Some(site)) = (
+            arg.get::<_, i64>(0)?,
+            arg.get::<_, Option<String>>(1)?,
+            arg.get::<_, Option<u32>>(2)?,
+        ) else {
+            return Ok(false);
+        };
+        if name == "default" && default.replace(site).is_some() {
+            return Ok(false);
         }
     }
-    Ok(Some(true))
+    match default {
+        Some(site) => is_literal(selection, rows, blob, site),
+        None => Ok(false),
+    }
+}
+
+/// Whether dataclass processing may leave a class-body binding unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataclassFieldSurvival {
+    /// Dataclass processing may delete the class entry. CPython deletes an
+    /// annotated name whose class value is a `Field` without a default, so
+    /// only a literal value or `field(default=<literal>)` keeps the entry.
+    /// The name is not required to have an authored annotation: an explicit
+    /// `__annotations__ = {...}` or a `__set_name__` hook can add it at runtime.
+    pub(crate) class_may_remove: bool,
+    /// An instance may have no value for the name. The instance dictionary
+    /// is filled only by the generated `__init__`, which an option, a body
+    /// `__init__`, `InitVar`, `ClassVar` or a later replacement can suppress;
+    /// these are not proven here. Neither a deleted class entry nor, under
+    /// an admitted decorator's `slots`, the member descriptor that replaces a
+    /// literal default is a fallback. An in-place call keeps a surviving
+    /// literal on the original class, even with `slots=True`, which builds
+    /// a separate class.
+    pub(crate) instance_may_be_absent: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dataclass_field_survival(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    mount: &super::resolution_selection::SelectedResolutionMountRecord,
+    owner: SemanticId,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+    field: SemanticId,
+) -> Result<DataclassFieldSurvival> {
+    let in_place =
+        mutations.class_entry_may_be_replaced(&[owner], "__dataclass_fields__", false)?;
+    let (owner_blob, decorators) = admitted_dataclass_expressions(
+        selection,
+        environment,
+        owner,
+        rows,
+        cancellation,
+        mutations,
+    )?
+    .unwrap_or_default();
+    if !in_place && decorators.is_empty() {
+        return Ok(DataclassFieldSurvival {
+            class_may_remove: false,
+            instance_may_be_absent: false,
+        });
+    }
+    let class_may_remove = class_entry_may_be_removed(
+        selection,
+        environment,
+        mount,
+        owner,
+        rows,
+        cancellation,
+        mutations,
+        field,
+    )?;
+    let mut instance_may_be_absent = class_may_remove;
+    for expression in decorators {
+        if instance_may_be_absent {
+            break;
+        }
+        instance_may_be_absent =
+            dataclass_bool_option(selection, owner_blob, expression, "slots", false)?
+                != Some(false);
+    }
+    Ok(DataclassFieldSurvival {
+        class_may_remove,
+        instance_may_be_absent,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn class_entry_may_be_removed(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    mount: &super::resolution_selection::SelectedResolutionMountRecord,
+    owner: SemanticId,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+    field: SemanticId,
+) -> Result<bool> {
+    let Some(key) = field.local_key() else {
+        return Ok(true);
+    };
+    let blob = mount.blob_id();
+    let initializers = field_initializers(selection, blob, key)?;
+    let [expression] = initializers.as_slice() else {
+        return Ok(true);
+    };
+    if is_literal(selection, rows, blob, *expression)? {
+        return Ok(false);
+    }
+    Ok(!(is_dataclasses_field(
+        selection,
+        environment,
+        mount,
+        owner,
+        rows,
+        cancellation,
+        mutations,
+        *expression,
+    )? && has_literal_default(selection, rows, blob, *expression)?))
 }
 
 #[cfg(test)]

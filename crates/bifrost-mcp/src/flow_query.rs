@@ -151,8 +151,11 @@ pub enum FlowQueryError {
         total: usize,
     },
     ResolutionNotPrepared {
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
         missing_count: usize,
     },
+    ResolutionCancelled,
+    SemanticIrCancelled,
 }
 
 impl From<SiteAdmissionRefusal> for FlowQueryError {
@@ -1017,12 +1020,16 @@ fn run_flow_query_inner(
                 total,
             }) => return Err(FlowQueryError::ResolutionStillPreparing { completed, total }),
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                cause,
                 missing_count,
-            }) => return Err(FlowQueryError::ResolutionNotPrepared { missing_count }),
+            }) => {
+                return Err(FlowQueryError::ResolutionNotPrepared {
+                    cause,
+                    missing_count,
+                });
+            }
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => {
-                return Err(FlowQueryError::Internal(
-                    "resolution preparation was cancelled".to_owned(),
-                ));
+                return Err(FlowQueryError::ResolutionCancelled);
             }
             Err(error) => {
                 return Err(FlowQueryError::Internal(format!(
@@ -1048,9 +1055,7 @@ fn run_flow_query_inner(
                 return Err(FlowQueryError::SemanticIrNotPrepared { missing_count });
             }
             Ok(brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Cancelled) => {
-                return Err(FlowQueryError::Internal(
-                    "semantic IR preparation was cancelled".to_owned(),
-                ));
+                return Err(FlowQueryError::SemanticIrCancelled);
             }
             Err(error) => {
                 return Err(FlowQueryError::Internal(format!(

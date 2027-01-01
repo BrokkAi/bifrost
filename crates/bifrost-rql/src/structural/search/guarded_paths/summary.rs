@@ -1101,6 +1101,7 @@ fn summarize_inner(
             }
         }
         let sem = analysis.sem;
+        let mut rejected_fallthrough = false;
         let mut events = Vec::with_capacity(analysis.events.len());
         let mut classification: Vec<_> = selection_incomplete
             .iter()
@@ -1275,6 +1276,7 @@ fn summarize_inner(
                         )
                     })
                 {
+                    rejected_fallthrough = true;
                     report.partial(brokk_bifrost_core::bounded_prose!("exit payloads: a path to the body end of {} has a proven non-unit return type; an unmodeled divergence may be present", entry.name));
                     account.release_using(&mut semantic, path_bytes);
                     parts.clear();
@@ -1321,6 +1323,15 @@ fn summarize_inner(
                 .collect(),
             None => Vec::new(),
         };
+        // Empty parts alone cannot distinguish a rejected route from an
+        // unreachable body end. Keep the gap on the entire return set.
+        if rejected_fallthrough && needs.port == Some(ValueTransferPort::Return) {
+            procedure_open.push(ProcedureOpen {
+                kind: GuardedPathOpenKind::SemanticGap,
+                detail: "a path to a non-unit body end may reflect unmodeled divergence".to_owned(),
+                range: None,
+            });
+        }
         // The formals and the gaps outlive the procedure with its summary, so
         // they are charged like the events; a refusal is a reported budget stop.
         let input_bytes = inputs.capacity() * std::mem::size_of::<super::payload::InputPort>()

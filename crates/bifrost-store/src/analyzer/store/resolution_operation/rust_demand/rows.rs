@@ -1922,13 +1922,34 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             };
             let mut first_boundary = None;
             let mut same_enabled_crate = !self.source.rust_lexically_shadowable;
+            // A disabled prelude supplies nothing, so a shadowable name it
+            // would have supplied may be a binder the lexical walk withheld,
+            // such as `fn f(None: i32) -> i32 { None }` under
+            // `#![no_implicit_prelude]`. That is unknown, not a proved absence.
+            let mut disabled_shadowable = false;
             for module in &self.prelude_modules {
                 if self
                     .prelude_hidden_placements
                     .iter()
                     .any(|(summary, path)| (*summary, path) == (module.crate_summary, &module.path))
-                    || implicit_prelude(self.rows.ready, module)? != RustImplicitPrelude::Enabled
                 {
+                    same_enabled_crate = false;
+                    continue;
+                }
+                let state = implicit_prelude(self.rows.ready, module)?;
+                if state != RustImplicitPrelude::Enabled {
+                    if state == RustImplicitPrelude::Disabled
+                        && self.source.rust_lexically_shadowable
+                        && sql::prelude_boundary(
+                            conn,
+                            &self.rows.ready.context_identities,
+                            module.crate_summary,
+                            demand,
+                        )?
+                        .is_some()
+                    {
+                        disabled_shadowable = true;
+                    }
                     same_enabled_crate = false;
                     continue;
                 }
@@ -1948,6 +1969,18 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                 } else {
                     first_boundary = Some((boundary, krate));
                 }
+            }
+            if disabled_shadowable
+                && matches!(pending_completion, ResolutionCompletion::Complete)
+                && self
+                    .resolved
+                    .as_ref()
+                    .is_none_or(|resolved| resolved.targets.is_empty())
+            {
+                pending_completion =
+                    pending_completion.combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(self.source.token),
+                    ]));
             }
             if let Some((boundary, krate)) = first_boundary {
                 associations.push(

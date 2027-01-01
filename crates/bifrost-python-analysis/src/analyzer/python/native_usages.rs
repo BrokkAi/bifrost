@@ -161,6 +161,7 @@ impl GraphUsageAnalyzer for PythonNativeUsageStrategy {
         analyzer: &dyn IAnalyzer,
         overloads: &[CodeUnit],
         _candidate_files: &HashSet<ProjectFile>,
+        _include_tests: bool,
         cancellation: &CancellationToken,
     ) -> Option<Box<dyn PreparedUsageQuery>> {
         self.prepare_target_usage_query(analyzer, overloads, cancellation)
@@ -1003,7 +1004,7 @@ m.alias()
         let prepared = {
             let _profile = sql_profile::request_scope("python_reverse_prepare_once");
             PythonNativeUsageStrategy
-                .prepare_usage_query(python, &targets, &HashSet::default(), &cancellation)
+                .prepare_usage_query(python, &targets, &HashSet::default(), true, &cancellation)
                 .unwrap()
         };
         let files = prepared.candidate_files().clone();

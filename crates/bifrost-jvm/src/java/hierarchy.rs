@@ -21,7 +21,7 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 
 use crate::java::graph_support::{
-    JavaSource, JavaTypeTier, java_on_demand_type_accessible, resolve_java_lexical_type_name,
+    JavaSource, JavaTypeName, JavaTypeTier, java_on_demand_type_accessible, resolve_java_supertype,
     resolve_java_type_tiers,
 };
 use crate::java::imports::non_static_import_path;
@@ -400,10 +400,7 @@ pub fn java_direct_ancestors(
     source
         .raw_supertypes_of(code_unit)
         .iter()
-        .filter_map(|raw_name| {
-            resolve_java_lexical_type_name(source, code_unit, raw_name)
-                .or_else(|| source.resolve_imported_type_name(token, code_unit.source(), raw_name))
-        })
+        .filter_map(|raw_name| resolve_java_supertype(source, token, code_unit, raw_name))
         .collect()
 }
 
@@ -421,6 +418,7 @@ pub fn java_direct_ancestors(
 pub fn build_java_direct_descendant_index<F, H>(
     source: &dyn CodeUnitIndex,
     candidates: Vec<F>,
+    overrides: impl Fn(&CodeUnit, &[String]) -> Vec<(usize, Option<CodeUnit>)>,
     hydrate: H,
     scope: &DescendantIndexScope<'_>,
 ) -> Option<DirectDescendantIndex>
@@ -478,6 +476,7 @@ where
     }
 
     let mut edges = Vec::new();
+    let mut blocked = Vec::new();
     let mut scoped_open_candidates = Vec::new();
     for batch_start in (0..candidates.len()).step_by(HIERARCHY_FACT_BATCH_SIZE) {
         if scope.cancellation().is_cancelled() {
@@ -493,7 +492,20 @@ where
             let candidate = facts.declaration();
             let descendant = u32::try_from(candidate_index)
                 .expect("Java hierarchy declarations must fit in a u32");
-            for raw in facts.raw_supertypes().iter() {
+            let local = overrides(candidate, facts.raw_supertypes());
+            for (ordinal, raw) in facts.raw_supertypes().iter().enumerate() {
+                if let Some((_, target)) = local.iter().find(|(i, _)| *i == ordinal) {
+                    match target {
+                        Some(unit) => match index_by_node.get(unit) {
+                            Some(&ancestor) => edges.push((ancestor, descendant)),
+                            // A proven target outside the index keeps the gap
+                            // under that exact ancestor.
+                            None => scoped_open_candidates.push((unit.clone(), candidate.clone())),
+                        },
+                        None => blocked.push((candidate_index, raw.clone())),
+                    }
+                    continue;
+                }
                 let resolved = resolve_hierarchy_type_with(
                     raw,
                     candidate,
@@ -551,6 +563,35 @@ where
         }
     }
 
+    // A blocked simple spelling can only name a type with that simple name
+    // (JLS 6.5.5.1, 8.5), so its candidate stays open under exactly those
+    // declarations and every other answer stays complete.
+    if !blocked.is_empty() {
+        let mut by_identifier: HashMap<&str, Vec<usize>> = HashMap::default();
+        for (index, facts) in candidates.iter().enumerate() {
+            by_identifier
+                .entry(facts.declaration().identifier())
+                .or_default()
+                .push(index);
+        }
+        for (candidate_index, raw) in blocked {
+            if scope.cancellation().is_cancelled() {
+                return None;
+            }
+            let name = JavaTypeName::from_normalized_spelling(&raw);
+            let terminal = name.as_ref().map_or(raw.trim(), |name| {
+                name.rest().last().map_or(name.first(), String::as_str)
+            });
+            let candidate = candidates[candidate_index].declaration();
+            for &index in by_identifier.get(terminal).into_iter().flatten() {
+                if index != candidate_index {
+                    scoped_open_candidates
+                        .push((candidates[index].declaration().clone(), candidate.clone()));
+                }
+            }
+        }
+    }
+
     let nodes = candidates
         .into_iter()
         .map(|facts| facts.declaration().clone())
@@ -573,6 +614,8 @@ where
 pub struct JavaExternalRootHierarchyIndex<F> {
     candidates: Vec<F>,
     types_by_fq_name: HashMap<String, JavaHierarchyTypeBucket>,
+    // Sorted by (candidate, raw ordinal). None blocks all lower tiers.
+    local_headers: Vec<(usize, usize, Option<usize>)>,
     retention_charge: brokk_bifrost_core::retention_budget::LazyRetentionCharge,
 }
 
@@ -618,6 +661,11 @@ impl<F> JavaExternalRootHierarchyIndex<F> {
                 .fold(0usize, usize::saturating_add),
         );
         allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
+            .saturating_add(allocation_size(
+                self.local_headers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, usize, Option<usize>)>()),
+            ))
             .saturating_add(candidates_bytes)
             .saturating_add(map_table)
             .saturating_add(map_entries)
@@ -643,6 +691,7 @@ impl<F: JavaHierarchyFact> JavaExternalRootHierarchyIndex<F> {
     /// because a missing supertype edge would silently shrink a family.
     pub fn prepare<H>(
         mut candidates: Vec<F>,
+        overrides: impl Fn(&CodeUnit, &[String]) -> Vec<(usize, Option<CodeUnit>)>,
         hydrate: H,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Self, JavaExternalRootHierarchyStatus>
@@ -697,7 +746,25 @@ impl<F: JavaHierarchyFact> JavaExternalRootHierarchyIndex<F> {
                 *slot = facts;
             }
         }
+        let mut local_headers = Vec::new();
+        for (index, facts) in candidates.iter().enumerate() {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(JavaExternalRootHierarchyStatus::Cancelled);
+            }
+            for (ordinal, target) in overrides(facts.declaration(), facts.raw_supertypes()) {
+                let admitted = target.and_then(|unit| {
+                    types_by_fq_name
+                        .get(&unit.fq_name())?
+                        .declarations
+                        .iter()
+                        .copied()
+                        .find(|&i| candidates[i].declaration() == &unit)
+                });
+                local_headers.push((index, ordinal, admitted));
+            }
+        }
         Ok(Self {
+            local_headers,
             candidates,
             types_by_fq_name,
             retention_charge: Default::default(),
@@ -789,7 +856,25 @@ impl<F: JavaHierarchyFact> JavaExternalRootHierarchyIndex<F> {
                 );
             }
             let descendant = facts.declaration();
-            for raw in facts.raw_supertypes() {
+            for (ordinal, raw) in facts.raw_supertypes().iter().enumerate() {
+                if let Ok(i) = self
+                    .local_headers
+                    .binary_search_by_key(&(descendant_index, ordinal), |(candidate, raw, _)| {
+                        (*candidate, *raw)
+                    })
+                {
+                    if let Some(ancestor) = self.local_headers[i].2 {
+                        workspace_edges[ancestor].push(descendant_index);
+                    } else {
+                        unmatched_supertypes.push((descendant.clone(), raw.clone()));
+                        incomplete.get_or_insert(JavaExternalRootHierarchyStatus::Incomplete(
+                            JavaExternalRootHierarchyIncompleteReason::UnresolvedSupertype(
+                                raw.clone(),
+                            ),
+                        ));
+                    }
+                    continue;
+                }
                 let resolved = resolve_external_root_hierarchy_type(
                     raw,
                     descendant,

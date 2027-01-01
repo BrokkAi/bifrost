@@ -135,3 +135,5 @@
 # #22914: an external route keeps the written path after an import that a
 # workspace module re-exports, and never follows a module that a block import shadows.
 22914-rust-reexported-module-suffix
+# #23026: read Rust call receivers through expression attributes.
+23026-rust-expression-attribute-receivers

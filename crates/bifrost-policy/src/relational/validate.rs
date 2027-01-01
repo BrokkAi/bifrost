@@ -455,12 +455,16 @@ pub fn validate_plan_ir(plan: &RelationalPlanIr) -> Result<(), RelationalAsserti
                 name: assertion.group.as_str().to_string(),
             });
         };
-        if !matches!(relation.op, IrRelationOp::Group { .. }) {
+        let IrRelationOp::Group { aggregates, .. } = &relation.op else {
             return Err(RelationalAssertionPlanError::UnknownGroup {
                 name: assertion.group.as_str().to_string(),
             });
-        }
-        if relation.schema.index_of(&assertion.column).is_none() {
+        };
+        if relation.schema.index_of(&assertion.column).is_none()
+            || !aggregates
+                .iter()
+                .any(|aggregate| aggregate.output == assertion.column)
+        {
             return Err(RelationalAssertionPlanError::UnknownAggregate {
                 group: assertion.group.as_str().to_string(),
                 name: assertion.aggregate.as_str().to_string(),

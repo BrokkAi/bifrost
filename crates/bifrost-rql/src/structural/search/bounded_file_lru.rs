@@ -82,6 +82,22 @@ impl<K, V> BoundedFileLru<K, V> {
         Some(&self.entries.last().expect("promoted entry").1)
     }
 
+    /// The value for `key`, promoted, added empty when the window lacks it.
+    pub(super) fn get_or_insert_default(&mut self, key: &K) -> &mut V
+    where
+        K: Clone + Eq,
+        V: Default,
+    {
+        if self.get(key).is_none() {
+            self.insert(key.clone(), V::default());
+        }
+        &mut self
+            .entries
+            .last_mut()
+            .expect("the key was just promoted")
+            .1
+    }
+
     /// Update an existing key in place (no eviction) or push it as most-recently
     /// used. When that grows the window past its capacity, return the evicted
     /// least-recently used entry.

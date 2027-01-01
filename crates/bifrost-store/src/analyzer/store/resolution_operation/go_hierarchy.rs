@@ -38,7 +38,13 @@ impl From<rusqlite::Error> for GoHierarchyExit {
 
 type GoHierarchyWalkResult<T> = std::result::Result<T, GoHierarchyExit>;
 
+const GO_LOCAL_ALIAS_GAP: &str = "local type alias coverage is incomplete";
+
+type GoMountFlags = std::cell::RefCell<std::collections::HashMap<u32, bool>>;
+
 struct GoHierarchyWalk<'a> {
+    has_local_alias: GoMountFlags,
+    has_non_file_type: GoMountFlags,
     cancellation: &'a CancellationToken,
     session: &'a ResolutionSession,
     complete_mount_alias_heads:
@@ -63,6 +69,8 @@ impl<'a> GoHierarchyWalk<'a> {
         Self {
             cancellation,
             session,
+            has_local_alias: GoMountFlags::default(),
+            has_non_file_type: GoMountFlags::default(),
             complete_mount_alias_heads: std::cell::RefCell::new(std::collections::HashMap::new()),
             complete_underlying_by_spelling: std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -115,6 +123,12 @@ impl GoHierarchyWalk<'_> {
         }
         self.check()
     }
+}
+
+/// No caller mount is supplied, so an ignored role would admit every
+/// unrelated ignored file in the context (#23564).
+fn go_hierarchy_excluded_caller(role: &str) -> Option<&'static str> {
+    (role == "ignored").then_some("Go hierarchy caller is excluded by the selected build")
 }
 
 fn go_token_stopped(cancellation: &CancellationToken) -> bool {
@@ -1463,6 +1477,11 @@ impl SelectedResolutionOperation<'_, '_> {
         let walk = GoHierarchyWalk::new(cancellation, session);
         let outcome = (|| -> GoHierarchyWalkResult<()> {
             walk.check()?;
+            if let Some(reason) = go_hierarchy_excluded_caller(source_role) {
+                answer.implements.open_reasons.push(reason);
+                answer.implemented_by.open_reasons.push(reason);
+                return Ok(());
+            }
             let coverage_key = GoHierarchyCoverageReadKey {
                 context_id,
                 selection_fingerprint: self.ready.inventory.fingerprint(),
@@ -1470,7 +1489,7 @@ impl SelectedResolutionOperation<'_, '_> {
             answer.implements.read_keys.coverage = Some(coverage_key);
             answer.implemented_by.read_keys.coverage = Some(coverage_key);
             if let Some(reason) = self
-                .go_hierarchy_selection_coverage(context_id, source_role)?
+                .go_walk_selection_coverage(context_id, source_role, &walk)?
                 .incomplete_reason()
             {
                 answer.implements.open_reasons.push(reason);
@@ -1844,7 +1863,19 @@ impl SelectedResolutionOperation<'_, '_> {
                 .retain(|candidate| *candidate != method);
             Ok(())
         })();
-        match outcome {
+        answer
+            .implements
+            .methods
+            .retain(|candidate| *candidate != method);
+        answer.implements.methods.sort_unstable();
+        answer.implements.methods.dedup();
+        answer
+            .implemented_by
+            .methods
+            .retain(|candidate| *candidate != method);
+        answer.implemented_by.methods.sort_unstable();
+        answer.implemented_by.methods.dedup();
+        match outcome.and_then(|()| walk.check()) {
             Ok(()) => {}
             Err(GoHierarchyExit::Store(error)) => return Err(error),
             Err(GoHierarchyExit::Stopped(cause)) => {
@@ -1864,18 +1895,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 }
             }
         }
-        answer
-            .implements
-            .methods
-            .retain(|candidate| *candidate != method);
-        answer.implements.methods.sort_unstable();
-        answer.implements.methods.dedup();
-        answer
-            .implemented_by
-            .methods
-            .retain(|candidate| *candidate != method);
-        answer.implemented_by.methods.sort_unstable();
-        answer.implemented_by.methods.dedup();
         Ok(answer)
     }
 }
@@ -2465,7 +2484,7 @@ impl SelectedResolutionOperation<'_, '_> {
             !receiver_forms.is_empty() && receiver_forms.iter().all(|&form| form <= 1),
             "Go receiver forms are a nonempty subset of {{0, 1}}: {receiver_forms:?}"
         );
-        self.go_record_hierarchy_selection_coverage(context_id, source_role, answer)?;
+        self.go_record_hierarchy_selection_coverage(context_id, source_role, answer, walk)?;
         let mut confirmed_edges: Option<std::collections::HashSet<SemanticId>> = None;
         let outcome = self.go_walk_embedding_candidates(
             context_id,
@@ -3370,7 +3389,12 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut kinds = std::collections::HashMap::new();
         let mut result = || -> GoHierarchyWalkResult<()> {
             let walk = GoHierarchyWalk::new(cancellation, session);
-            self.go_record_hierarchy_selection_coverage(context_id, source_role, &mut answer)?;
+            self.go_record_hierarchy_selection_coverage(
+                context_id,
+                source_role,
+                &mut answer,
+                &walk,
+            )?;
             self.go_walk_embedding_candidates(
                 context_id,
                 source_role,
@@ -3545,7 +3569,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut edges_out = std::collections::VecDeque::new();
         let outcome = (|| -> GoHierarchyWalkResult<()> {
             walk.check()?;
-            self.go_record_hierarchy_selection_coverage(context_id, source_role, answer)?;
+            self.go_record_hierarchy_selection_coverage(context_id, source_role, answer, walk)?;
             let names = self.go_confirmed_alias_spellings(
                 context_id,
                 source_role,
@@ -3581,6 +3605,7 @@ impl SelectedResolutionOperation<'_, '_> {
         context_id: i64,
         source_role: &str,
         answer: &mut GoDirectSubtypeAnswer,
+        walk: &GoHierarchyWalk<'_>,
     ) -> GoHierarchyWalkResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         embedding_discovery_probe::coverage();
@@ -3589,12 +3614,26 @@ impl SelectedResolutionOperation<'_, '_> {
             selection_fingerprint: self.ready.inventory.fingerprint(),
         });
         if let Some(reason) = self
-            .go_hierarchy_selection_coverage(context_id, source_role)?
+            .go_walk_selection_coverage(context_id, source_role, walk)?
             .incomplete_reason()
         {
             answer.open_reasons.push(reason);
         }
         Ok(())
+    }
+    fn go_walk_selection_coverage(
+        &self,
+        context_id: i64,
+        source_role: &str,
+        walk: &GoHierarchyWalk<'_>,
+    ) -> GoHierarchyWalkResult<super::go_context::GoHierarchySelectionCoverage> {
+        self.go_selection_coverage(context_id, source_role, walk.cancellation)
+            .map_err(|error| match error {
+                super::go_world::GoReadError::Cancelled => {
+                    GoHierarchyExit::Stopped(walk.stop_cause())
+                }
+                super::go_world::GoReadError::Store(error) => GoHierarchyExit::Store(error),
+            })
     }
 
     fn go_inverse_alias_head(
@@ -3709,6 +3748,30 @@ impl SelectedResolutionOperation<'_, '_> {
         }
     }
 
+    fn go_mount_flag<
+        Q: crate::analyzer::store::selected_read::SelectionQuery<Params = u32, Answer = bool>,
+    >(
+        &self,
+        mount: u32,
+        walk: &GoHierarchyWalk<'_>,
+        flags: &GoMountFlags,
+    ) -> GoHierarchyWalkResult<bool> {
+        if let Some(flag) = flags.borrow().get(&mount) {
+            return Ok(*flag);
+        }
+        let flag = self
+            .ready
+            .go_selection::<Q>(&mount, walk.cancellation)
+            .map_err(|error| match error {
+                super::go_world::GoReadError::Cancelled => {
+                    GoHierarchyExit::Stopped(walk.stop_cause())
+                }
+                super::go_world::GoReadError::Store(error) => GoHierarchyExit::Store(error),
+            })?;
+        flags.borrow_mut().insert(mount, flag);
+        Ok(flag)
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn go_confirmed_alias_spellings(
         &self,
@@ -3720,9 +3783,16 @@ impl SelectedResolutionOperation<'_, '_> {
         deliveries: &mut GoAnswerSpellingDeliveries,
     ) -> GoHierarchyWalkResult<Vec<String>> {
         use crate::analyzer::store::selected_read::queries::go::{
-            GoBlobAliasesKey, GoBlobAliasesPage,
+            GoBlobAliasesKey, GoBlobAliasesPage, GoHasLocalAlias,
         };
-        let Some(name) = self.go_point_type_name(target, walk.cancellation)? else {
+        let name = match self.go_point_type_name(target, walk.cancellation) {
+            Ok(name) => name,
+            Err(error) if error.is_cancelled() => {
+                return Err(GoHierarchyExit::Stopped(walk.stop_cause()));
+            }
+            Err(error) => return Err(GoHierarchyExit::Store(error)),
+        };
+        let Some(name) = name else {
             walk.check()?;
             answer
                 .open_reasons
@@ -3933,12 +4003,19 @@ impl SelectedResolutionOperation<'_, '_> {
                         .insert(mount, std::rc::Rc::clone(&heads));
                     heads
                 };
+                // Go marks function-local aliases as block_local_item but omits
+                // them from source_go_aliases. A package alias with the same
+                // target can satisfy the mount nomination and mask them (#22564).
+                if self.go_mount_flag::<GoHasLocalAlias>(mount, walk, &walk.has_local_alias)?
+                    && seen_open_reasons.insert(GO_LOCAL_ALIAS_GAP)
+                {
+                    answer.open_reasons.push(GO_LOCAL_ALIAS_GAP);
+                    entry.open_reasons.push(GO_LOCAL_ALIAS_GAP);
+                }
                 if !heads.by_spelling.contains_key(&sought)
                     && !heads.deep_spellings.contains(&sought)
                     && heads.unknown_open_reason.is_none()
                 {
-                    // The nomination reads lowered aliases. Source alias rows
-                    // omit an alias declared inside a function (#22564).
                     let reason = "alias nominee has no selected alias declaration";
                     answer.open_reasons.push(reason);
                     if seen_open_reasons.insert(reason) {
@@ -4201,6 +4278,27 @@ impl SelectedResolutionOperation<'_, '_> {
                     answer
                         .open_reasons
                         .push("embedded nominee has no selected owner declaration");
+                } else if !answer.open_reasons.contains(&GO_LOCAL_ALIAS_GAP) {
+                    // A literal alias has no named alias target. Its embedding
+                    // may nominate an anonymous struct or share a name with
+                    // another owner. Only a type in the same local scope can
+                    // use that alias, so check for non-file types before
+                    // searching all declarations in the selected blob.
+                    use crate::analyzer::store::selected_read::queries::go::{
+                        GoHasLocalAlias, GoHasNonFileType,
+                    };
+                    let mount = candidate.mount.get();
+                    if self.go_mount_flag::<GoHasNonFileType>(
+                        mount,
+                        walk,
+                        &walk.has_non_file_type,
+                    )? && self.go_mount_flag::<GoHasLocalAlias>(
+                        mount,
+                        walk,
+                        &walk.has_local_alias,
+                    )? {
+                        answer.open_reasons.push(GO_LOCAL_ALIAS_GAP);
+                    }
                 }
             }
             walk.check()
@@ -4233,6 +4331,10 @@ impl SelectedResolutionOperation<'_, '_> {
         let walk = GoHierarchyWalk::new(cancellation, session);
         let outcome = (|| -> GoHierarchyWalkResult<()> {
             walk.check()?;
+            if let Some(reason) = go_hierarchy_excluded_caller(source_role) {
+                answer.open_reasons.push(reason);
+                return Ok(());
+            }
             self.go_embedding_subtypes_walk(context_id, source_role, target, &walk, &mut answer)?;
             walk.check()?;
             let typed = self.ready.typed_source();
@@ -4408,7 +4510,19 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             Ok(())
         })();
-        match outcome {
+        // Direct subtypes are strict, even when an embedding points back to its target.
+        answer.edges.retain(|candidate| *candidate != target);
+        answer.ambiguous.retain(|candidate| *candidate != target);
+        answer.open.retain(|candidate| *candidate != target);
+        answer.edges.sort_unstable();
+        answer.edges.dedup();
+        answer.ambiguous.sort_unstable();
+        answer.ambiguous.dedup();
+        answer.open.sort_unstable();
+        answer.open.dedup();
+        #[cfg(test)]
+        super::go_world::cancel_at("hierarchy");
+        match outcome.and_then(|()| walk.check()) {
             Ok(()) => {}
             Err(GoHierarchyExit::Store(error)) => return Err(error),
             Err(GoHierarchyExit::Stopped(cause)) => {
@@ -4420,16 +4534,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 });
             }
         }
-        // Direct subtypes are strict, even when an embedding points back to its target.
-        answer.edges.retain(|candidate| *candidate != target);
-        answer.ambiguous.retain(|candidate| *candidate != target);
-        answer.open.retain(|candidate| *candidate != target);
-        answer.edges.sort_unstable();
-        answer.edges.dedup();
-        answer.ambiguous.sort_unstable();
-        answer.ambiguous.dedup();
-        answer.open.sort_unstable();
-        answer.open.dedup();
         Ok(answer)
     }
 
@@ -4770,6 +4874,11 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut phase = "forward empty interface scan was stopped";
         let outcome = (|| -> GoHierarchyWalkResult<()> {
             walk.check()?;
+            if let Some(reason) = go_hierarchy_excluded_caller(source_role) {
+                scan.complete = false;
+                scan.open_reasons.push(reason);
+                return Ok(());
+            }
             if let Some(reason) =
                 self.go_forward_package_census_effective(context_id, source_role, None, &walk)?
             {
@@ -4889,6 +4998,13 @@ impl SelectedResolutionOperation<'_, '_> {
                     walk.check()?;
                 }
             }
+            #[cfg(test)]
+            super::go_world::CANCEL_AFTER_ALIAS_SCAN.with(|slot| {
+                if let Some(token) = slot.borrow_mut().take() {
+                    token.cancel();
+                }
+            });
+            walk.check()?;
             Ok(())
         })();
         match outcome {
@@ -4940,7 +5056,10 @@ impl SelectedResolutionOperation<'_, '_> {
         walk: &GoHierarchyWalk<'_>,
     ) -> GoHierarchyWalkResult<Option<&'static str>> {
         walk.step()?;
-        if self.go_hierarchy_selection_coverage(context_id, source_role)?
+        if let Some(reason) = go_hierarchy_excluded_caller(source_role) {
+            return Ok(Some(reason));
+        }
+        if self.go_walk_selection_coverage(context_id, source_role, walk)?
             != super::go_context::GoHierarchySelectionCoverage::Workspace
         {
             return Ok(Some("forward census scope is incomplete"));
@@ -5115,6 +5234,11 @@ impl SelectedResolutionOperation<'_, '_> {
                 return Err(GoHierarchyExit::Stopped(cause));
             }
             walk.check()?;
+            if let Some(reason) = go_hierarchy_excluded_caller(source_role) {
+                answer.open_reasons.push(reason);
+                forward_open_reasons.push(reason);
+                return Ok(());
+            }
             self.go_direct_embeddings_walk(
                 context_id,
                 source_role,
@@ -5743,7 +5867,7 @@ impl SelectedResolutionOperation<'_, '_> {
         definition: SemanticId,
         cancellation: &CancellationToken,
     ) -> Result<GoTypeSupport> {
-        if go_token_stopped(cancellation) {
+        if go_token_stopped(cancellation) || go_hierarchy_excluded_caller(source_role).is_some() {
             return Ok(GoTypeSupport::Open);
         }
         let (Some(ordinal), Some(key)) = (definition.ordinal(), definition.local_key()) else {

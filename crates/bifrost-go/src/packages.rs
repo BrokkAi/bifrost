@@ -68,9 +68,16 @@ pub struct GoWorkspacePathIndex {
         )],
     >,
     has_bounded_listing_omissions: bool,
-    /// Whether the bounded omission carries a resolver, so a per-import or
-    /// per-directory proof can replace the whole-listing one.
+    /// Whether the project certified its listing omissions complete and the
+    /// bounded omission carries a resolver, so a per-import or per-directory
+    /// proof can replace the whole-listing one.
     bounded_listing_certified: bool,
+    /// Whether the project certified that its listing omissions name every
+    /// input the listing skipped.
+    listing_certified: bool,
+    /// Whether `gaps` holds [`GoWorkspacePathGap::UnlistedInputs`]. Stored
+    /// because it is read once per import lookup.
+    has_unlisted_inputs: bool,
 }
 
 /// One reason the workspace path inventory cannot prove a package absent.
@@ -463,6 +470,9 @@ impl GoWorkspacePathIndex {
         if self.has_unlisted_inputs() {
             hash.value(b"unlisted-inputs-gap");
         }
+        if !self.listing_certified {
+            hash.value(b"listing-uncertified");
+        }
         if self.has_bounded_listing_omissions {
             hash.value(b"bounded-listing-omissions");
             if self.bounded_listing_certified {
@@ -608,10 +618,18 @@ impl GoWorkspacePathIndex {
         let mut gaps = Vec::new();
         let listing = project.all_files_with_omissions();
         let mut omissions = GoWorkspaceListingOmissions::default();
+        let mut listing_certified = false;
+        let mut has_unlisted_inputs = false;
         let files = match &listing {
             Ok(listing) => {
                 omissions = classify_go_workspace_listing_omissions(project.root(), listing);
-                if !omissions.opaque.is_empty() || omissions.has_bounded {
+                // Omission rows only name what the project knows it skipped.
+                // Without the project's certificate that its rows are the
+                // whole truth, an empty list proves nothing.
+                listing_certified = project.configuration_listing_omissions_complete();
+                has_unlisted_inputs =
+                    !listing_certified || !omissions.opaque.is_empty() || omissions.has_bounded;
+                if has_unlisted_inputs {
                     gaps.push(GoWorkspacePathGap::UnlistedInputs);
                 }
                 Arc::clone(listing.files())
@@ -921,7 +939,9 @@ impl GoWorkspacePathIndex {
             gaps: Vec::new(),
             opaque_listing_omissions: omissions.opaque.into_boxed_slice(),
             has_bounded_listing_omissions: omissions.has_bounded,
-            bounded_listing_certified: omissions.bounded_certified,
+            bounded_listing_certified: listing_certified && omissions.bounded_certified,
+            listing_certified,
+            has_unlisted_inputs,
         };
         let mut exact_import_paths = HashSet::default();
         for file in &go_files {
@@ -983,7 +1003,7 @@ impl GoWorkspacePathIndex {
     /// prove absent through the bounded listing resolver, with no live opaque
     /// omission and no structural gap.
     pub fn only_bounded_unlisted_gaps(&self) -> bool {
-        self.has_bounded_listing_omissions
+        self.bounded_listing_certified
             && self.opaque_listing_omissions.is_empty()
             && !self
                 .gaps
@@ -993,8 +1013,15 @@ impl GoWorkspacePathIndex {
 
     /// Whether the whole-workspace listing succeeded but an omission may hide
     /// Go sources or module metadata.
-    pub fn has_unlisted_inputs(&self) -> bool {
-        !self.opaque_listing_omissions.is_empty() || self.has_bounded_listing_omissions
+    pub const fn has_unlisted_inputs(&self) -> bool {
+        self.has_unlisted_inputs
+    }
+
+    /// Whether the project certified that its listing omissions name every
+    /// input the listing skipped. Without it, an omitted input may be unnamed
+    /// even when some omissions are known.
+    pub const fn listing_omissions_certified(&self) -> bool {
+        self.listing_certified
     }
 
     pub fn opaque_listing_omissions(
@@ -3568,7 +3595,7 @@ mod tests {
     };
     use crate::declarations::go_package_fq;
     use brokk_bifrost_core::analyzer::fq_name::segment_interner;
-    use brokk_bifrost_core::analyzer::project::{Project, TestProject};
+    use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project, TestProject};
     use brokk_bifrost_core::analyzer::{Language, ProjectFile};
     use brokk_bifrost_core::path_normalization::NormalizePath;
     use brokk_bifrost_test_macros::hardwon;
@@ -3603,6 +3630,10 @@ mod tests {
             }
             fn analyzer_languages(&self) -> BTreeSet<Language> {
                 BTreeSet::from([Language::Go])
+            }
+            // The listing names every file and states no omission.
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                true
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 Ok(["one/a.go", "two/b.go", "three/c.go"]
@@ -3813,7 +3844,7 @@ mod tests {
             &brokk_bifrost_core::hash::HashSet::default(),
             Vec::new,
         );
-        assert!(index.is_complete());
+        assert_only_uncertified_listing_gap(&index);
         assert_eq!(
             index.canonical_package_name(&file, "main"),
             "example.test/module/cmd/app"
@@ -3897,7 +3928,7 @@ mod tests {
             &brokk_bifrost_core::hash::HashSet::default(),
             Vec::new,
         );
-        assert!(overlay_index.is_complete());
+        assert_only_uncertified_listing_gap(&overlay_index);
         assert_eq!(
             overlay_index.canonical_package_name(&file, "main"),
             "example.test/edited/pkg"
@@ -3957,6 +3988,9 @@ mod tests {
                     rel_paths,
                     Vec::new(),
                 )
+                // The selection is the whole revision image: its listing
+                // names every input it holds.
+                .with_listing_certified(true)
                 .with_missing_revision_build_authority(),
                 snapshot_reads: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -3978,6 +4012,9 @@ mod tests {
         ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
         {
             self.files.all_files_with_omissions()
+        }
+        fn configuration_listing_omissions_complete(&self) -> bool {
+            self.files.configuration_listing_omissions_complete()
         }
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.files.analyzable_files(language)
@@ -4787,6 +4824,9 @@ mod tests {
             fn root(&self) -> &Path {
                 self.0.root()
             }
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                self.0.configuration_listing_omissions_complete()
+            }
             fn analyzer_languages(&self) -> BTreeSet<Language> {
                 self.0.analyzer_languages()
             }
@@ -4957,6 +4997,9 @@ mod tests {
         impl Project for UnreadableListing {
             fn root(&self) -> &Path {
                 self.0.root()
+            }
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                self.0.configuration_listing_omissions_complete()
             }
             fn analyzer_languages(&self) -> BTreeSet<Language> {
                 self.0.analyzer_languages()
@@ -5555,6 +5598,9 @@ mod tests {
         impl Project for UnreadableHistorical {
             fn root(&self) -> &Path {
                 self.inner.root()
+            }
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                self.inner.configuration_listing_omissions_complete()
             }
             fn analyzer_languages(&self) -> BTreeSet<Language> {
                 self.inner.analyzer_languages()
@@ -6309,7 +6355,7 @@ mod tests {
             &brokk_bifrost_core::hash::HashSet::default(),
             Vec::new,
         );
-        assert!(index.is_complete());
+        assert_only_uncertified_listing_gap(&index);
         assert_eq!(
             index.canonical_package_name(&file, "pkg"),
             "example.test/dep/pkg"
@@ -6588,12 +6634,12 @@ mod tests {
     }
 
     struct UnlistableProject {
-        delegate: TestProject,
+        delegate: FilesystemProject,
         historical: bool,
     }
 
     struct UnreadableManifestProject {
-        delegate: TestProject,
+        delegate: FilesystemProject,
     }
 
     impl Project for UnlistableProject {
@@ -6647,6 +6693,10 @@ mod tests {
             self.delegate.root()
         }
 
+        fn configuration_listing_omissions_complete(&self) -> bool {
+            self.delegate.configuration_listing_omissions_complete()
+        }
+
         fn analyzer_languages(&self) -> BTreeSet<Language> {
             self.delegate.analyzer_languages()
         }
@@ -6691,7 +6741,7 @@ mod tests {
         let root = repo.path().canonicalize().unwrap();
         write_file(&root, "go.mod", "module example.com/repo\n");
         write_file(&root, "pkg/foo.go", "package pkg\n");
-        let project = TestProject::new(root.clone(), Language::Go);
+        let project = FilesystemProject::new(root.clone()).unwrap();
 
         let complete = GoWorkspacePathIndex::build(
             &project,
@@ -6727,10 +6777,11 @@ mod tests {
 
         let repo = tempfile::tempdir().unwrap();
         let empty =
-            FileSetProject::from_listing(repo.path(), std::iter::empty::<PathBuf>(), Vec::new());
+            FileSetProject::from_listing(repo.path(), std::iter::empty::<PathBuf>(), Vec::new())
+                .with_listing_certified(true);
         let historical = HistoricalSources::new(repo.path(), std::iter::empty());
         let failed = |historical| UnlistableProject {
-            delegate: TestProject::new(repo.path(), Language::Go),
+            delegate: FilesystemProject::new(repo.path()).unwrap(),
             historical,
         };
         let build = |project: &dyn Project| {
@@ -6778,7 +6829,7 @@ mod tests {
                     write_file(root, &format!("{directory}/dep.go"), "package dep\n");
                 }
                 std::fs::write(root.join(denied).join("go.mod"), [0xff]).unwrap();
-                let project = TestProject::new(root.to_path_buf(), Language::Go);
+                let project = FilesystemProject::new(root.to_path_buf()).unwrap();
                 let index = GoWorkspacePathIndex::build(
                     &project,
                     |_| Some("dep".to_owned()),
@@ -6824,7 +6875,7 @@ mod tests {
         write_file(root, "valid/dep.go", "package dep\n");
         write_file(root, "unnamed/go.mod", "go 1.26\n");
         write_file(root, "unnamed/deep/hidden.go", "package hidden\n");
-        let project = TestProject::new(root.to_path_buf(), Language::Go);
+        let project = FilesystemProject::new(root.to_path_buf()).unwrap();
         let index = GoWorkspacePathIndex::build(
             &project,
             |_| Some("dep".to_owned()),
@@ -6867,7 +6918,7 @@ mod tests {
             root.join("unnamed/deep/go.mod"),
         )
         .unwrap();
-        let project = TestProject::new(root.to_path_buf(), Language::Go);
+        let project = FilesystemProject::new(root.to_path_buf()).unwrap();
         let index = GoWorkspacePathIndex::build(
             &project,
             |_| Some("unused".to_owned()),
@@ -6906,7 +6957,7 @@ mod tests {
         let root = repo.path().canonicalize().unwrap();
         write_file(&root, "go.mod", "module example.com/repo\n");
         write_file(&root, "pkg/foo.go", "package pkg\n");
-        let project = TestProject::new(root, Language::Go);
+        let project = FilesystemProject::new(root).unwrap();
 
         let incomplete = GoWorkspacePathIndex::build(
             &UnreadableManifestProject { delegate: project },
@@ -6936,7 +6987,7 @@ mod tests {
         ] {
             write_file(&root, path, source);
         }
-        let project = TestProject::new(root, Language::Go);
+        let project = FilesystemProject::new(root).unwrap();
         let index = GoWorkspacePathIndex::build(
             &project,
             |file| {
@@ -7008,7 +7059,7 @@ mod tests {
             Some("example.com/repo/external_test".to_owned())
         );
 
-        let project = TestProject::new(root, Language::Go);
+        let project = FilesystemProject::new(root).unwrap();
         let index = GoWorkspacePathIndex::build(
             &project,
             |file| {
@@ -7257,6 +7308,12 @@ mod tests {
             "module example.com/../repo\n",
             "module example.com/CON.txt\n",
             "module example.com/EXAMPL~1.COM\n",
+            // Go's lexer refuses the whole file for a later token with `/*`,
+            // a control character or a raw line break in a string.
+            "module example.com/repo\nrequire example.com/lib/* v1.0.0\n",
+            "module example.com/repo\nignore ./a\u{0}b\n",
+            "module example.com/repo\nignore \"a\nb\"\n",
+            "\u{feff}module example.com/repo\n",
         ] {
             assert_eq!(None, go_module_path_from_source(source), "{source:?}");
         }
@@ -7408,7 +7465,7 @@ mod tests {
         let root = repo.path().canonicalize().unwrap();
         write_file(&root, "root.go", "package rootpkg\n");
         write_file(&root, "child/child.go", "package child\n");
-        let project = TestProject::new(root, Language::Go);
+        let project = FilesystemProject::new(root).unwrap();
         let index = GoWorkspacePathIndex::build(
             &project,
             |file| {
@@ -7429,13 +7486,17 @@ mod tests {
     }
 
     struct OmissionListingProject {
-        delegate: TestProject,
+        delegate: FilesystemProject,
         omissions: Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
     }
 
     impl Project for OmissionListingProject {
         fn root(&self) -> &Path {
             self.delegate.root()
+        }
+
+        fn configuration_listing_omissions_complete(&self) -> bool {
+            self.delegate.configuration_listing_omissions_complete()
         }
 
         fn analyzer_languages(&self) -> BTreeSet<Language> {
@@ -7493,7 +7554,7 @@ mod tests {
         write_file(&root, "pkg/foo.go", "package pkg\n");
         write_file(&root, "linked.go", "package repo\n");
         let project = OmissionListingProject {
-            delegate: TestProject::new(root, Language::Go),
+            delegate: FilesystemProject::new(root).unwrap(),
             omissions,
         };
         GoWorkspacePathIndex::build(
@@ -7502,6 +7563,44 @@ mod tests {
             &brokk_bifrost_core::hash::HashSet::default(),
             Vec::new,
         )
+    }
+
+    #[test]
+    #[hardwon(
+        "#22437: no omission rows cannot prove a complete Go inventory without certification"
+    )]
+    fn empty_omissions_require_listing_certification() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        write_file(&root, "go.mod", "module example.com/repo\n");
+        write_file(&root, "main.go", "package main\n");
+        let build = |project: &dyn Project| {
+            GoWorkspacePathIndex::build(
+                project,
+                |_| Some("main".to_owned()),
+                &brokk_bifrost_core::hash::HashSet::default(),
+                Vec::new,
+            )
+        };
+        let certified = build(&FilesystemProject::new(&root).unwrap());
+        let uncertified = build(&TestProject::new(root, Language::Go));
+        assert!(certified.is_complete());
+        assert!(!uncertified.is_complete());
+        assert!(uncertified.has_unlisted_inputs());
+        assert!(!uncertified.only_bounded_unlisted_gaps());
+        assert_ne!(certified.read_answer(), uncertified.read_answer());
+    }
+
+    /// A source subset does not certify its listing, so module identity read
+    /// from the build authority is the only thing it can prove complete: the
+    /// sole gap is the uncertified listing.
+    fn assert_only_uncertified_listing_gap(index: &GoWorkspacePathIndex) {
+        assert!(index.has_unlisted_inputs(), "{:?}", index.gaps);
+        assert!(
+            index.is_complete_excluding_sources(&Default::default()),
+            "{:?}",
+            index.gaps
+        );
     }
 
     fn has_unlisted_inputs_gap(index: &GoWorkspacePathIndex) -> bool {
@@ -7636,6 +7735,9 @@ mod tests {
     impl Project for HistoricalWithOmissions {
         fn root(&self) -> &Path {
             self.inner.root()
+        }
+        fn configuration_listing_omissions_complete(&self) -> bool {
+            self.inner.configuration_listing_omissions_complete()
         }
 
         fn analyzer_languages(&self) -> BTreeSet<Language> {
@@ -7868,7 +7970,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let failed = GoWorkspacePathIndex::build(
             &UnlistableProject {
-                delegate: TestProject::new(repo.path(), Language::Go),
+                delegate: FilesystemProject::new(repo.path()).unwrap(),
                 historical: false,
             },
             |_| None,

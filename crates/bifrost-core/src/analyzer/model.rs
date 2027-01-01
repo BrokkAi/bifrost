@@ -1189,17 +1189,18 @@ pub struct SignatureMetadata {
     return_type_text: Option<String>,
     #[serde(default)]
     return_type_identity: Option<StructuredTypeIdentity>,
-    /// One structured identity per declared result, for a callable that
-    /// declares more than one.
+    /// One optional structured identity per declared result, in declaration
+    /// order, for a callable that declares more than one.
     ///
     /// `return_type_identity` holds a single identity and therefore cannot
     /// describe `func f() (T, error)`. Languages that can declare several
     /// results publish them here in declaration order; everything else leaves
-    /// it empty and keeps using the single field. Read it through
+    /// it empty and keeps using the single field. An entry is `None` where a
+    /// declared result could not be typed. Read it through
     /// [`Self::result_type_identity`], which falls back so that ordinal zero
     /// answers the same for both shapes.
     #[serde(default)]
-    result_type_identities: Vec<StructuredTypeIdentity>,
+    result_type_identities: Vec<Option<StructuredTypeIdentity>>,
     /// One structured identity per declared parameter, in declaration order.
     ///
     /// A consumer deciding whether binding a parameter preserves the caller's
@@ -1323,10 +1324,18 @@ pub struct SignatureMetadata {
     callable_override_modifier: Option<CallableOverrideModifier>,
     #[serde(default)]
     overload_discriminator: Option<[u8; 32]>,
-    /// Whether this class-like declaration has the Java `static` modifier.
+    /// Whether this nested class-like declaration holds no enclosing instance.
     ///
-    /// Java uses this fact to determine whether an unqualified reference in a
-    /// nested class can reach an instance member of an enclosing class.
+    /// Java sets it for an explicitly or implicitly `static` member type, and
+    /// uses it to decide whether an unqualified reference in a nested class can
+    /// reach an instance member of an enclosing class. C# sets it for a
+    /// `static class`. Kotlin sets it for every nested class-like declaration
+    /// except an `inner class`: a nested `class`, `interface`, `enum class` or
+    /// `annotation class` without `inner`, and every nested `object` and
+    /// `companion object`. Such a Kotlin declaration sees neither the
+    /// enclosing instance nor the enclosing class's type parameters, so a
+    /// nested Kotlin class with this flag unset is an `inner class`. A
+    /// top-level declaration never sets it.
     #[serde(default)]
     class_like_is_static: bool,
     /// Whether a Java class-like declaration has the sealed modifier.
@@ -1380,7 +1389,7 @@ impl SignatureMetadata {
             .saturating_add(
                 self.result_type_identities
                     .iter()
-                    .map(StructuredTypeIdentity::estimated_retained_bytes)
+                    .map(opt_type_id)
                     .fold(0usize, usize::saturating_add),
             )
             .saturating_add(allocated_vec_slot_bytes(&self.parameter_type_identities))
@@ -3062,7 +3071,7 @@ impl SignatureMetadata {
 
     pub fn with_result_type_identities(
         mut self,
-        result_type_identities: Vec<StructuredTypeIdentity>,
+        result_type_identities: Vec<Option<StructuredTypeIdentity>>,
     ) -> Self {
         self.result_type_identities = result_type_identities;
         self
@@ -3228,7 +3237,7 @@ impl SignatureMetadata {
     /// `result_type_identities`. One with a single result has nothing there
     /// and answers ordinal zero from `return_type_identity`, so a caller that
     /// only ever asks for ordinal zero sees no difference between the two.
-    pub fn result_type_identities(&self) -> &[StructuredTypeIdentity] {
+    pub fn result_type_identities(&self) -> &[Option<StructuredTypeIdentity>] {
         &self.result_type_identities
     }
 
@@ -3247,7 +3256,7 @@ impl SignatureMetadata {
                 .then_some(self.return_type_identity.as_ref())
                 .flatten();
         }
-        self.result_type_identities.get(ordinal)
+        self.result_type_identities.get(ordinal)?.as_ref()
     }
 
     pub fn into_return_type_identity(self) -> Option<StructuredTypeIdentity> {
@@ -3262,6 +3271,8 @@ impl SignatureMetadata {
         self.underlying_type_identity
     }
 
+    /// This syntax site provides no readable body. Consumers that need to
+    /// find a runnable sibling must apply the language's own rules.
     pub fn is_declaration_only(&self) -> bool {
         self.declaration_only
     }

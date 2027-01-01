@@ -19,10 +19,10 @@ declaration a program uses.
 ## Shared syntax, language-specific semantics
 
 Tree-sitter gives each front end an incremental, error-tolerant concrete syntax
-tree with named fields and byte ranges. These properties suit interactive
-source: the file may be unsaved, mid-edit, generated in an unfamiliar style, or
-valid only under a particular dialect. Bifrost can extract the structure that
-remains even when a compiler invocation would fail.
+tree with named fields and byte ranges. These properties suit real working
+trees and historical revisions: a file may contain syntax errors, incomplete
+saved edits, unfamiliar generated code, or dialect-specific syntax. Bifrost can
+extract the structure that remains even when a compiler invocation would fail.
 
 The parser API supplies common tree access. A language adapter retains semantic
 ownership: it selects the grammar and dialect, recognizes source files, reads
@@ -47,8 +47,8 @@ A source file moves through a series of explicit contracts:
    or JavaScript versus JSX, remain visible to storage and semantic validity
    keys. A dialect is derived from the path alone, because the storage key it
    selects is needed before any source is read.
-2. **Parse the exact bytes.** Disk content or an editor overlay is paired with
-   its content identity and parsed under a cancellation budget.
+2. **Parse the exact bytes.** Saved working-tree bytes or a pinned Git blob are
+   paired with their content identity and parsed under a cancellation budget.
 3. **Extract structured facts.** The adapter walks tree nodes and fields to
    produce declarations, imports, containment, source ranges, raw hierarchy
    inputs, signatures, and other supported relations.
@@ -352,7 +352,7 @@ nearest project and the deepest containing root. It reads
 `tool.setuptools.packages.find.where` from `pyproject.toml`.
 
 Packaging declarations and `__init__.py` membership come from the selected
-project snapshot, including unsaved overlays. They determine mounted names;
+project snapshot. They determine mounted names;
 content-addressed declaration names retain only their tails. A change to these
 inputs reprojects package placement, while older snapshots keep their names.
 Retained naming and binding read the selected revision's configuration bytes

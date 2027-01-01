@@ -2343,6 +2343,71 @@ impl<T: SelfCharged> SharedAllocation<T> {
             weighs_allocation,
         }
     }
+    // Wrappers exposing a bare Arc must hold exactly one strong reference per
+    // resident and release a successful weight claim when the wrapper drops.
+    #[doc(hidden)]
+    pub fn claim_weight_for(value: &T) -> bool {
+        value.allocation_charge().claim_weight()
+    }
+
+    #[doc(hidden)]
+    pub fn release_weight_for(value: &T) {
+        value.allocation_charge().release_weight();
+    }
+
+    #[doc(hidden)]
+    pub fn eviction_weight_bytes_for(value: &T) -> usize {
+        usize::try_from(value.allocation_charge().eviction_weight_bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Wrappers with independently reclaimable bytes pass zero for entry_charge
+    /// and backing to isolate the shared payload, then always add their own
+    /// entry_charge + backing, even when another holder pins the payload.
+    #[doc(hidden)]
+    pub fn reclaimable_bytes_for_arc(
+        value: &Arc<T>,
+        entry_charge: u64,
+        backing: u64,
+        already_selected_shared: usize,
+        owner_accounted: &Arc<AtomicU64>,
+    ) -> Option<(u64, bool)> {
+        let charge = value.allocation_charge();
+        let base = entry_charge.saturating_add(backing);
+        if !charge.is_charged_to(owner_accounted) {
+            // The shared payload is charged to another budget, so evicting this
+            // wrapper frees only this budget's entry charge and backing.
+            return Some((base, false));
+        }
+        let strong = Arc::strong_count(value);
+        let resident_refs =
+            usize::try_from(charge.resident_refs.load(Ordering::Acquire)).unwrap_or(usize::MAX);
+        // Every resident entry in this budget holds one strong reference, so a
+        // pin is any holder outside this budget's resident set. `resident_refs`
+        // is stationary under this budget's admission lock.
+        debug_assert!(
+            strong >= resident_refs,
+            "shared allocation has {strong} strong holders for {resident_refs} resident entries"
+        );
+        if strong > resident_refs {
+            // An external holder pins the allocation, whatever its eviction
+            // weight says.
+            return Some((0, resident_refs > 1));
+        }
+        let reclaimable = if already_selected_shared.saturating_add(1) >= strong {
+            // Last unpinned copy (sole owner, or final resident copy selected
+            // in this pass): evicting it drops the allocation and frees
+            // everything the charge still holds in this budget.
+            base.saturating_add(
+                charge.reclaimable_on_drop(owner_accounted, value.shared_pin_drops_with_owner()),
+            )
+        } else {
+            // Cached in several regions with no external holder: this entry
+            // frees its own charge, and the payload frees with the last copy.
+            base
+        };
+        Some((reclaimable, strong > 1))
+    }
+
     /// For a cache that requires every entry to weigh its full allocation.
     /// A concurrent insertion holding the weight claim already owns publication.
     pub fn try_new_weighing(value: Arc<T>) -> Option<Self> {
@@ -2375,7 +2440,7 @@ impl<T: SelfCharged + Send + Sync + 'static> SharedValue for SharedAllocation<T>
 impl<T: SelfCharged> Drop for SharedAllocation<T> {
     fn drop(&mut self) {
         if self.weighs_allocation {
-            self.value.allocation_charge().release_weight();
+            Self::release_weight_for(&self.value);
         }
     }
 }
@@ -2403,8 +2468,7 @@ impl<T: SelfCharged> RetainedBytes for SharedAllocation<T> {
     // only their pointer, which errs toward refusing admission.
     fn eviction_bytes(&self) -> usize {
         let allocation = if self.weighs_allocation {
-            usize::try_from(self.value.allocation_charge().eviction_weight_bytes())
-                .unwrap_or(usize::MAX)
+            Self::eviction_weight_bytes_for(&self.value)
         } else {
             0
         };
@@ -2417,42 +2481,13 @@ impl<T: SelfCharged> RetainedBytes for SharedAllocation<T> {
         already_selected_shared: usize,
         owner_accounted: &Arc<AtomicU64>,
     ) -> Option<(u64, bool)> {
-        let charge = self.value.allocation_charge();
-        let base = entry_charge.saturating_add(backing);
-        if !charge.is_charged_to(owner_accounted) {
-            // The shared payload is charged to another budget, so evicting this
-            // wrapper frees only this budget's entry charge and backing.
-            return Some((base, false));
-        }
-        let strong = Arc::strong_count(&self.value);
-        let resident_refs =
-            usize::try_from(charge.resident_refs.load(Ordering::Acquire)).unwrap_or(usize::MAX);
-        // Every resident entry in this budget holds one strong reference, so a
-        // pin is any holder outside this budget's resident set. `resident_refs`
-        // is stationary under this budget's admission lock.
-        debug_assert!(
-            strong >= resident_refs,
-            "shared allocation has {strong} strong holders for {resident_refs} resident entries"
-        );
-        if strong > resident_refs {
-            // An external holder pins the allocation, whatever its eviction
-            // weight says.
-            return Some((0, false));
-        }
-        let reclaimable = if already_selected_shared.saturating_add(1) >= strong {
-            // Last unpinned copy (sole owner, or final resident copy selected
-            // in this pass): evicting it drops the allocation and frees
-            // everything the charge still holds in this budget.
-            base.saturating_add(
-                charge
-                    .reclaimable_on_drop(owner_accounted, self.value.shared_pin_drops_with_owner()),
-            )
-        } else {
-            // Cached in several regions with no external holder: this entry
-            // frees its own charge, and the payload frees with the last copy.
-            base
-        };
-        Some((reclaimable, strong > 1))
+        Self::reclaimable_bytes_for_arc(
+            &self.value,
+            entry_charge,
+            backing,
+            already_selected_shared,
+            owner_accounted,
+        )
     }
     fn residency_charge(&self) -> Option<&AllocationCharge> {
         Some(self.value.allocation_charge())

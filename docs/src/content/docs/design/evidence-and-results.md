@@ -367,7 +367,9 @@ the code row as a typed reference to its own row family.
 - `require-both` checks that a code predicate and a configuration predicate
   are both satisfied. It returns each contributing row under its own domain
   and pairs nothing, so satisfying both predicates never implies that two rows
-  are related.
+  are related. Its code side also accepts dependency evidence, which proves
+  that a package version is present, not that its project owns the
+  configuration.
 
 The first registered relation, `configuration-key`, binds Java code to Java
 `.properties` documents. Its correlation key has three structural parts. The

@@ -454,6 +454,7 @@ impl<'store, 'input> GoSelectedOperation<'input> for SelectedResolutionOperation
         rename_context: &GoReverseRenameContext,
         target: &CodeUnit,
         edited_sites: &[(u32, u32)],
+        edited_files: &[(u32, &str)],
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
@@ -462,6 +463,7 @@ impl<'store, 'input> GoSelectedOperation<'input> for SelectedResolutionOperation
             rename_context,
             target,
             edited_sites,
+            edited_files,
             new_name,
             cancellation,
         )
@@ -595,6 +597,14 @@ impl<'store, 'input> GoSelectedOperation<'input> for SelectedResolutionOperation
         )>,
     > {
         SelectedResolutionOperation::go_contexts_for_file(self, base, path)
+    }
+    fn go_outside_build_files(
+        &self,
+        target: &CodeUnit,
+        destination: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        SelectedResolutionOperation::go_outside_build_files(self, target, destination, cancellation)
     }
     fn go_static_type_member(
         &mut self,
@@ -871,6 +881,7 @@ mod tests {
             },
             candidates: vec![],
             candidate_inventory_complete: true,
+            linkname: false,
             callable_only_in_package: false,
         };
         let error = op

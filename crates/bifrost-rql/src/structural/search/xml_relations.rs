@@ -316,12 +316,7 @@ fn has_matching_sibling_attribute(
 }
 
 fn scalar_at(value: &ConfigurationFactValue, fact_id: ConfigurationFactId) -> ScalarValue {
-    let candidate = ConfigurationFactValue {
-        file: value.file.clone(),
-        document: value.document.clone(),
-        source: value.source.clone(),
-        index: fact_id.index(),
-    };
+    let candidate = value.at_index(fact_id.index());
     candidate.scalar_value()
 }
 

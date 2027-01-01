@@ -211,14 +211,15 @@ pub(crate) fn scan_kotlin_files_replayable(
     prepared: &[PreparedKotlinScanFile],
     spec: &TargetSpec,
     budget: &UsageAccumulator,
-) -> brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome<
+) -> brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome<(
     UsageAccumulator,
-> {
+    bool,
+)> {
     relational_session.resolve_owned_items("kotlin_file_scan", prepared, |prepared, frontier| {
         // Each file stops on its own once it alone exceeds the budget; the
         // merge in `kotlin_graph::shared` decides the query's answer.
         let mut usages = budget.empty_like();
-        scan_parsed_file(
+        let uncertain_recursive_reference = scan_parsed_file(
             &kotlin_graph_source(analyzer, frontier.as_ref()),
             token,
             &prepared.file,
@@ -228,7 +229,7 @@ pub(crate) fn scan_kotlin_files_replayable(
             spec,
             &mut usages,
         );
-        usages
+        (usages, uncertain_recursive_reference)
     })
 }
 
@@ -244,7 +245,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = KotlinEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, token, nodes, keep_file))
+    resolver.build_edges(analyzer, token, nodes, keep_file).ok()
 }
 
 pub(crate) fn build_rooted_kotlin_usage_edges<F>(
@@ -257,7 +258,9 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = KotlinEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(analyzer, token, callers, keep_file))
+    resolver
+        .build_rooted_edges(analyzer, token, callers, keep_file)
+        .ok()
 }
 
 pub(crate) fn build_inbound_kotlin_usage_edges_with_completeness(
@@ -280,7 +283,9 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = KotlinEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edge_weights(analyzer, token, nodes, keep_file))
+    resolver
+        .build_edge_weights(analyzer, token, nodes, keep_file)
+        .ok()
 }
 
 #[derive(Default)]

@@ -92,6 +92,11 @@ pub struct GoUnitSummaryRequest {
     pub admission: GoUnitSummaryAdmission,
 }
 
+/// Strip the Go tool test compilation suffix from an import path.
+pub fn go_base_import_path(path: &str) -> &str {
+    path.split_once(" [").map_or(path, |(base, _)| base)
+}
+
 /// The root directory of the module (or, for a standard-library package, of
 /// `GOROOT/src`) that a provider package lives in: the recorded package
 /// directory with the package's import path below the module path removed. A
@@ -106,9 +111,7 @@ pub fn go_provider_root(
     module_path: Option<&str>,
 ) -> Option<Box<str>> {
     // A package recompiled for a test is named `path [owner.test]`.
-    let import_path = import_path
-        .split_once(" [")
-        .map_or(import_path, |(path, _)| path);
+    let import_path = go_base_import_path(import_path);
     let below_module = match module_path {
         Some(module) => import_path.strip_prefix(module)?,
         None => import_path,

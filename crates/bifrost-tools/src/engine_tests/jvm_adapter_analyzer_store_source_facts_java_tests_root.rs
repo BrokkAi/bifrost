@@ -226,6 +226,297 @@ mod jvm_extraction_tests {
             .unwrap();
     }
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23722: qualified Java return types lost owner arguments"
+    )]
+    fn java_qualified_return_shapes_survive_reopen() {
+        const SOURCE: &str = r#"
+abstract class Types<T, A, B, C, U> {
+    abstract Outer<T>.Nested parameterized();
+    abstract Outer.Nested raw();
+    abstract Outer<A, B>.Mid<C>.Leaf deep();
+    abstract p . FooB spaced();
+    abstract Outer<T>.Nested<U> both();
+    abstract @A Outer<T>.Nested annotated();
+    abstract Box<@A Outer<T>.@B Mid.Nested> annotatedArgument();
+    abstract Outer<Outer<String>>.Inner nestedOwner();
+    abstract p.Outer<T>.Nested packaged();
+    abstract @A Outer<@B Outer<String>>.Inner annotatedOwnerArgument();
+    abstract p.Outer<Outer<String>>.Inner packagedOwner();
+    abstract @A Outer<Outer<String>>.Inner annotatedOwner();
+    abstract Outer<>.Mid<B>.Leaf missingOuter();
+    abstract Outer<A>.Mid<>.Leaf missingMid();
+    abstract Outer<T>.Nested[][] array();
+    abstract Outer<A>.Mid.More<B>.Leaf throughPlainMember();
+    abstract Outer<A>.Mid.More<B> terminal();
+}
+"#;
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file("Types.java", SOURCE)
+            .build();
+        let file = fixture.file("Types.java");
+        let oid = oid_for(SOURCE.as_bytes());
+        let path = fixture.root().join("java-source.db");
+        {
+            let state = parse_state(&JavaAdapter, &file);
+            let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
+            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java");
+            store.write_parsed_blob(&key, &JavaAdapter, &state).unwrap();
+        }
+        std::fs::remove_file(file.abs_path()).unwrap();
+        let store = ConcreteAnalyzerStore::open_persistent(&path).unwrap();
+        let generation = store.current_generation("java").unwrap();
+        let read = store
+            .java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
+            .unwrap()
+            .unwrap();
+        let facts = read.facts;
+        assert!(facts.valid_links(&read.source));
+        assert_eq!(facts.callable_returns.len(), 17);
+        let shape =
+            |index: usize| &facts.types[facts.callable_returns[index].ty.unwrap().index()].shape;
+        assert_ne!(
+            shape(0),
+            shape(1),
+            "Outer<T>.Nested collapsed to Outer.Nested"
+        );
+        use brokk_bifrost_core::analyzer::java_facts::{
+            JavaSourceTypeId,
+            JavaTypeSyntaxShape::{Annotated, Array, Generic, Named, Unknown},
+        };
+        let named = |mut id: JavaSourceTypeId| {
+            while let Annotated(inner) = facts.types[id.index()].shape {
+                id = inner;
+            }
+            let Named {
+                name,
+                qualifier,
+                parameter: None,
+            } = &facts.types[id.index()].shape
+            else {
+                panic!("expected a named base at {id:?}");
+            };
+            (name, *qualifier)
+        };
+        let generic = |id: JavaSourceTypeId, expected: &[&str]| {
+            let Generic { base, arguments } = &facts.types[id.index()].shape else {
+                panic!("expected a generic type at {id:?}");
+            };
+            let parameters = arguments
+                .iter()
+                .map(|arg| {
+                    let Named {
+                        parameter: Some(declaration),
+                        ..
+                    } = &facts.types[arg.index()].shape
+                    else {
+                        panic!("expected a bound type parameter at {arg:?}");
+                    };
+                    facts
+                        .type_parameters
+                        .iter()
+                        .find(|p| p.declaration == *declaration)
+                        .unwrap()
+                        .name
+                        .as_str()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(parameters, expected);
+            named(*base)
+        };
+        let result = |index: usize| facts.callable_returns[index].ty.unwrap();
+        let (nested, owner) = named(result(0));
+        assert_eq!(nested.path(), ["Outer", "Nested"]);
+        assert_eq!(generic(owner.unwrap(), &["T"]).0.path(), ["Outer"]);
+        assert_eq!(named(result(1)), (nested, None));
+        let (leaf, mid) = named(result(2));
+        assert_eq!(leaf.path(), ["Outer", "Mid", "Leaf"]);
+        let mid = mid.unwrap();
+        let (mid_name, outer) = generic(mid, &["C"]);
+        assert_eq!(mid_name.path(), ["Outer", "Mid"]);
+        let outer = outer.unwrap();
+        assert_eq!(generic(outer, &["A", "B"]).0.path(), ["Outer"]);
+        let (spaced, qualifier) = named(result(3));
+        assert_eq!(spaced.path(), ["p", "FooB"]);
+        assert_eq!(qualifier, None);
+        let Array {
+            element,
+            dimensions: 2,
+        } = shape(14)
+        else {
+            panic!("expected two array dimensions");
+        };
+        for (name, qualifier) in [
+            generic(result(4), &["U"]),
+            named(result(5)),
+            named(*element),
+        ] {
+            assert_eq!(name.path(), nested.path());
+            assert_eq!(generic(qualifier.unwrap(), &["T"]).0.path(), ["Outer"]);
+        }
+        let Generic { arguments, .. } = shape(6) else {
+            panic!("expected a generic return");
+        };
+        let (argument, qualifier) = named(arguments[0]);
+        assert_eq!(argument.path(), ["Outer", "Mid", "Nested"]);
+        assert_eq!(generic(qualifier.unwrap(), &["T"]).0.path(), ["Outer"]);
+        for index in 7..12 {
+            let (name, qualifier) = named(result(index));
+            let Generic { base, .. } = facts.types[qualifier.unwrap().index()].shape else {
+                panic!("expected a generic owner at {index}");
+            };
+            let path = name.path();
+            assert_eq!(named(base).0.path(), &path[..path.len() - 1]);
+        }
+        for application in [named(result(15)).1.unwrap(), result(16)] {
+            let (base, owner) = generic(application, &["B"]);
+            assert_eq!(base.path(), ["Outer", "Mid", "More"]);
+            assert_eq!(generic(owner.unwrap(), &["A"]).0.path(), ["Outer"]);
+        }
+        for index in [12, 13] {
+            assert_eq!(shape(index), &Unknown);
+        }
+        for ty in &facts.types {
+            let Named {
+                qualifier: Some(id),
+                ..
+            } = &ty.shape
+            else {
+                continue;
+            };
+            let full = read.source.occurrence(ty.occurrence).range;
+            let prefix = read
+                .source
+                .occurrence(facts.types[id.index()].occurrence)
+                .range;
+            assert_eq!(full.start_byte, prefix.start_byte);
+            assert!(prefix.end_byte < full.end_byte);
+        }
+
+        // The argument has the same nominal path as the owner and fits
+        // inside the return type, but starts after the opening angle bracket.
+        let target = result(7);
+        let owner = named(target).1.unwrap();
+        let Generic { arguments, .. } = &facts.types[owner.index()].shape else {
+            unreachable!()
+        };
+        let inner = arguments[0];
+        assert!(matches!(facts.types[inner.index()].shape, Generic { .. }));
+        let Generic {
+            base: outer_base, ..
+        } = facts.types[outer.index()].shape
+        else {
+            unreachable!()
+        };
+        let payload: String = store
+            .conn
+            .execute_fixture(|conn| {
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(conn.query_row(
+                    "SELECT json(payload_jsonb) FROM source_java_arenas",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        // Each edit starts from the intact arena. Bypass Mid<C> either
+        // through Leaf's qualifier or by redirecting the generic base.
+        for (id, field, replacement) in [
+            (target, 6, Some(inner)),
+            (result(2), 6, Some(outer)),
+            (result(2), 6, None),
+            (mid, 2, Some(outer_base)),
+        ] {
+            let original = payload.clone();
+            store
+                .conn
+                .execute_fixture(move |conn| {
+                    let updated = conn.execute(
+                        "UPDATE source_java_arenas SET payload_jsonb = jsonb_set(?1, ?2, ?3)",
+                        rusqlite::params![
+                            original,
+                            format!("$[0][{}][{field}]", id.index()),
+                            replacement.map(|ty| ty.index())
+                        ],
+                    )?;
+                    assert_eq!(updated, 1);
+                    Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+                })
+                .unwrap();
+            let Err(error) =
+                store.java_source_facts(oid, generation, &JavaAdapter, &file, &|| true)
+            else {
+                panic!("accepted type {id:?} field {field} redirected to {replacement:?}");
+            };
+            assert!(error.is_corrupt(), "{error:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23722: incomplete Java owner arguments allowed a complete anonymous return"
+    )]
+    fn java_anonymous_return_requires_complete_qualifier() {
+        use brokk_bifrost_core::analyzer::java_facts::{
+            JavaAnonymousReturnStatus::{AllAnonymous, Unknown},
+            JavaTypeSyntaxShape::Named,
+        };
+        for (argument, expected) in [("?", Unknown), ("X", AllAnonymous)] {
+            let source = format!(
+                "class Types {{ Object make() {{ return new Outer<List<{argument}>>.Inner() {{}}; }} }}"
+            );
+            let fixture = InlineTestProject::with_language(Language::Java)
+                .file("Types.java", &source)
+                .build();
+            let file = fixture.file("Types.java");
+            let oid = oid_for(source.as_bytes());
+            let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "java");
+            let store = ConcreteAnalyzerStore::open_ephemeral().unwrap();
+            let generation = store.current_generation("java").unwrap();
+            store
+                .write_parsed_blob(&key, &JavaAdapter, &parse_state(&JavaAdapter, &file))
+                .unwrap();
+            let reload = || store.java_source_facts(oid, generation, &JavaAdapter, &file, &|| true);
+            let facts = reload().unwrap().unwrap().facts;
+            let [anonymous] = facts.anonymous_returns.as_slice() else {
+                panic!("expected one anonymous return fact");
+            };
+            assert_eq!(anonymous.status, expected);
+            if expected == Unknown {
+                assert!(anonymous.returns.is_empty());
+                continue;
+            }
+            // Forge AllAnonymous for the wildcard shape by changing only X
+            // to Unknown. The control proves every occurrence link is valid.
+            let (index, ty) = facts
+                .types
+                .iter()
+                .enumerate()
+                .find(|(_, ty)| matches!(&ty.shape, Named { name, .. } if name.path() == ["X"]))
+                .unwrap();
+            let occurrence = ty.occurrence.get();
+            store.conn.execute_fixture(move |conn| {
+                assert_eq!(conn.execute(
+                    "UPDATE source_java_arenas SET payload_jsonb = jsonb_set(payload_jsonb, ?1, jsonb_array(?2, 5))",
+                    rusqlite::params![format!("$[0][{index}]"), occurrence],
+                )?, 1);
+                // Removing X changes the arena cost. Keep the manifest
+                // consistent so only the completeness check can reject it.
+                assert_eq!(conn.execute(
+                    "UPDATE source_language_manifests SET (logical_rows, payload_bytes) =
+                     (SELECT logical_rows, payload_bytes FROM source_java_declaration_costs)
+                     WHERE family = 3",
+                    [],
+                )?, 1);
+                Ok::<_, brokk_bifrost_store::analyzer::store::StoreError>(())
+            }).unwrap();
+            let Err(error) = reload() else {
+                panic!("accepted AllAnonymous with an incomplete qualifier");
+            };
+            assert!(error.is_corrupt(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn java_declaration_source_facts_reopen_without_source_and_mount_exact_bridges() {
         let fixture = InlineTestProject::with_language(Language::Java)
             .file("first/types.java", SOURCE)

@@ -3317,9 +3317,7 @@ pub(super) fn selection_applications_for_file(
     use super::super::matcher::SelectionApplication;
     let mut applications = super::super::matcher::SelectionApplications::default();
     let language = crate::analyzer::common::language_for_file(file);
-    if !crate::analyzer::languages::language_knowledge(language)
-        .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
-    {
+    if !crate::analyzer::languages::has_resolution_decided_applications(language) {
         return applications;
     }
     let selections = facts
@@ -3390,8 +3388,7 @@ pub(super) fn selection_application_at(
     let language = crate::analyzer::common::language_for_file(file);
     let fact = facts.node(node);
     if fact.kind != NormalizedKind::FieldAccess
-        || !crate::analyzer::languages::language_knowledge(language)
-            .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
+        || !crate::analyzer::languages::has_resolution_decided_applications(language)
     {
         return None;
     }

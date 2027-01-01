@@ -312,7 +312,7 @@ pub trait SelectedOperation<'input> {
         target: &CodeUnit,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedResolutionOperationOutcome<NormalizedDirectParents>>;
+    ) -> Result<BoundedResolution<SelectedResolutionOperationOutcome<NormalizedDirectParents>>>;
 
     /// Revalidate the selection and authorize the caller's value as this
     /// operation's result; see [`SelectedOperationExt::finish_native`].
@@ -553,7 +553,8 @@ mod tests {
             _: &CodeUnit,
             _: &CancellationToken,
             _: &ResolutionSession,
-        ) -> Result<SelectedResolutionOperationOutcome<NormalizedDirectParents>> {
+        ) -> Result<BoundedResolution<SelectedResolutionOperationOutcome<NormalizedDirectParents>>>
+        {
             unimplemented!()
         }
         fn finish_native_status(

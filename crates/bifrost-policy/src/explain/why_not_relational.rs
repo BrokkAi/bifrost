@@ -224,6 +224,11 @@ pub(super) fn explain_relational_candidate(
                         *reason != crate::finding::PolicyIncompleteReason::DeclaredInconclusive
                     })
                 });
+                let may_proof = replay.observations.iter().any(|observation| {
+                    observation
+                        .reasons
+                        .contains(&crate::finding::PolicyIncompleteReason::MayProofIncomplete)
+                });
                 root.actual = Some(match replay.outcome {
                     ExplanationOutcome::Satisfied if declared => format!(
                         "the candidate reaches a witnessed violated group for assertion `{}`",
@@ -233,6 +238,7 @@ pub(super) fn explain_relational_candidate(
                     ExplanationOutcome::Failed => "a join removes the candidate or its group satisfies the assertion".to_string(),
                     ExplanationOutcome::Unknown if declared && other_incomplete => "the policy declares the candidate's violation inconclusive and other evidence is incomplete".to_string(),
                     ExplanationOutcome::Unknown if declared => "the policy declares the candidate's violation inconclusive".to_string(),
+                    ExplanationOutcome::Unknown if may_proof => "the may-dependent verdict could not be established or represented".to_string(),
                     ExplanationOutcome::Unknown => "coverage or a replay limit prevents deciding the candidate's violated group".to_string(),
                 });
                 for observation in replay.observations {
@@ -248,7 +254,11 @@ pub(super) fn explain_relational_candidate(
                         node.push_child(
                             RawNode::new(
                                 ExplanationNodeKind::SourceFact,
-                                ExplanationOutcome::Satisfied,
+                                if observation.outcome == ExplanationOutcome::Unknown {
+                                    ExplanationOutcome::Unknown
+                                } else {
+                                    ExplanationOutcome::Satisfied
+                                },
                                 "representative",
                             )
                             .with_actual(representative),
@@ -258,6 +268,8 @@ pub(super) fn explain_relational_candidate(
                         .into_iter()
                         .filter(|reason| {
                             *reason != crate::finding::PolicyIncompleteReason::DeclaredInconclusive
+                                && *reason
+                                    != crate::finding::PolicyIncompleteReason::MayProofIncomplete
                         })
                         .collect::<Vec<_>>();
                     if !coverage_reasons.is_empty() {

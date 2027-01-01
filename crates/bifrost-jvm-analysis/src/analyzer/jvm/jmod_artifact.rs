@@ -472,9 +472,11 @@ impl JdkJmodSetPackProducer {
                 missing_scope.insert(index);
             }
         }
+        let mut withheld_scopes = Vec::new();
         for index in missing_scope {
             let (fact, members, _) = &mut candidates[index];
             withhold_enclosing_scope(fact, members);
+            withheld_scopes.push(fact.name.clone());
             let loss = if can_scope {
                 ProductionLoss::VerifiedDeclaration {
                     key: VerifiedDeclarationLossKey::new(fact.name.clone()),
@@ -486,6 +488,19 @@ impl JdkJmodSetPackProducer {
             scope_budget.record(&mut scope_losses, loss, 0);
         }
         explicit_losses.extend(scope_losses.losses);
+        // The losses above are the receipt. One grouped display warning names
+        // the withheld declarations, so the Partial pack keeps a stated reason.
+        if !withheld_scopes.is_empty() {
+            withheld_scopes.sort_unstable();
+            diagnostics.warning(
+                "jdk.jmod.enclosing_scope_withheld",
+                None,
+                format!(
+                    "withheld the enclosing type-parameter scope of {} declarations whose declaring chain was unavailable: {withheld_scopes:?}",
+                    withheld_scopes.len()
+                ),
+            );
+        }
         assert_eq!(candidates.len(), candidate_modules.len());
         for (index, ((mut fact, members, hidden), module)) in
             candidates.into_iter().zip(candidate_modules).enumerate()
@@ -6381,6 +6396,115 @@ mod tests {
             assert!(names.contains(&expected), "missing {expected}");
         }
         compile_pack(pack, &limits.compiler).unwrap();
+    }
+
+    /// A withheld enclosing scope is reported by one grouped warning, and the
+    /// warning never changes the pack, its receipt or its completeness.
+    ///
+    /// Every input found so far is refused, with its own diagnostic, before
+    /// assembly. An outer class in another JMOD, for example, leaves the inner
+    /// class's enclosing visibility unknown in its own module. So the test
+    /// marks one real loaded chain as unproven.
+    #[test]
+    fn withheld_enclosing_scope_names_its_declarations_without_changing_the_pack() {
+        let root = tempfile::tempdir().unwrap();
+        let jmods = root.path().join("jmods");
+        fs::create_dir(&jmods).unwrap();
+        write_jmod(
+            &jmods.join("java.base.jmod"),
+            &[
+                (
+                    "classes/java/lang/Object.class",
+                    test_class_file_bytes(&TestClassFile {
+                        internal_name: "java/lang/Object",
+                        super_internal_name: "java/lang/Object",
+                        methods: &[],
+                        private_nested: false,
+                    }),
+                ),
+                (
+                    "classes/enclosing/Outer.class",
+                    include_bytes!("fixtures/enclosing-signature/enclosing/Outer.class").to_vec(),
+                ),
+                (
+                    "classes/enclosing/Outer$Inner.class",
+                    include_bytes!("fixtures/enclosing-signature/enclosing/Outer$Inner.class")
+                        .to_vec(),
+                ),
+            ],
+        );
+        let produce_with = |max_diagnostics, unproven: bool| {
+            let limits = ArtifactProducerLimits {
+                max_diagnostics,
+                ..ArtifactProducerLimits::default()
+            };
+            let artifact = read_exact_source_set(
+                root.path(),
+                &[PathBuf::from("jmods/java.base.jmod")],
+                16,
+                8,
+                &limits,
+            )
+            .unwrap();
+            let (mut loaded, record_limit_hit) =
+                load_reachable_jmods(&artifact, &limits, None, true).unwrap();
+            let mut marked = 0;
+            for surface in loaded.iter_mut().flat_map(|entry| &mut entry.surfaces) {
+                if unproven && surface.evidence.binary_name() == "enclosing/Outer$Inner" {
+                    surface.evidence.enclosing_chain_known = false;
+                    marked += 1;
+                }
+            }
+            assert_eq!(marked, usize::from(unproven));
+            JdkJmodSetPackProducer.assemble_loaded(
+                &request(root.path()),
+                &artifact,
+                &limits,
+                loaded,
+                record_limit_hit,
+                &mut super::super::external::JvmMergeEvidence::default(),
+            )
+        };
+        let code = "jdk.jmod.enclosing_scope_withheld";
+        let control = produce_with(256, false);
+        assert_eq!(control.completeness, Completeness::Complete);
+        assert!(control.diagnostics.is_empty(), "{:?}", control.diagnostics);
+
+        let reported = produce_with(256, true);
+        assert_eq!(reported.completeness, Completeness::Partial);
+        assert!(reported.loss_report.losses.iter().any(|loss| matches!(
+            loss,
+            ProductionLoss::VerifiedDeclaration { key, .. } if key.as_str() == "enclosing.Outer.Inner"
+        )));
+        let grouped = reported
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == code)
+            .collect::<Vec<_>>();
+        assert_eq!(grouped.len(), 1, "{:?}", reported.diagnostics);
+        assert_eq!(grouped[0].severity, ProducerDiagnosticSeverity::Warning);
+        assert_eq!(grouped[0].declaration, None);
+        assert!(
+            grouped[0].message.contains("1 declarations")
+                && grouped[0].message.contains("enclosing.Outer.Inner"),
+            "{}",
+            grouped[0].message
+        );
+
+        let quiet = produce_with(0, true);
+        assert!(quiet.diagnostics.is_empty());
+        assert!(quiet.suppressed_diagnostics.total() > 0);
+        assert_eq!(reported.loss_report, quiet.loss_report);
+        assert_eq!(reported.completeness, quiet.completeness);
+        assert_eq!(format!("{:?}", reported.pack), format!("{:?}", quiet.pack));
+        let compiled = |production: &ArtifactProduction| {
+            compile_pack(
+                production.pack.as_ref().expect("partial pack"),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(compiled(&reported), compiled(&quiet));
     }
 
     fn produce(root: &Path, relative_paths: &[&str]) -> ArtifactProduction {

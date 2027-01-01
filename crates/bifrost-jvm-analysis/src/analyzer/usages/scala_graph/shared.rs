@@ -11,6 +11,7 @@ use brokk_bifrost_analysis::analyzer::relational_frontier::RelationalFrontierSes
 
 use brokk_bifrost_analysis::analyzer::relational_frontier::RelationalItemFrontierOutcome;
 
+use brokk_bifrost_core::analyzer::capabilities::Cancelled;
 use brokk_bifrost_core::analyzer::common::language_for_file;
 use brokk_bifrost_core::analyzer::usages::accumulator::UsageAccumulator;
 
@@ -106,37 +107,45 @@ pub(crate) struct ScalaEdgeGraph {
 /// ranges -- come out of the same `ScalaFileFacts` the walk reads, so they are
 /// built once here and the class-range index is handed on.
 fn build_scala_edges<Output, F>(
+    analyzer: &dyn IAnalyzer,
     scala: &ScalaAnalyzer,
     token: QueryToken<'_>,
     graph: &ScalaEdgeGraph,
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> Output
+) -> Result<Output, Cancelled>
 where
     Output: UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let language = brokk_bifrost_jvm::scala::language::LANGUAGE.into();
-    build_edge_output(&graph.files, keep_file, |file| {
-        collect_scala_file_edges(scala, token, graph, domain, file, &language)
-    })
+    build_edge_output(
+        &graph.files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| collect_scala_file_edges(scala, token, graph, domain, file, &language),
+    )
 }
 
 fn build_scala_edges_with_completeness<Output, F>(
+    analyzer: &dyn IAnalyzer,
     scala: &ScalaAnalyzer,
     token: QueryToken<'_>,
     graph: &ScalaEdgeGraph,
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> UsageEdgeBuildResult<Output>
+) -> Result<UsageEdgeBuildResult<Output>, Cancelled>
 where
     Output: UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let language = brokk_bifrost_jvm::scala::language::LANGUAGE.into();
-    build_edge_output_with_completeness(&graph.files, keep_file, |file| {
-        collect_scala_file_edges(scala, token, graph, domain, file, &language)
-    })
+    build_edge_output_with_completeness(
+        &graph.files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| collect_scala_file_edges(scala, token, graph, domain, file, &language),
+    )
 }
 
 fn collect_scala_file_edges(
@@ -320,6 +329,9 @@ pub(crate) struct ScalaFileScan {
     /// The external-surface hits across targets, against the callsite budget.
     pub(crate) observed: UsageAccumulator,
     pub(crate) unproven_hits: BTreeSet<UsageHit>,
+    /// Per target, references whose written name is ambiguous between several
+    /// declarations one of which is the target (#22063).
+    pub(crate) unproven_by_target: Vec<BTreeSet<UsageHit>>,
 }
 
 /// One usage query's Scala frontier: the relational session plus the resolved
@@ -460,6 +472,7 @@ impl<'a> ScalaFrontierScan<'a> {
                 let mut hits = vec![BTreeSet::new(); target_count];
                 let mut observed = budget.empty_like();
                 let mut unproven_hits = BTreeSet::new();
+                let mut unproven_by_target = vec![BTreeSet::new(); target_count];
                 let mut sink = ScalaQueryHitSink {
                     tree: item.parsed.tree(),
                     analyzer: &dispatch,
@@ -473,6 +486,7 @@ impl<'a> ScalaFrontierScan<'a> {
                     hits: &mut hits,
                     observed: &mut observed,
                     unproven_hits: keep_unproven.then_some(&mut unproven_hits),
+                    unproven_by_target: &mut unproven_by_target,
                     enclosing_cache: HashMap::default(),
                     relevant_names: relevant_names.clone(),
                     allow_all_names: false,
@@ -500,6 +514,7 @@ impl<'a> ScalaFrontierScan<'a> {
                     hits,
                     observed,
                     unproven_hits,
+                    unproven_by_target,
                 }
             })
     }
@@ -636,6 +651,11 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
             for (target_hits, file_target_hits) in hits.iter_mut().zip(file_scan.hits) {
                 target_hits.extend(file_target_hits);
             }
+            for (target_unproven, file_target_unproven) in
+                unproven.iter_mut().zip(file_scan.unproven_by_target)
+            {
+                target_unproven.extend(file_target_unproven);
+            }
             observed.absorb(file_scan.observed);
         }
         // A Scala class is equally nameable from Java and Kotlin source, and the
@@ -648,10 +668,11 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
             && let Some(target) = overloads.first().filter(|target| target.is_class())
         {
             // The cross scans add to the class's own hits, against the budget
-            // those hits already spent. Their unproven hits are kept, unlike
-            // the Scala walk's own: a Java or Kotlin file that names this class
-            // only ambiguously (competing on-demand imports) is unproven
-            // evidence, and dropping it would let the scan prove absence.
+            // those hits already spent. Their unproven hits are kept beside the
+            // Scala walk's own (`file_scan.unproven_by_target`): a file that
+            // names this class only ambiguously (competing on-demand or
+            // wildcard imports) is unproven evidence, and dropping it would
+            // let the scan prove absence.
             let mut cross = observed.empty_like();
             cross.merge(std::mem::take(&mut hits[0]), [], 0);
             crate::analyzer::usages::java_graph::scan_java_files_for_foreign_type(
@@ -672,7 +693,7 @@ impl<'a> UsageQueryResolver<'a> for ScalaQueryResolver<'a> {
                 &mut source_failures,
             );
             hits[0] = cross.hits().clone();
-            unproven[0] = cross.unproven_hits().clone();
+            unproven[0].extend(cross.unproven_hits().iter().cloned());
             observed.absorb(cross);
         }
 
@@ -737,35 +758,30 @@ impl<'a> ScalaEdgeResolver<'a> {
 
     pub(crate) fn build_edges<Output, F>(
         &self,
-        _analyzer: &dyn IAnalyzer,
+        analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
-        nodes: &HashSet<String>,
+        domain: EdgeNodeDomain<'_>,
         keep_file: F,
-    ) -> Output
+    ) -> Result<Output, Cancelled>
     where
         Output: UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        build_scala_edges(
-            self.scala,
-            token,
-            &self.graph,
-            EdgeNodeDomain::Closed(nodes),
-            keep_file,
-        )
+        build_scala_edges(analyzer, self.scala, token, &self.graph, domain, keep_file)
     }
 
     pub(crate) fn build_rooted_edges<F>(
         &self,
-        _analyzer: &dyn IAnalyzer,
+        analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
         callers: &HashSet<String>,
         keep_file: F,
-    ) -> RootedUsageEdges
+    ) -> Result<RootedUsageEdges, Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
         build_scala_edges(
+            analyzer,
             self.scala,
             token,
             &self.graph,
@@ -776,15 +792,16 @@ impl<'a> ScalaEdgeResolver<'a> {
 
     pub(crate) fn build_inbound_edges_with_completeness<F>(
         &self,
-        _analyzer: &dyn IAnalyzer,
+        analyzer: &dyn IAnalyzer,
         token: QueryToken<'_>,
         callees: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdgeBuildResult<UsageEdges>
+    ) -> Result<UsageEdgeBuildResult<UsageEdges>, Cancelled>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
         build_scala_edges_with_completeness(
+            analyzer,
             self.scala,
             token,
             &self.graph,

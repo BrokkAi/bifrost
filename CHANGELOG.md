@@ -7,6 +7,133 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.5] - 2027-01-01
+
+### Compatibility
+
+- The policy report schema version is 36. A relational assertion now checks
+  optional (`may`) rows both all included and all excluded. A verdict it cannot
+  prove this way is inconclusive with the new reason `may_proof_incomplete`,
+  and `treat-may-as-finding` reports a possible finding only for a violation
+  that holds in one of the two (#21534, #21640).
+- More Go answers stay open where they used to report verified absence:
+  symbols reached through `//go:linkname`, through indirect imports, from local
+  `replace` modules or from compiled code that Bifrost does not index. A
+  `vendor/modules.txt` that the go command would ignore or reject, for example
+  under a `go.work`, is no longer reported as locked (#22728, #22868, #23139,
+  #23157, #23165, #23135, #23140, #23169).
+- More Rust answers are incomplete instead of naming one target: a trait import
+  under an undecided `cfg`, a `#[cfg]` on a `let`, a competing impl on a
+  reference type, impls in files mounted twice, guarded records in rustdoc
+  packs, and `--extern` flags passed on by another workspace (#22939, #23045,
+  #23160, #20575, #20838, #14969).
+- More Python answers are incomplete or corrected for constructor keywords and
+  class attributes: dataclass fields that are inherited, shadowed, unannotated
+  or possibly absent, replaced `__init__` or `__new__`, classes with
+  metaclasses or non-plain bases, and guard predicates whose result is saved
+  (#23227, #23235, #23258, #23265, #23273, #23278, #23299, #22986, #22758).
+- Go to Definition on a bare call in Java or Scala no longer selects an
+  implicit type such as `java.lang.String` unless the call is known to bind it
+  (#23737).
+- Configuration predicates withhold values that contain a placeholder in
+  Spring and Log4j files, and report incomplete (#17873).
+- For Rust, `list_function_sources` takes names and `is_test` from a walk of
+  each Cargo target's module tree. A file whose mount it cannot decide has no
+  records and is reported incomplete, and `is_test` is null where it cannot
+  decide (#20541).
+- The cache schema gains migrations and several analysis cache identities
+  rotate. The first analysis after upgrade recomputes the affected artifacts.
+
+### Added
+
+- `require-both` accepts `dependency-evidence` as its `:code` input, so a query
+  or policy can require a configuration fact and a locked dependency version
+  together. Dependency rows carry `dependency_id`. Policies that use this need
+  policy document schema 10 (#22778).
+- `file_graph` takes an optional `paths` array to return only the edges of
+  selected files or directories (#20830).
+- Go `scan_usages` warns when files outside the selected build mention the
+  symbol (#23166).
+
+### Changed
+
+- Go `rename_symbol` refuses renames that would break the build or the program:
+  collisions with imports, dot imports, linkname targets or names declared in
+  build-excluded files, renaming `main` or `init`, and unexporting a name used
+  from another package. It also no longer refuses valid renames because of an
+  unrelated shadowing local (#22623, #23475, #23477, #23166, #23178, #23197,
+  #23249, #23128).
+- Java, Kotlin and Scala usage graphs and `scan_usages` keep ambiguous or
+  implicit-receiver references as unproven evidence, so fewer live declarations
+  are reported as dead or unused (#22063, #22085, #23539, #23540, #23556,
+  #23606, #23652, #23677, #23701).
+- Taint and flow analysis carry values through C# conditional expressions and
+  `??=`, copy C# by-value struct arguments in evaluation order, and connect C#
+  field accesses between methods of one object (#21724, #17854, #18365).
+- Cancelled or timed-out requests stop sooner and say so: code-quality reports
+  return an incomplete notice, and MCP tools return `DeadlineExceeded` for an
+  expired deadline (#20845, #23802, #14260).
+
+### Performance
+
+- Python policy rules no longer repeat whole-module work for each name, base
+  class or decorator they look up, or a class's hierarchy for each of its
+  methods. Most rules that stopped at a 60 s limit on a 45,000-line generated
+  module now finish within it (#23259).
+- `list_function_sources` no longer resolves Rust crates before it answers.
+  The cold inventory of a workspace with about 8,000 Rust files, which did not
+  finish before, now takes about four minutes (#20541).
+- A cold Rust index writes much less to the cache, about 37% less during
+  resolution on a large workspace, and Rust policy and definition queries use
+  less CPU (#23888, #21518, #22647).
+- Files with very many top-level declarations no longer take quadratic time in
+  dead-code checks and declaration range lookups (#23203).
+
+### Fixed
+
+- Rust resolves a local binding named like a prelude item (`drop`, `Some`,
+  `Vec`) to the local one, proves method calls inside standard macros such as
+  `format!` and `assert_eq!`, resolves `mod` in `include!` files, and reads
+  receivers through attributes (#22607, #23125, #23121, #22743, #23026).
+- Java definitions and usage graphs follow Java scoping and generics more
+  closely: fields, member types, catch parameters, pattern bindings, switch
+  local classes, record headers, generic and raw return types, array receivers
+  and bare annotation names (#22247, #22762, #23513, #23526, #23610, #23494,
+  #23582, #23636, #23673, #23515, #22231, #22285).
+- Scala no longer panics on a member reached through some renamed or wildcard
+  imports, and Scala 3 `export` clauses are followed across files. Comments
+  inside Java, Kotlin or Scala types no longer change the answer (#23633,
+  #22109, #23511, #23545, #23546).
+- Python reads annotations that run at definition time, binds local `def`,
+  `class`, `import` and walrus names, and no longer reports values read later
+  or in comprehensions as unused (#22941, #23399, #23400, #23626, #23558,
+  #23619, #23542, #23607).
+- Taint false findings and misses are fixed for Go nil slices and maps, Go
+  operator results passed as `any`, C++ class template statics and C/C++
+  block-local enumerators (#13249, #21745, #22700, #23727).
+- `usage_graph` and `most_relevant_files` keep edges from field and enum
+  initializers, imported targets that share a local name, and capped targets
+  (#22199, #23425, #23661, #23693).
+- `file_graph` keeps include edges in mixed-language workspaces, including
+  PHP (#20732).
+- Source files that are refused or hidden are reported. `list_function_sources`
+  lists skipped files, a refused Python file can still supply a module name,
+  and C# gives the same answer on cold and incremental builds (#21632, #18231,
+  #18278, #19435).
+- Bifrost reads `go.mod`, `go.work` and build directives as the go command
+  does, including the `ignore` directive and Windows paths, and treats
+  `//go:wasmexport` functions as entry points (#21528, #23113, #23547, #22631,
+  #23128).
+- `get_symbol_sources` and `get_summaries` report files they could not read,
+  a malformed `file_path` glob no longer searches the whole workspace, and
+  dotted selectors resolve as in `get_symbol_locations` (#12608, #13361,
+  #22681).
+- Long-running MCP servers notice configuration changes in intermediate
+  directories, and two servers that share a pack cache no longer both fail to
+  activate (#22427, #17300).
+- Fixes panics in `callees` for a lambda created in `finally` and in usage
+  scans when a worker thread cannot start (#23579, #5234).
+
 ## [0.17.4] - 2026-12-26
 
 ### Compatibility
@@ -133,6 +260,11 @@ projection and its commit history does not contain every source commit.
   longer makes type-flow analysis grow quadratically (#21235, #3163).
 
 ### Fixed
+
+- Procedure effects now report open coverage for bodiless Java, Kotlin and
+  Scala methods, including Kotlin `expect` and bodiless Scala `@native`
+  definitions. Dead-code reports again consider unused Java native and Kotlin
+  external methods (#21603, #21614).
 
 - `bifrost scan` no longer panics on Rust files where parser recovery leaves
   items beside an attribute (#22648).

@@ -200,6 +200,26 @@ impl ScopeTimeline {
             .unwrap_or(self.head)
     }
 
+    /// The choice point that every lexical lookup leaving the active node at
+    /// `position` crosses: a binder at the node ranks 0 on it and the
+    /// outward continuation ranks 1.
+    fn active_choice_at(
+        &self,
+        identities: &mut ResolutionIdentityCatalogBuilder,
+        position: usize,
+        namespace: ResolutionNamespace,
+    ) -> SemanticId {
+        let active = self
+            .checkpoints
+            .partition_point(|checkpoint| checkpoint.position <= position)
+            .checked_sub(1)
+            .map(|index| self.checkpoints[index].position);
+        identities.semantic(match active {
+            Some(position) => checkpoint_choice_identity(self.fact.id, position, namespace),
+            None => scope_choice_identity(self.fact.id, namespace),
+        })
+    }
+
     fn checkpoint_at(&self, position: usize) -> &ActivationCheckpoint {
         let index = self
             .checkpoints
@@ -1554,6 +1574,7 @@ pub(super) fn lower_file_resolution_facts_with_identities(
         &index,
         &call_callees,
         &reasons_by_site,
+        &timelines,
         &mut paths,
     );
     lower_root_export_paths(identities, language, &index, &gap_sources, &mut paths);
@@ -2061,6 +2082,7 @@ fn lower_root_reference_paths(
     index: &FactIndex<'_>,
     call_callees: &HashSet<ResolutionSiteId>,
     reasons_by_site: &HashMap<ResolutionSiteId, Vec<(LoweringGapOrigin, SemanticId)>>,
+    timelines: &HashMap<ResolutionScopeId, ScopeTimeline>,
     paths: &mut Vec<(PartialPathId, PartialPath)>,
 ) {
     for reference in &index.root_references {
@@ -2184,7 +2206,36 @@ fn lower_root_reference_paths(
                     WitnessStep::Node(BindingNodeId::universal_root()),
                 ]
             };
-            let precedence = vec![identities.register_precedence_namespace(
+            // A route-less lexical head that the language marks as a
+            // fall-through (Rust's implicit prelude) is consulted only when
+            // the lexical lookup found nothing. It therefore ranks below
+            // every lexical candidate of its own reference, which all leave
+            // the reference's active checkpoint: the step on that
+            // checkpoint's choice is the one every such candidate shares.
+            let mut precedence = Vec::with_capacity(2);
+            if reference.fact.owner_continued
+                && reference.fact.anchor == ResolutionRootImportAnchor::Lexical
+                && reference.fact.prefix_reference.is_none()
+                && reference.segments.is_empty()
+                && precedence_rules(language).root_fall_through_yields_to_lexical()
+            {
+                let site = index.site(reference.fact.reference);
+                let timeline = timelines
+                    .get(&site.scope)
+                    .expect("validated reference scope has a timeline");
+                let active = timeline.active_choice_at(identities, site.start_byte, namespace);
+                // A reference directly in the module's own scope shares the
+                // module choice below already.
+                if active != choice {
+                    precedence.push(registered_precedence_step(
+                        identities,
+                        active,
+                        LEXICAL_FALL_THROUGH_ORDINAL,
+                        namespace,
+                    ));
+                }
+            }
+            precedence.push(identities.register_precedence_namespace(
                 PrecedenceStep {
                     tier: PrecedenceTier::PackageOrModule,
                     ordinal: route_ordinal,
@@ -2193,7 +2244,7 @@ fn lower_root_reference_paths(
                 call_target_routes.map_or(namespace, |routes| {
                     call_target_choice_namespace(routes, route_ordinal)
                 }),
-            )];
+            ));
             let path = PartialPath::new(
                 closed_endpoint(
                     identities.source_reference_node(reference.fact.reference),
@@ -3814,6 +3865,10 @@ struct RootPrefixRule {
     /// Whether a prefixed route is exactly one positioned qualifier.
     single_prefix_segment: bool,
 }
+
+/// Rank after a binder (0), outward continuation (1), and a
+/// superseded or conditional binder (2) on the active choice.
+const LEXICAL_FALL_THROUGH_ORDINAL: u32 = 3;
 
 /// The prefix rule of a language, or `None` when it publishes no positioned
 /// root prefixes. Rust keeps the Type prefix. Java, Kotlin and Scala admit

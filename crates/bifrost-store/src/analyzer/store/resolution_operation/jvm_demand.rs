@@ -5490,7 +5490,7 @@ impl super::demand_closure::RouteRules<super::demand_closure::ClosureTag>
         if segment.namespace() != ResolutionNamespace::Package {
             let Some(rows) = self.rules.state.operation.jvm_pure_package_exports(
                 self.source,
-                segment,
+                Some(segment),
                 container,
                 &self.state.reader,
                 &self.state.completion,
@@ -5970,7 +5970,7 @@ impl super::demand_closure::HalfRules for JvmHalfRows<'_, '_, '_> {
         };
         let Some(rows) = self.rules.state.operation.jvm_pure_package_exports(
             self.source,
-            &self.source.demand,
+            None,
             container,
             &self.state.reader,
             completion,

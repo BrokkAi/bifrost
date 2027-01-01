@@ -936,6 +936,7 @@ impl<'a> ReferenceEngine<'a> {
                         analyzer,
                         overloads,
                         &candidates,
+                        self.excluded_test_files.is_none(),
                         &self.cancellation,
                     )
                 })

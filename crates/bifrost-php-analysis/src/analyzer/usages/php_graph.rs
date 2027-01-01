@@ -8,6 +8,7 @@
 mod shared;
 
 use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
+use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{
     ReplayingMemo, ReplayingMemoEntry, memo_attribution,
@@ -353,7 +354,12 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = PhpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, nodes, kinds, keep_file))
+    let catalog = resolver.catalog(nodes, kinds);
+    resolver.build_php_edges(
+        analyzer,
+        EdgeNodeDomain::ClosedWithCatalog(nodes, &catalog),
+        keep_file,
+    )
 }
 
 /// Exercise the closed-callee scan and its location-bearing evidence together.
@@ -378,7 +384,7 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = PhpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_rooted_edges(analyzer, callers, keep_file))
+    resolver.build_rooted_edges(analyzer, callers, keep_file)
 }
 
 pub(crate) fn build_php_usage_edge_weights<F>(
@@ -391,7 +397,12 @@ where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     let resolver = PhpEdgeResolver::try_new(analyzer)?;
-    Some(resolver.build_edges(analyzer, nodes, kinds, keep_file))
+    let catalog = resolver.catalog(nodes, kinds);
+    resolver.build_php_edges(
+        analyzer,
+        EdgeNodeDomain::GraphWithCatalog(nodes, &catalog),
+        keep_file,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

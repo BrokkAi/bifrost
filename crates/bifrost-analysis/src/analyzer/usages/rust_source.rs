@@ -90,6 +90,8 @@ fn build_prepared_source(
         }
     };
     Ok(PreparedRustSource {
+        prepared_charged_in_memo: false,
+        weighs_prepared: false,
         prepared,
         source,
         embedded,
@@ -174,10 +176,12 @@ pub fn request_rust_source(
         }
         Ok(source)
     };
-    if retain && let Some(memo) = &memo {
+    if retain && let (Some(memo), Some(registry)) = (&memo, &registry) {
+        let owner_id = registry.owner().owner_id();
+        let build = || prepare().map(|source| source.into_memo_entry(owner_id));
         return memo
             .entries
-            .get_or_try_build(&key, cancellation, prepare, |source| {
+            .get_or_try_build(&key, cancellation, build, |source| {
                 source
                     .receipt
                     .as_ref()
@@ -199,4 +203,256 @@ pub fn source_builds_for_test(analyzer: &dyn IAnalyzer) -> usize {
         .map_or(0, |memo| {
             memo.builds.0.load(std::sync::atomic::Ordering::Relaxed)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::tree_sitter_analyzer::ByteBounded;
+    use brokk_bifrost_core::domain_memo::DomainMemoRegistry;
+    use brokk_bifrost_core::retention_budget::{
+        AllocationCharge, RetentionBudget, SharedAllocation,
+    };
+
+    fn charged_source() -> (RetentionBudget, PreparedRustSource, usize) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        // Make the syntax estimate dominate the inventory and region bookkeeping.
+        let text: Arc<str> = Arc::from(format!("fn f() {{}}{}", " ".repeat(8192)));
+        let tree = parser.parse(text.as_ref(), None).unwrap();
+        let source = exact_rust_source(text, tree, None).unwrap();
+        let estimate = source.prepared.estimated_bytes();
+        let capacity = source.retained_bytes() + 16 * 1024;
+        assert!(capacity < 2 * estimate);
+        let owner = RetentionBudget::for_test_capacity(capacity as u64);
+        assert!(
+            source
+                .prepared
+                .ensure_retention_charge(owner.owner_id(), || {
+                    AllocationCharge::acquire(&owner, estimate)
+                })
+        );
+        (owner, source, estimate)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22647: macro wrapper omitted shared reclaim hooks")]
+    fn macro_source_forwards_syntax_reclaim() {
+        let (owner, source, estimate) = charged_source();
+        let pin = Arc::clone(&source.prepared);
+        let wrapped = source.into_memo_entry(owner.owner_id());
+        brokk_bifrost_core::retention_budget::assert_wrapper_reclaim_forwarding(
+            &owner,
+            wrapped,
+            Some(pin),
+            estimate as u64,
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22647: macro memo pinned jointly reclaimable syntax")]
+    fn macro_source_reclaims_syntax_only_after_external_pin_drops() {
+        struct Pressure(usize);
+        impl RetainedBytes for Pressure {
+            fn retained_bytes(&self) -> usize {
+                self.0
+            }
+        }
+        for invalidate_syntax in [false, true] {
+            let (owner, source, estimate) = charged_source();
+            let registry = DomainMemoRegistry::new(&owner);
+            let memo = registry.memo::<RustSourceMemo>().unwrap();
+            let syntax = owner.region::<u64, SharedAllocation<PreparedSyntaxTree>>("syntax", None);
+            let pressure = owner.region::<u64, Pressure>("pressure", None);
+            let key = SourceKey {
+                file: ProjectFile::new(std::env::temp_dir(), "macro.rs"),
+                blob: source.prepared.source_oid(),
+                variant: source.prepared.parse_variant(),
+            };
+            let pin = Arc::clone(&source.prepared);
+            let weak = Arc::downgrade(&pin);
+            let entry = SharedAllocation::try_new_weighing(Arc::clone(&pin)).unwrap();
+            let tree = syntax.insert(1, entry);
+            let wrapped = source.into_memo_entry(owner.owner_id());
+            let held = memo.entries.insert(key.clone(), wrapped);
+            assert!(matches!(&tree, BudgetedValue::Retained(_)));
+            assert!(matches!(&held, BudgetedValue::Retained(_)));
+            drop(tree);
+            if invalidate_syntax {
+                syntax.invalidate(&1);
+            }
+            drop(held);
+            owner.run_pending_tasks();
+
+            let admit = || pressure.insert(1, Pressure(estimate));
+            assert!(!matches!(admit(), BudgetedValue::Retained(_)));
+            assert!(weak.upgrade().is_some());
+            assert_eq!(syntax.get(&1).is_some(), !invalidate_syntax);
+            assert!(memo.entries.peek(&key).is_some());
+
+            drop(pin);
+            assert_eq!(weak.strong_count(), if invalidate_syntax { 1 } else { 2 });
+            assert!(matches!(admit(), BudgetedValue::Retained(_)));
+            owner.run_pending_tasks();
+            assert!(syntax.get(&1).is_none());
+            assert!(memo.entries.peek(&key).is_none());
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: pinned syntax hid macro memo's own reclaimable bytes"
+    )]
+    fn macro_source_reclaims_own_bytes_while_syntax_is_pinned() {
+        enum Pressure {
+            Atomic,
+            AtomicAfterInvalidation,
+            Required,
+        }
+        for pressure in [
+            Pressure::Atomic,
+            Pressure::AtomicAfterInvalidation,
+            Pressure::Required,
+        ] {
+            let (owner, source, estimate) = charged_source();
+            let registry = DomainMemoRegistry::new(&owner);
+            let memo = registry.memo::<RustSourceMemo>().unwrap();
+            let syntax = owner.region::<u64, SharedAllocation<PreparedSyntaxTree>>("syntax", None);
+            let key = SourceKey {
+                file: ProjectFile::new(std::env::temp_dir(), "macro.rs"),
+                blob: source.prepared.source_oid(),
+                variant: source.prepared.parse_variant(),
+            };
+            let pin = Arc::clone(&source.prepared);
+            let weak = Arc::downgrade(&pin);
+            let entry = SharedAllocation::try_new_weighing(Arc::clone(&pin)).unwrap();
+            let tree = syntax.insert(1, entry);
+            let wrapped = source.into_memo_entry(owner.owner_id());
+            let held = memo.entries.insert(key.clone(), wrapped);
+            assert!(matches!(&tree, BudgetedValue::Retained(_)));
+            assert!(matches!(&held, BudgetedValue::Retained(_)));
+            drop(tree);
+            let invalidate_syntax = matches!(pressure, Pressure::AtomicAfterInvalidation);
+            if invalidate_syntax {
+                syntax.invalidate(&1);
+            }
+            owner.run_pending_tasks();
+
+            let own = memo.entries.stats().accounted_bytes;
+            assert!(own > 0 && own < estimate as u64);
+            let free = owner
+                .capacity_bytes()
+                .saturating_sub(owner.occupied_bytes());
+            assert!(owner.shared_backing(free + own).is_none());
+            assert!(memo.entries.peek(&key).is_some());
+            drop(held);
+            owner.run_pending_tasks();
+
+            let free = owner
+                .capacity_bytes()
+                .saturating_sub(owner.occupied_bytes());
+            if matches!(pressure, Pressure::Required) {
+                assert!(owner.accounted_bytes() < owner.capacity_bytes());
+                let req = AllocationCharge::acquire_required(&owner, (free + own + 1) as usize);
+                owner.run_pending_tasks();
+                assert!(memo.entries.peek(&key).is_none());
+                assert!(syntax.get(&1).is_some());
+                assert!(weak.upgrade().is_some());
+                drop(req);
+            } else {
+                let evictions = owner.eviction_count();
+                assert!(owner.shared_backing(free + own + 1).is_none());
+                assert_eq!(owner.eviction_count(), evictions);
+                assert!(memo.entries.peek(&key).is_some());
+
+                let grant = owner.shared_backing(free + own);
+                assert!(grant.is_some());
+                owner.run_pending_tasks();
+                assert!(memo.entries.peek(&key).is_none());
+                assert_eq!(syntax.get(&1).is_some(), !invalidate_syntax);
+                assert!(weak.upgrade().is_some());
+                drop(grant);
+            }
+            syntax.invalidate(&1);
+            owner.run_pending_tasks();
+            assert!(owner.accounted_bytes() >= estimate as u64);
+            drop(pin);
+            owner.run_pending_tasks();
+            assert_eq!(owner.accounted_bytes(), 0);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22647: macro memo charged shared syntax twice")]
+    fn macro_source_excludes_only_syntax_charged_to_its_owner() {
+        let owner = RetentionBudget::for_test_capacity(1 << 24);
+        let foreign = RetentionBudget::for_test_capacity(1 << 24);
+        let registry = DomainMemoRegistry::new(&owner);
+        let memo = registry.memo::<RustSourceMemo>().unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        for payer in [None, Some(&foreign), Some(&owner)] {
+            let source: Arc<str> = Arc::from("macro_rules! m { () => {} }");
+            let tree = parser.parse(source.as_ref(), None).unwrap();
+            let source = exact_rust_source(source, tree, None).unwrap();
+            let full = source.retained_bytes();
+            let estimate = source.prepared.estimated_bytes();
+            let weak = Arc::downgrade(&source.prepared);
+            let key = SourceKey {
+                file: ProjectFile::new(std::env::temp_dir(), "macro.rs"),
+                blob: source.prepared.source_oid(),
+                variant: source.prepared.parse_variant(),
+            };
+            let syntax = payer.map(|budget| {
+                let store = budget
+                    .region::<u64, SharedAllocation<PreparedSyntaxTree>>("macro-test-syntax", None);
+                assert!(
+                    source
+                        .prepared
+                        .ensure_retention_charge(budget.owner_id(), || {
+                            store.acquire_shared_charge_for_key(&1, estimate)
+                        })
+                );
+                let entry =
+                    SharedAllocation::try_new_weighing(Arc::clone(&source.prepared)).unwrap();
+                drop(store.insert(1, entry));
+                assert!(store.get(&1).is_some());
+                store
+            });
+            let same = payer.is_some_and(|budget| budget.owner_id() == owner.owner_id());
+            assert_eq!(source.prepared.is_charged_for(owner.owner_id()), same);
+            assert_eq!(source.retained_bytes(), full);
+            let entry = source.into_memo_entry(owner.owner_id());
+            let held = memo.entries.insert(key.clone(), entry);
+            assert!(matches!(&held, BudgetedValue::Retained(_)));
+            assert_eq!(
+                held.retained_bytes(),
+                if same { full - estimate } else { full }
+            );
+
+            if let Some(store) = syntax {
+                store.invalidate(&1);
+                store.run_pending_tasks();
+                assert!(store.get(&1).is_none());
+            }
+            memo.entries.invalidate(&key);
+            assert_eq!(memo.entries.stats().entries, 0);
+            assert!(weak.upgrade().is_some());
+            if let Some(budget) = payer {
+                assert!(budget.accounted_bytes() >= estimate as u64);
+            }
+            drop(held);
+            owner.run_pending_tasks();
+            foreign.run_pending_tasks();
+            assert!(weak.upgrade().is_none());
+            assert_eq!(owner.accounted_bytes(), 0);
+            assert_eq!(foreign.accounted_bytes(), 0);
+        }
+    }
 }

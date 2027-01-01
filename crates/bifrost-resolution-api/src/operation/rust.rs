@@ -204,6 +204,8 @@ pub enum SelectedRustGapFrontierKind {
 }
 
 impl SelectedRustGapFrontierKind {
+    /// Whether an attribute-frontier closure may consider this gap. This is a
+    /// gate, not a label: a scope or binder gap is reported by `evidence_name`.
     #[doc(hidden)]
     pub const fn is_attribute_macro_frontier(self) -> bool {
         matches!(
@@ -654,6 +656,9 @@ pub struct RustConfigurationTarget {
     pub target_kind: String,
     pub target_name: String,
     pub cfg_authority: RustCfgAuthority,
+    /// The crate topology's premise: a rustflags `--extern` in some build of
+    /// this crate may supply an extern name no manifest declares.
+    pub extern_prelude_open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

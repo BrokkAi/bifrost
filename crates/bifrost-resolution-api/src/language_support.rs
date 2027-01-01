@@ -42,6 +42,30 @@ pub struct SelectedUnavailableDependencyInputs<'a> {
     pub truncated: bool,
 }
 
+/// Optional metadata probed above each source and unconditionally at the root.
+/// The domain includes absent candidates, even when capture stores no row.
+#[derive(Clone, Copy)]
+pub struct AncestorMetadata {
+    pub is_source: fn(&std::path::Path) -> bool,
+    pub names: &'static [&'static str],
+    pub root_names: &'static [&'static str],
+}
+
+impl AncestorMetadata {
+    pub fn paths<'a>(
+        self,
+        files: impl Iterator<Item = &'a ProjectFile>,
+    ) -> impl Iterator<Item = std::path::PathBuf> {
+        let directories = crate::workspace_inputs::metadata_ancestor_directories(
+            files.filter(|file| (self.is_source)(file.rel_path())),
+        );
+        directories
+            .into_iter()
+            .flat_map(move |directory| self.names.iter().map(move |name| directory.join(name)))
+            .chain(self.root_names.iter().map(std::path::PathBuf::from))
+    }
+}
+
 pub trait StoreLanguageSupport: Send + Sync {
     /// Whether the producer publishes shared closure literal rows.
     fn publishes_closure_literals(&self) -> bool {
@@ -342,6 +366,13 @@ pub trait StoreLanguageSupport: Send + Sync {
         false
     }
 
+    /// Select listing omissions that could hide dependency inputs.
+    fn configuration_listing_selector(
+        &self,
+    ) -> Option<crate::workspace_inputs::ConfigurationListingSelector> {
+        None
+    }
+
     fn selected_dependency_file_evidence_with_unavailable(
         &self,
         root: &std::path::Path,
@@ -395,6 +426,10 @@ pub trait StoreLanguageSupport: Send + Sync {
     /// appearance changes the configuration identity.
     fn retains_absent_configuration_input(&self, _path: &std::path::Path) -> bool {
         false
+    }
+    /// A simple source-ancestor domain with no retained absent rows.
+    fn ancestor_metadata(&self) -> Option<AncestorMetadata> {
+        None
     }
     /// Add language-owned metadata inputs found beside selected source files.
     fn include_native_metadata_paths(

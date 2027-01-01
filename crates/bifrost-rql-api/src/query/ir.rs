@@ -6672,11 +6672,23 @@ fn validate_cross_domain_inputs(
             ),
         ));
     }
-    if !dependency_relation && code_domain.kind.domain_kind() != Some(DomainKind::Code) {
+    let dependency_input = code_domain.kind == QueryValueKind::DependencyEvidence;
+    // `require_both` claims only that each side exists, so a dependency row,
+    // which has no programming-language axis, satisfies its code side as is.
+    let accepts_dependency_input =
+        dependency_relation || operator == super::domain::CrossDomainOperatorKind::RequireBoth;
+    if code_domain.kind.domain_kind() != Some(DomainKind::Code)
+        && !(dependency_input && accepts_dependency_input)
+    {
+        let accepted = if accepts_dependency_input {
+            "programming-code or dependency_evidence rows"
+        } else {
+            "programming-code rows"
+        };
         return Err(QueryError::new(
             code_path,
             format!(
-                "the code input of {} must produce programming-code rows, but it produces {}",
+                "the code input of {} must produce {accepted}, but it produces {}",
                 operator.operator_label(),
                 code_domain.kind.label()
             ),
@@ -6707,7 +6719,7 @@ fn validate_cross_domain_inputs(
     let descriptor = operator.descriptor();
     let accepted_code = QueryDomain::code(operator.code_languages().iter().copied())
         .expect("registered operators accept at least one language");
-    let selected_code_languages = if dependency_relation {
+    let selected_code_languages = if dependency_input {
         Language::ANALYZABLE.to_vec()
     } else {
         plan_code_languages(code)

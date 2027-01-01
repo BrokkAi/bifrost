@@ -14,7 +14,8 @@ use brokk_bifrost_core::analyzer::configuration::ConfigurationResolutionResult;
 /// proved related, the `key` that related them, and a `binding` of `unique`
 /// or `ambiguous`. A `code` or `configuration` row (from `require_both`)
 /// carries exactly one contributing input row and states nothing about any
-/// row of the other domain. A dependency-configuration relation also preserves
+/// row of the other domain. Its `code` row may be dependency evidence, which
+/// then also sets `dependency_id`. A dependency-configuration relation also preserves
 /// an unpaired `code` witness when configuration cannot establish mitigation.
 /// Its `mitigated` flag never claims runtime safety; original dependency identity,
 /// reviewed mapping and bounded effective evidence travel independently.

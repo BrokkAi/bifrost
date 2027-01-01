@@ -177,7 +177,97 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for GoSupport
             Some("go.mod" | "go.sum" | "go.work" | "go.work.sum")
         ) || path.ends_with(std::path::Path::new("vendor/modules.txt"))
     }
+    /// An unread go.work anywhere may put a module in workspace mode (#23169).
+    fn tracks_dependency_evidence_unavailable_path(&self, path: &std::path::Path) -> bool {
+        path.file_name().is_some_and(|name| name == "go.work")
+    }
+    fn configuration_listing_selector(
+        &self,
+    ) -> Option<brokk_bifrost_resolution::workspace_inputs::ConfigurationListingSelector> {
+        Some(|project, listing| {
+            use brokk_bifrost_core::analyzer::project::{
+                Project, ProjectBuildAuthority, SharedWorkspaceFileListing,
+                WorkspaceFileOmissionReason as Reason,
+            };
+            use brokk_bifrost_core::path_utils::exact_rel_path_key;
+            use brokk_bifrost_resolution::workspace_inputs::{
+                NON_EXACT_LISTING_OMISSION_REASON, listing_omission_reason_text,
+            };
+            fn workfile_rows(
+                project: &dyn Project,
+                listing: &SharedWorkspaceFileListing,
+                rows: &mut Vec<(String, String)>,
+            ) {
+                rows.extend(
+                    dependency_discovery::go_listing_omissions(
+                        project,
+                        listing,
+                        |_| true,
+                        |path| path.file_name().is_some_and(|name| name == "go.work"),
+                    )
+                    .into_iter()
+                    .map(|row| {
+                        let Some(path) = exact_rel_path_key(&row.path)
+                            .or_else(|| row.path.as_os_str().is_empty().then(String::new))
+                        else {
+                            return (
+                                row.path
+                                    .ancestors()
+                                    .skip(1)
+                                    .find_map(exact_rel_path_key)
+                                    .unwrap_or_default(),
+                                NON_EXACT_LISTING_OMISSION_REASON.to_owned(),
+                            );
+                        };
+                        (path, listing_omission_reason_text(row.reason).to_owned())
+                    }),
+                );
+            }
+            let mut rows = Vec::new();
+            workfile_rows(project, listing, &mut rows);
+            // A recorded selection leaves every path outside it unsupplied, and
+            // the shared matcher skips that row. A full build authority admits
+            // every go.work it lists as configuration, and the selection copies
+            // the authority's hiding omissions, so those already reach the
+            // evidence. Without one, a go.work outside the selection is never
+            // read, so any unselected path may hide one.
+            if listing
+                .omissions()
+                .iter()
+                .any(|omission| omission.reason == Reason::NotSelected)
+                && !matches!(
+                    project.build_authority(),
+                    ProjectBuildAuthority::Full { .. }
+                )
+            {
+                rows.push((
+                    String::new(),
+                    listing_omission_reason_text(Reason::NotSelected).to_owned(),
+                ));
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        })
+    }
     fn selected_dependency_file_evidence(
+        &self,
+        root: &std::path::Path,
+        selected: &[(
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot,
+            Option<bool>,
+        )],
+        limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+        self.selected_dependency_file_evidence_with_unavailable(
+            root,
+            selected,
+            Default::default(),
+            limits,
+        )
+    }
+    fn selected_dependency_file_evidence_with_unavailable(
         &self,
         _root: &std::path::Path,
         selected: &[(
@@ -185,6 +275,9 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for GoSupport
             brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot,
             Option<bool>,
         )],
+        unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<
+            '_,
+        >,
         limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
     ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
         let selected = selected
@@ -199,7 +292,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for GoSupport
                 oid: source.oid(),
             })
             .collect::<Vec<_>>();
-        build_evidence::collect_go_build_evidence(&snapshots, limits, None)
+        build_evidence::collect_go_build_evidence(&snapshots, unavailable, limits, None)
     }
     fn root_source_horizon_follows_provenance(&self) -> bool {
         true
@@ -4013,19 +4106,20 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome,
         brokk_bifrost_analysis::analyzer::store::StoreError,
     > {
+        use brokk_bifrost_analysis::analyzer::ResolutionNotPreparedSite as Site;
         use brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionContextEnsureOutcome as Outcome;
         use brokk_bifrost_analysis::analyzer::store::go_package_context::{
             GoUnitSummaryAdmission, GoUnitSummaryRequest,
         };
         let snapshots = self.inner.selected_workspace_snapshots();
         let Some(snapshot) = snapshots.get("go") else {
-            return Ok(Outcome::NotPrepared);
+            return Ok(Outcome::NotPrepared(Site::SnapshotMissing));
         };
         let candidate =
             if brokk_bifrost_core::analyzer::carried_context::has_candidate_publication() {
                 let Some(candidate) = store.current_candidate_fence_id(&snapshot.workspace_id)
                 else {
-                    return Ok(Outcome::NotPrepared);
+                    return Ok(Outcome::NotPrepared(Site::CandidateFenceMissing));
                 };
                 Some(candidate)
             } else {
@@ -4188,12 +4282,18 @@ impl brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionBackfillPr
         if ready {
             Ok(Outcome::Ready)
         } else {
-            Ok(Outcome::NotPrepared)
+            Ok(Outcome::NotPrepared(Site::SummaryVerificationFailed))
         }
     }
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for GoAnalyzer {
+    fn listing_changed(
+        &self,
+        listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    ) -> bool {
+        self.inner.configuration_listing_changed(listing)
+    }
     fn resolution_backfill_provider(
         &self,
     ) -> Option<
@@ -6048,6 +6148,17 @@ impl LanguageSupport for GoSupport {
         go_implicit_entry_point(analyzer, candidate)
     }
 
+    fn is_implicit_entry_point_at_declaration(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        candidate: &CodeUnit,
+        declaration: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> bool {
+        candidate.is_function()
+            && brokk_bifrost_go::entry_point::go_is_wasmexport_declaration(declaration, source)
+    }
+
     fn lexical_definitions_are_authoritative(&self) -> bool {
         false
     }
@@ -6744,7 +6855,7 @@ impl LanguageSupport for GoSupport {
         if let Some(error) = error {
             return Err(error);
         }
-        if !captured.outcome.cancelled {
+        if let Some(captured) = captured.filter(|capture| !capture.outcome.cancelled) {
             workspace.store_captured_dependency_discovery(
                 brokk_bifrost_analysis::analyzer::DependencyPackEcosystem::Go,
                 captured,
@@ -6790,7 +6901,7 @@ impl LanguageSupport for GoSupport {
         if let Some(error) = error {
             return Err(error);
         }
-        if !captured.outcome.cancelled {
+        if let Some(captured) = captured.filter(|capture| !capture.outcome.cancelled) {
             workspace.store_captured_dependency_discovery(
                 brokk_bifrost_analysis::analyzer::DependencyPackEcosystem::Go,
                 captured,
@@ -7667,6 +7778,7 @@ mod dependency_packs {
             cancellation,
             GoReconciliationTrigger::DependencyActivation,
         )
+        .map(|outcome| outcome.expect("Go dependency activation always computes discovery"))
     }
 
     /// One Go reconciliation's discovery, captured with the reads it makes
@@ -7675,6 +7787,8 @@ mod dependency_packs {
     /// activation consumes that discovery instead of reconciling again. A store
     /// failure is reported in the outcome's diagnostics and also returned, so the
     /// caller can fail on it.
+    /// A SourceChange that did not compute root discovery yields no capture,
+    /// so activation runs it.
     pub(super) fn capture_go_reconciliation(
         workspace: &WorkspaceAnalyzer,
         config: &AnalyzerConfig,
@@ -7682,13 +7796,14 @@ mod dependency_packs {
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
         trigger: GoReconciliationTrigger,
     ) -> (
-        brokk_bifrost_analysis::analyzer::semantic_model::CapturedDependencyDiscovery,
+        Option<brokk_bifrost_analysis::analyzer::semantic_model::CapturedDependencyDiscovery>,
         Option<brokk_bifrost_analysis::analyzer::store::StoreError>,
     ) {
         use brokk_bifrost_analysis::analyzer::semantic_model::dependency::DependencyResolver;
         let mut adjusted_limits = *limits;
         GoDependencyResolver.adjust_limits(config, &mut adjusted_limits);
         let mut failure = None;
+        let mut skipped = false;
         let captured =
             brokk_bifrost_analysis::analyzer::semantic_model::capture_dependency_discovery(
                 workspace.analyzer(),
@@ -7710,7 +7825,12 @@ mod dependency_packs {
                         cancellation,
                         trigger,
                     ) {
-                        Ok(outcome) => outcome,
+                        Ok(Some(outcome)) => outcome,
+                        Ok(None) => {
+                            // The read recorder requires an outcome even when we discard it.
+                            skipped = true;
+                            return DependencyDiscoveryOutcome::complete(Vec::new());
+                        }
                         Err(error) => {
                             let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
                             outcome.complete = false;
@@ -7734,7 +7854,7 @@ mod dependency_packs {
                     outcome
                 },
             );
-        (captured, failure)
+        ((!skipped).then_some(captured), failure)
     }
 
     fn domain_environment_failure(
@@ -7850,13 +7970,15 @@ mod dependency_packs {
         Some(receipts)
     }
 
+    /// None means a source edit reconciled native contexts without computing
+    /// the root discovery required for pack activation.
     pub(super) fn reconcile_selected_go_domains(
         workspace: &WorkspaceAnalyzer,
         config: &AnalyzerConfig,
         limits: &DependencyPackLimits,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
         trigger: GoReconciliationTrigger,
-    ) -> brokk_bifrost_analysis::analyzer::store::Result<DependencyDiscoveryOutcome> {
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<DependencyDiscoveryOutcome>> {
         use brokk_bifrost_analysis::analyzer::store::go_package_context::GoContextPublicationOutcome;
 
         use brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome;
@@ -7864,7 +7986,7 @@ mod dependency_packs {
         use brokk_bifrost_analysis::analyzer::store::go_package_context::profile_digest;
         let project = workspace.analyzer().project();
         let Some(store) = workspace.store() else {
-            return Ok(
+            return Ok(Some(
                 crate::analyzer::go::dependency_discovery::discover_go_packages(
                     &config.go,
                     project,
@@ -7872,16 +7994,16 @@ mod dependency_packs {
                     Some(cancellation),
                 )
                 .semantic_packs,
-            );
+            ));
         };
         let Some(go) = resolve_analyzer::<crate::analyzer::GoAnalyzer>(workspace.analyzer()) else {
-            return Ok(DependencyDiscoveryOutcome::complete(Vec::new()));
+            return Ok(Some(DependencyDiscoveryOutcome::complete(Vec::new())));
         };
         // A scoped operation owns a distinct projection even when its root and
         // numeric generation/revision match the persisted root workspace.
         let snapshots = go.inner.selected_workspace_snapshots();
         let Some(selected) = snapshots.get("go").cloned() else {
-            return Ok(DependencyDiscoveryOutcome::complete(Vec::new()));
+            return Ok(Some(DependencyDiscoveryOutcome::complete(Vec::new())));
         };
         if config.go.dependency_discovery.mode == GoDependencyDiscoveryMode::Disabled {
             let discovered = crate::analyzer::go::dependency_discovery::discover_go_packages(
@@ -7891,7 +8013,7 @@ mod dependency_packs {
                 Some(cancellation),
             );
             go.record_build_selection(&discovered)?;
-            return Ok(discovered.semantic_packs);
+            return Ok(Some(discovered.semantic_packs));
         }
         let incarnation = store.capture_workspace_projection_incarnation(&selected)?;
         let (base_environment, before, prior_heads, domains) = if trigger
@@ -7921,7 +8043,7 @@ mod dependency_packs {
                                 Some(cancellation),
                             );
                         go.record_build_selection(&discovered)?;
-                        return Ok(discovered.semantic_packs);
+                        return Ok(Some(discovered.semantic_packs));
                     }
                 };
             (base_environment, before, prior_heads, domains)
@@ -7943,7 +8065,7 @@ mod dependency_packs {
                                 Some(cancellation),
                             );
                         go.record_build_selection(&discovered)?;
-                        return Ok(discovered.semantic_packs);
+                        return Ok(Some(discovered.semantic_packs));
                     }
                 };
             let before = Some(store.observe_go_context_inputs(&selected, project, cancellation)?);
@@ -8027,10 +8149,13 @@ mod dependency_packs {
                     record_native_context_refusal(&mut outcome, limits, message);
                 }
             }
+            if trigger == GoReconciliationTrigger::SourceChange {
+                return Ok(None);
+            }
             if outcome.complete && !outcome.cancelled && !cancellation.is_cancelled() {
                 brokk_bifrost_analysis::analyzer::dependency_support::declare_external_discovery_reads_complete();
             }
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
         let base = brokk_bifrost_analysis::analyzer::store::go_package_context::base_profile_digest(
             &base_template,
@@ -8065,6 +8190,7 @@ mod dependency_packs {
             >,
         }
         let mut aggregate = DependencyDiscoveryOutcome::complete(Vec::new());
+        let mut root_reused = false;
         let mut worker_failures = Vec::new();
         let mut native_refusals = Vec::new();
         let mut native_cancelled = false;
@@ -8376,11 +8502,11 @@ mod dependency_packs {
                     }
                 };
                 if let Some((_identity, profile)) = reused {
-                    if root_key
-                        .as_ref()
-                        .is_some_and(|key| key.0 == domain.directory && key.1 == domain.gowork_path)
-                        && !go.activate_native_context_profile(selected, profile)?
-                    {
+                    let is_root = root_key.as_ref().is_some_and(|key| {
+                        key.0 == domain.directory && key.1 == domain.gowork_path
+                    });
+                    root_reused |= is_root;
+                    if is_root && !go.activate_native_context_profile(selected, profile)? {
                         brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads();
                         let message = "Reused Go native package context could not be activated at the captured selected snapshot".to_owned();
                         eprintln!("go.native_context_inputs_changed: domain {domain:?}: {message}");
@@ -8442,6 +8568,9 @@ mod dependency_packs {
             let context = format!("Go domain workers failed: {worker_failures:?}");
             return Err(worker_failures.remove(0).context(context));
         }
+        if trigger == GoReconciliationTrigger::SourceChange && (root_reused || root_key.is_none()) {
+            return Ok(None);
+        }
         for refusal in native_refusals {
             record_native_context_refusal(&mut aggregate, limits, refusal);
         }
@@ -8449,7 +8578,7 @@ mod dependency_packs {
         if aggregate.complete && !aggregate.cancelled && !cancellation.is_cancelled() {
             brokk_bifrost_analysis::analyzer::dependency_support::declare_external_discovery_reads_complete();
         }
-        Ok(aggregate)
+        Ok(Some(aggregate))
     }
 }
 
@@ -8861,7 +8990,10 @@ mod hierarchy_tests {
             }
             fs::write(path, source).unwrap();
         }
-        let analyzer = GoAnalyzer::from_project(TestProject::new(root, Language::Go));
+        // The fixture directory holds every input, so its listing is certified.
+        let analyzer = GoAnalyzer::from_project(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap(),
+        );
         persist_live_go_sources_for_test(&analyzer);
         analyzer
     }
@@ -8931,6 +9063,88 @@ mod hierarchy_tests {
                 "path index must be retained"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#22437: an uncertified file set hid a Go caller behind a complete graph")]
+    fn uncertified_file_set_cannot_close_go_inbound_names() {
+        // Without a canonical build context even the full listing's graph is
+        // incomplete, so the certified control needs Go discovery.
+        if !std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("uncertified file-set graph regression requires Go discovery");
+            return;
+        }
+        use brokk_bifrost_analysis::analyzer::usages::workspace_graph::canonical_workspace_graph::SelectedWorkspaceUsageGraphProjectionOutcome as Outcome;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject, Project};
+        use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("hidden")).unwrap();
+        for (path, source) in [
+            ("go.mod", "module example.test/app\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package app\nfunc Main(){Helper()}\nfunc Helper(){}\n",
+            ),
+            (
+                "hidden/x.go",
+                "package hidden\nimport \"example.test/app\"\nfunc X(){app.Helper()}\n",
+            ),
+        ] {
+            std::fs::write(root.join(path), source).unwrap();
+        }
+        let full = Arc::new(FilesystemProject::new(root).unwrap());
+        let files = ["main.go", "go.mod"];
+        let subset = FileSetProject::new(root, files.map(std::path::PathBuf::from))
+            .with_omissions(Default::default())
+            .with_live_delegate(
+                full.clone(),
+                Arc::new(
+                    files
+                        .map(|s| ProjectFile::new(root, s))
+                        .into_iter()
+                        .collect(),
+                ),
+            );
+        let build = |project: Arc<dyn Project>| {
+            let go = GoAnalyzer::new(project.clone());
+            persist_live_go_sources_for_test(&go);
+            let discovery = dependency_discovery::discover_go_packages(
+                &brokk_bifrost_core::analyzer::config::AnalyzerConfig::default().go,
+                project.as_ref(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+            go.record_build_selection(&discovery).unwrap();
+            let files = go.get_analyzed_files().into_iter().collect::<Vec<_>>();
+            let projection = native_graph::build_go_native_workspace_graph_for_files(
+                &go,
+                &files,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            (go.graph_inventory_complete(), projection)
+        };
+        let (false, Outcome::Incomplete(partial)) = build(Arc::new(subset)) else {
+            panic!("the hidden caller must leave the graph open");
+        };
+        assert_eq!(partial.edges.len(), 1);
+        assert!(partial.unresolved_names.is_none());
+        assert!(
+            partial
+                .incomplete_inventory
+                .unwrap()
+                .contains(&QueryIncompleteReason::unknown_inventory())
+        );
+        let (true, Outcome::Complete(all)) = build(full) else {
+            panic!("the full listing must include both callers");
+        };
+        assert_eq!(all.edges.len(), 2);
     }
 
     #[hardwon(
@@ -9008,7 +9222,7 @@ mod hierarchy_tests {
                 func (DifferentLength) Run(a,b [5]int, tail ...chan<- int) (int,error) { return 0,nil }\n\
                 func (DifferentDirection) Run(a,b [4]int, tail ...<-chan int) (int,error) { return 0,nil }\n")
             .build();
-        let analyzer = GoAnalyzer::new(project.project_dyn());
+        let analyzer = GoAnalyzer::new(project.certified_project_dyn());
         let index = analyzer.hierarchy_index("").unwrap();
         let contract = analyzer
             .get_all_declarations()
@@ -9210,7 +9424,7 @@ mod hierarchy_tests {
                  func (Worker) Run() error { return nil }\n",
             )
             .build();
-        let analyzer = GoAnalyzer::new(project.project_dyn());
+        let analyzer = GoAnalyzer::new(project.certified_project_dyn());
         persist_live_go_sources_for_test(&analyzer);
 
         assert_eq!(
@@ -9286,7 +9500,7 @@ mod hierarchy_tests {
                  type TextAlias = string\n",
             )
             .build();
-        let analyzer = GoAnalyzer::new(project.project_dyn());
+        let analyzer = GoAnalyzer::new(project.certified_project_dyn());
         persist_live_go_sources_for_test(&analyzer);
         let index = analyzer.hierarchy_index("").unwrap();
         let slice_alias = analyzer
@@ -10003,4 +10217,191 @@ mod pending_publication_tests {
         assert!(docs_only.graph_inventory_complete());
         assert!(docs_only.graph_inventory_complete_with_named_refusals());
     }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::project::TestProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14752: nested edits captured empty complete Go discovery and lost root packs"
+    )]
+    fn go_nested_edit_preserves_root_activation() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            DependencyPackLimits, HostActivationContext, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, catalog::SemanticPackCatalog,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::{
+            DependencyPackEcosystem, DependencyPackWorkspaceContext, WorkspaceAnalyzer,
+        };
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        if !std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            eprintln!("skipping nested-module activation regression: Go discovery requires go");
+            return;
+        }
+        for vendor in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let fix = temp.path().canonicalize().unwrap();
+            let root = &fix.join("workspace");
+            let write = |f: std::path::PathBuf, content: &str| {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, content).unwrap();
+            };
+            let cache = fix.join("modules");
+            for (dir, name, v, hash) in [
+                (
+                    root.join("tools"),
+                    "tools",
+                    "v1.0.0",
+                    "h1:0hsTpF2Z6ND5Daexrh01TkOwurOtxMvRzGnOPdVJ+Yg=",
+                ),
+                (
+                    root.clone(),
+                    "root",
+                    "v1.2.0",
+                    "h1:R2NRVHpEIH8q6KPeIWVELvhoqACx8EdzHFk7MvCZT5M=",
+                ),
+            ] {
+                write(
+                    dir.join("go.mod"),
+                    &format!(
+                        "module example.com/{name}\n\ngo 1.22\n\nrequire example.org/dep {v}\n"
+                    ),
+                );
+                write(
+                    dir.join("caller.go"),
+                    &format!(
+                        "package {name}\nimport \"example.org/dep\"\nfunc Call() {{ dep.Hello() }}\n"
+                    ),
+                );
+                if vendor {
+                    write(
+                        dir.join("vendor/modules.txt"),
+                        &format!("# example.org/dep {v}\n## explicit; go 1.22\nexample.org/dep\n"),
+                    );
+                    write(
+                        dir.join("vendor/example.org/dep/dep.go"),
+                        "package dep\nfunc Hello() {}\n",
+                    );
+                } else {
+                    // Checksums from go mod download for these exact module files.
+                    let module = "module example.org/dep\n\ngo 1.22\n";
+                    let download = cache.join("cache/download/example.org/dep/@v");
+                    write(
+                        download.join(format!("{v}.info")),
+                        &format!(r#"{{"Version":"{v}"}}"#),
+                    );
+                    write(download.join(format!("{v}.mod")), module);
+                    write(download.join(format!("{v}.ziphash")), hash);
+                    let extracted = cache.join(format!("example.org/dep@{v}"));
+                    write(extracted.join("go.mod"), module);
+                    write(extracted.join("dep.go"), "package dep\nfunc Hello() {}\n");
+                    write(
+                        dir.join("go.sum"),
+                        &format!(
+                            "example.org/dep {v} {hash}\nexample.org/dep {v}/go.mod h1:6uNMxUgFC6WGOvrFDRvrm4Xt8eXio8t2fRopltnmUow=\n"
+                        ),
+                    );
+                }
+            }
+            let mut config = AnalyzerConfig::default();
+            config.go.dependency_discovery.gomodcache = Some(cache);
+            config.go.dependency_discovery.gopath = Some(fix.join("gopath"));
+            let build = || {
+                WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+                    Arc::new(TestProject::new(root, Language::Go)),
+                    config.clone(),
+                    &BTreeSet::from([Language::Go]),
+                )
+                .unwrap()
+            };
+            let catalog =
+                SemanticPackCatalog::open_ephemeral(Default::default()).expect("ephemeral catalog");
+            let activation = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: HostActivationContext::library_none(),
+                approximate_standard_libraries: Vec::new(),
+                bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                evidence: Vec::new(),
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            let cancellation = CancellationToken::new();
+            let inspect = |ws: &WorkspaceAnalyzer| {
+                let ctx = DependencyPackWorkspaceContext {
+                    catalog: &catalog,
+                    persistence: None,
+                    activation: &activation,
+                    limits: DependencyPackLimits::default(),
+                    cancellation: &cancellation,
+                };
+                let installed =
+                    ws.activate_dependency_packs(&config, &[DependencyPackEcosystem::Go], ctx);
+                let discovery = &installed.ecosystems[0].discovery;
+                (
+                    discovery.complete,
+                    discovery
+                        .dependencies
+                        .iter()
+                        .map(|row| row.id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let ws = build();
+            let expected = (true, vec!["go:curated:example.org/dep@v1.2.0".to_owned()]);
+            assert_eq!(inspect(&ws), expected);
+            write(
+                root.join("tools/caller.go"),
+                "package tools\nimport \"example.org/dep\"\nfunc Call() { dep.Hello(); dep.Hello() }\n",
+            );
+            let ws = ws.update(&BTreeSet::from([ProjectFile::new(root, "tools/caller.go")]));
+            let updated = inspect(&ws);
+            let fresh = inspect(&build());
+            assert_eq!(fresh, expected);
+            assert_eq!(updated, fresh, "vendor={vendor}");
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_POINT: std::cell::RefCell<Option<(&'static str, CancellationToken)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn cancel_at(point: &str) {
+    CANCEL_POINT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|(name, _)| *name == point) {
+            slot.take().unwrap().1.cancel();
+        }
+    });
+}
+
+#[cfg(test)]
+struct CancelGuard;
+
+#[cfg(test)]
+impl CancelGuard {
+    fn assert_fired(self) {
+        assert!(CANCEL_POINT.with_borrow(Option::is_none));
+    }
+}
+
+#[cfg(test)]
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        CANCEL_POINT.set(None);
+    }
+}
+
+#[cfg(test)]
+fn arm_cancel_at(point: &'static str, token: &CancellationToken) -> CancelGuard {
+    CANCEL_POINT.set(Some((point, token.clone())));
+    CancelGuard
 }

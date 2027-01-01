@@ -1695,17 +1695,19 @@ pub(crate) const RUST_IMPORT_ROUTES_SQL: &str =
     "SELECT scope.source_scope, token.local_key, token.import_start_byte,
                 token.import_end_byte, json_extract(route.body, '$[8][2][2]')
          FROM resolution_node_catalog scope
-         CROSS JOIN resolution_paths route
+         CROSS JOIN resolution_paths route INDEXED BY resolution_paths_forward
            ON route.blob_id=scope.blob_id AND route.start_node=scope.local_key
           AND route.end_node=-1 AND route.root_terminal IS NOT NULL
          CROSS JOIN resolution_semantic_catalog token
            ON token.blob_id=route.blob_id
           AND token.local_key=json_extract(route.body, '$[4][#-2]')
           AND token.import_source_site IS NOT NULL
-         WHERE scope.blob_id=?1
-           AND scope.source_scope IN (
+         WHERE likely(scope.blob_id=?1)
+           AND scope.source_scope IS NOT NULL
+           AND likelihood(scope.source_scope IN (
              SELECT native_scope FROM source_rust_import_contexts
-             WHERE blob_id=?1 AND native_scope IS NOT NULL AND cfg_condition<>'always')";
+             WHERE blob_id=?1 AND native_scope IS NOT NULL AND cfg_condition<>'always'
+           ),0.000001)";
 
 /// What qualifying one import token needs, for one blob. An absent token is
 /// unconditional: no import context contains it, or its one context is `always`.

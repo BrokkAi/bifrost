@@ -96,6 +96,7 @@ impl PackagePairingRules for GoPackagePlanRules<'_, '_, '_> {
 }
 
 struct GoPackageBridgeRules {
+    gaps: HashMap<SelectedResolutionMountOrdinal, ResolutionCompletion>,
     source: BindingFragmentId,
     completion: ResolutionCompletion,
 }
@@ -112,7 +113,10 @@ impl PackageBridgeRules for GoPackageBridgeRules {
     ) -> Result<Option<Self::Admission>> {
         Ok(Some(PackageBridgeAdmission {
             evidence: pair.target_fragment,
-            completion: self.completion.clone(),
+            completion: self.gaps.get(&pair.target_mount).map_or_else(
+                || self.completion.clone(),
+                |gap| self.completion.combine(gap),
+            ),
         }))
     }
 
@@ -327,17 +331,16 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
-        let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(caller) = go_read_or_error!(self.go_mount_for_path(caller_path, cancellation))
+        else {
             return Ok(None);
         };
         let record = self
             .ready
             .inventory
             .mount_record_by_ordinal(caller.ordinal())?;
-        let Some(version) = super::go_context::go_placement_file_version(
-            self.ready.inventory.connection(),
-            &record,
-        )?
+        let Some(version) =
+            go_read_or_error!(self.ready.go_placement_version(&record, cancellation))
         else {
             return Ok(None);
         };
@@ -385,7 +388,10 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(GoDotImportContext::Cancelled);
         }
-        let Some(selection) = self.go_context_selection(context_id, source_role)? else {
+        let Some(selection) = go_read_or!(
+            self.go_context_selection(context_id, source_role, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let outcome = self.go_package_context_for_selection(
@@ -401,7 +407,6 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(outcome)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub(super) fn go_package_context_for_selection(
         &self,
         context_id: i64,
@@ -420,17 +425,21 @@ impl SelectedResolutionOperation<'_, '_> {
             GoDotImportContext::Ready { context, inventory } => (context, inventory),
             other => return Ok(other),
         };
-        let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(source) = go_read_or!(
+            self.go_mount_for_path(caller_path, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let source_record = self
             .ready
             .inventory
             .mount_record_by_ordinal(source.ordinal())?;
-        let connection = self.ready.inventory.connection();
-        let Some(version) =
-            super::go_context::go_placement_file_version(connection, &source_record)?
-        else {
+        let Some(version) = go_read_or!(
+            self.ready
+                .go_placement_version(&source_record, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let Some(package) = go_read_or!(
@@ -451,6 +460,10 @@ impl SelectedResolutionOperation<'_, '_> {
                     ..
                 },
             ) if source_role == "go" => "test",
+            // An ignored file is compiled with the production package only,
+            // never with other ignored files that hold unrelated constraints
+            // (#20492).
+            _ if source_role == "ignored" => "go",
             _ => source_role,
         };
         let peer_request = super::file_context::PeerSelection {
@@ -458,9 +471,12 @@ impl SelectedResolutionOperation<'_, '_> {
             package,
             source_role: peer_role.to_owned(),
         };
-        let Some(peers) = self.read_package_peers(&peer_request, cancellation)? else {
+        let Some(mut peers) = self.read_package_peers(&peer_request, cancellation)? else {
             return Ok(GoDotImportContext::Cancelled);
         };
+        if source_role == "ignored" && !peers.contains(&source.ordinal()) {
+            peers.push(source.ordinal());
+        }
         let SelectedPackageRows::Ready(references) = self
             .ready
             .selected_package_references(source.ordinal(), cancellation)?
@@ -468,6 +484,14 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(GoDotImportContext::Cancelled);
         };
         let references = unique_package_references_by_token(&references)?;
+        let inventory_peers = if self.go_is_inventory_package(context_id, package) {
+            peers.as_slice()
+        } else {
+            &[]
+        };
+        let Some(gaps) = self.go_candidate_gaps(context_id, inventory_peers, cancellation)? else {
+            return Ok(GoDotImportContext::Cancelled);
+        };
         let assembly = drive_package_bridges(
             &self.ready,
             &peers,
@@ -477,6 +501,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 request: &peer_request,
             },
             &GoPackageBridgeRules {
+                gaps,
                 source: source.fragment(),
                 completion: context.inventory_completion().clone(),
             },

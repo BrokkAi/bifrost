@@ -222,6 +222,11 @@ impl PreparedSyntaxTree {
         self.retention_charge.ensure_charged(owner_id, acquire)
     }
 
+    /// The tree pins this owner's charge until its last reference drops.
+    pub fn is_charged_for(&self, owner_id: u64) -> bool {
+        self.retention_charge.is_charged_for(owner_id)
+    }
+
     pub fn with_parse_variant(mut self, variant: crate::gitblob::ParseVariant) -> Self {
         self.parse_variant = variant;
         self

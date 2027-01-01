@@ -7,6 +7,9 @@ use crate::code_quality::ReportLines;
 use brokk_bifrost_analysis::analyzer::i_analyzer::{
     SourceInventoryCompletion, SourceInventoryPreflight,
 };
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use crate::code_quality::append_ambiguous_path_notes;
 
@@ -169,6 +172,20 @@ impl crate::searchtools::summaries::ReadCompleted
     }
 }
 
+impl super::StopDiscardableReport for ReportDeadCodeAndUnusedAbstractionSmellsResult {
+    fn discard_for_stop(&mut self, reason: crate::searchtools::summaries::SummaryIncompleteReason) {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::SourceInventoryIncompleteReason;
+        self.report = crate::searchtools::summaries::read_incomplete_notice(Some(reason));
+        self.completion = SourceInventoryCompletion::Uncertain(
+            SourceInventoryIncompleteReason::SourceInventoryIncomplete,
+        );
+        self.ambiguous_paths.clear();
+        self.complete = false;
+        self.incomplete_reason = Some(reason);
+        self.truncated = true;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CandidateSelection {
     candidates: Vec<CodeUnit>,
@@ -298,6 +315,7 @@ fn dead_code_and_unused_abstraction_smells_report(
     truncated |= candidate_selection.truncated;
     // Resolve excluded-file names once for the whole report, before either
     // native projection or precise inverse search can declare a candidate dead.
+    let cancellation = current_query_cancellation();
     let outside_build_names = (|| -> brokk_bifrost_store::analyzer::store::Result<_> {
         let languages: HashSet<_> = candidate_selection
             .candidates
@@ -306,6 +324,9 @@ fn dead_code_and_unused_abstraction_smells_report(
             .collect();
         let mut files = HashSet::default();
         for language in languages {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             if let Some(support) =
                 language_support_for_hook(language, "dead_code_outside_build_files")
             {
@@ -342,6 +363,9 @@ fn dead_code_and_unused_abstraction_smells_report(
         .map(code_unit_language)
         .collect::<HashSet<_>>()
     {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let Some(support) = language_support_for_hook(language, "dead_code_coverage") else {
             continue;
         };
@@ -486,6 +510,9 @@ fn dead_code_and_unused_abstraction_smells_report(
     // change which ten explanations the report presents first.
     let mut precise_go = Vec::new();
     for candidate in &candidate_selection.candidates {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if let Some(reason) = coverage_vetoes.get(&candidate.declaration_id()) {
             skipped.push(format!(
                 "`{}`: {reason}; evidence is inconclusive",
@@ -600,17 +627,24 @@ fn dead_code_and_unused_abstraction_smells_report(
             findings.push(finding);
         }
     }
-    let precise_queries = query_graph_usage_batches(
-        analyzer,
-        &precise_go
-            .iter()
-            .map(|(candidate, _, _)| *candidate)
-            .collect::<Vec<_>>(),
-        usage_candidate_file_cap,
-        usage_cap,
-    );
+    let precise_queries = if query_stop_observed(cancellation.as_ref()) {
+        Vec::new()
+    } else {
+        query_graph_usage_batches(
+            analyzer,
+            &precise_go
+                .iter()
+                .map(|(candidate, _, _)| *candidate)
+                .collect::<Vec<_>>(),
+            usage_candidate_file_cap,
+            usage_cap,
+        )
+    };
     let mut deferred_skip_count = 0;
     for ((candidate, range, skip_position), query) in precise_go.into_iter().zip(precise_queries) {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let mut candidate_skips = Vec::new();
         if let Some(finding) = analyze_candidate_query(
             &mut declaration_syntax,
@@ -628,6 +662,9 @@ fn dead_code_and_unused_abstraction_smells_report(
         skipped.splice(position..position, candidate_skips);
     }
     for id in EdgePassId::ALL {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if let Some(bucket) = native_buckets.remove(&id) {
             findings.extend(
                 prove_native_candidates(
@@ -679,6 +716,7 @@ fn dead_code_and_unused_abstraction_smells_report(
             source_inventory.completion
         ));
     }
+    query_stop_observed(cancellation.as_ref());
     let incomplete = crate::result_incomplete::query_read_incomplete(&query_scope);
     if !incomplete.is_empty() {
         truncated = true;
@@ -862,8 +900,12 @@ fn dead_code_candidates(
         .filter(|name| !name.is_empty())
         .collect();
 
+    let cancellation = current_query_cancellation();
     if !targets.is_empty() {
         for fq_name in targets {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             brokk_bifrost_analysis::analyzer::name_coverage::record_name_coverage(
                 analyzer, fq_name, None,
             );
@@ -874,6 +916,9 @@ fn dead_code_candidates(
             }
             let mut matched_any = false;
             for definition in definitions {
+                if query_stop_observed(cancellation.as_ref()) {
+                    break;
+                }
                 if restrict_to_selected_files
                     && !selected_file_ids.contains(&canonical_file_identity(definition.source()))
                 {
@@ -905,7 +950,13 @@ fn dead_code_candidates(
         }
     } else {
         for file in files {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             for declaration in analyzer.declarations(file) {
+                if query_stop_observed(cancellation.as_ref()) {
+                    break;
+                }
                 if !is_dead_code_candidate(declaration_syntax, &declaration, skipped) {
                     continue;
                 }
@@ -2842,11 +2893,23 @@ fn is_dead_code_candidate(
                 return false;
             }
         }
+        if code_unit.is_function()
+            && declaration_node_matches(declaration_syntax, code_unit, |node, source| {
+                support.is_implicit_entry_point_at_declaration(analyzer, code_unit, node, source)
+            })
+        {
+            return false;
+        }
     }
     if language == Language::Kotlin && kotlin_implicit_entry_point(declaration_syntax, code_unit) {
         return false;
     }
-    if brokk_bifrost_core::analyzer::model::SignatureMetadata::unit_is_declaration_only(
+    // JVM declarations are not overload stubs. Each has its own usage
+    // evidence even when its implementation lives elsewhere.
+    if !matches!(
+        language,
+        Language::Java | Language::Kotlin | Language::Scala
+    ) && brokk_bifrost_core::analyzer::model::SignatureMetadata::unit_is_declaration_only(
         &analyzer.signature_metadata(code_unit),
     ) {
         return false;
@@ -5020,10 +5083,14 @@ fn query_graph_usage_batches(
     file_cap: usize,
     usage_cap: usize,
 ) -> Vec<GraphQueryResult> {
-    let admitted = candidates
-        .iter()
-        .map(|candidate| admit_graph_usage_files(analyzer, candidate, file_cap, None))
-        .collect::<Vec<_>>();
+    let cancellation = current_query_cancellation();
+    let mut admitted = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if query_stop_observed(cancellation.as_ref()) {
+            return Vec::new();
+        }
+        admitted.push(admit_graph_usage_files(analyzer, candidate, file_cap, None));
+    }
     let cancellations = candidates
         .iter()
         .map(|_| CancellationToken::default())
@@ -5040,6 +5107,9 @@ fn query_graph_usage_batches(
     groups.sort_by_key(|indices| indices[0]);
     let mut results = candidates.iter().map(|_| None).collect::<Vec<_>>();
     for indices in groups {
+        if query_stop_observed(cancellation.as_ref()) {
+            return Vec::new();
+        }
         let strategy = graph_strategy_for(candidates[indices[0]])
             .expect("precise candidates have a usage strategy");
         let queries = indices

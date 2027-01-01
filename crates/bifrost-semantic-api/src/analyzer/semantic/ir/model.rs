@@ -3536,6 +3536,9 @@ pub enum SemanticEffect {
         subject: ValueId,
         payload: Option<SynchronizationPayload>,
     },
+    /// Cleanup specialization may evaluate one callable value at several points, each with its own
+    /// evidence and optional environment allocation, so consumers keyed by identity must merge
+    /// agreeing events and fail closed on disagreement.
     CallableCreation {
         result: ValueId,
         callable: CallableValue,

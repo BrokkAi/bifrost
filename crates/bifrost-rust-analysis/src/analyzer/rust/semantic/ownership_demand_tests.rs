@@ -2644,6 +2644,90 @@ fn ownership_standard_root_tracks_second_unit_reaching_file() {
 }
 
 #[test]
+#[hardwon("#23074: pinned Cargo member absence blocked standard-root certification")]
+fn ownership_standard_root_pinned_member_configuration() {
+    use crate::analyzer::semantic::PointerAccessKind;
+    // A held legacy `config` masks `config.toml`, which must not be probed.
+    for (ignore, created) in [
+        ("", "b/.cargo/config.toml"),
+        ("b/.cargo/config.toml\n", "b/.cargo/config.toml"),
+        ("", "b/.cargo/config"),
+    ] {
+        let (temp, _) = project(&[
+            (".gitignore", ignore),
+            ("Cargo.toml", "[workspace]\nmembers=['a','b']\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "a/src/lib.rs",
+                "fn subject(p: *mut i32) { unsafe { std::ptr::write(p, 1); } }",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("b/src/lib.rs", "pub fn other() {}"),
+        ]);
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let (workspace, _) = certified_analyzer(&root);
+        let cancellation = CancellationToken::default();
+        let check = |workspace: &crate::analyzer::workspace::WorkspaceAnalyzer, expected: bool| {
+            let view = workspace.pin_current_view(&cancellation).unwrap();
+            let pinned = view.analyzer();
+            assert!(pinned.pins_source_against_live_disk());
+            let _scope = AnalyzerQueryScope::new(pinned.analyzer());
+            let base = materialize_path(pinned, "a/src/lib.rs");
+            for _ in 0..2 {
+                let mut budget = SemanticBudget::default();
+                let mut request = SemanticRequest::new(&mut budget, &cancellation);
+                let omissions =
+                    AnalyzerQueryScope::capturing_read_incompleteness(pinned.analyzer());
+                let result = pinned
+                    .ownership_procedure_handle(&base, &mut request)
+                    .unwrap();
+                let reasons = omissions.captured_read_incompleteness();
+                let write = result
+                    .available_value()
+                    .unwrap()
+                    .handle
+                    .semantics()
+                    .pointer_accesses()
+                    .iter()
+                    .any(|access| access.kind == PointerAccessKind::WriteWithoutDrop);
+                assert_eq!(write, expected, "{ignore:?}: {reasons:?}");
+                if !expected {
+                    let detail = format!("{reasons:?}");
+                    assert!(
+                        detail.contains("UnevaluatedInvocationConfiguration")
+                            && detail.contains(created),
+                        "{detail}"
+                    );
+                    // The selected status is a content gap, never a provider stop.
+                    assert!(
+                        !detail.contains("standard root reachability unavailable"),
+                        "{detail}"
+                    );
+                    if created == "b/.cargo/config" {
+                        assert!(!detail.contains("b/.cargo/config.toml"), "{detail}");
+                    }
+                }
+            }
+        };
+        check(&workspace, true);
+        let config = ProjectFile::new(root.clone(), created);
+        std::fs::create_dir_all(root.join("b/.cargo")).unwrap();
+        config
+            .write("[build]\nrustflags=['--extern=std=shadow']\n")
+            .unwrap();
+        let updated = workspace.update(&[config].into_iter().collect());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&updated);
+        check(&updated, false);
+    }
+}
+
+#[test]
 #[hardwon(
     "#14438: an appearing ancestor Cargo configuration left a stale standard-root certificate"
 )]

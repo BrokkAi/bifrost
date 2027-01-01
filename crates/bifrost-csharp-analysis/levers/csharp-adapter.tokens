@@ -39,3 +39,8 @@
 22026-csharp-coalesce-and-aggregate-value-flow
 22167-csharp-deconstructing-assignment-result-gap
 22842-csharp-coalesce-dead-rhs-call
+21724-csharp-conditional-and-coalescing-assignment-values
+23598-csharp-local-function-environment-locator
+17854-csharp-argument-copy-order
+18365-csharp-instance-field-receiver
+13158-csharp-switch-section-pattern-gaps

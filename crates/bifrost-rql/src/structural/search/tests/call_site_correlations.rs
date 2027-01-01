@@ -93,3 +93,179 @@ fn invoked_callback_retains_proof_with_open_coverage() {
         "{result:#?}"
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#23579: repeated creation of a lambda on finally exits panicked in callback traversal"
+)]
+fn finally_copies_preserve_the_invoked_callback() {
+    for (path, selector, expected_kind, source) in [
+        (
+            "example.py",
+            "function",
+            Some("lambda"),
+            r#"def invoke(cb):
+    (cb)()
+
+def final_lambda(c):
+    try:
+        if c:
+            return 1
+    finally:
+        f = lambda: 1
+        invoke(f)
+"#,
+        ),
+        (
+            "example.js",
+            "function",
+            Some("lambda"),
+            r#"function invoke(cb) { return cb(); }
+function final_lambda(c) {
+    try {
+        if (c) return 1;
+    } finally {
+        invoke(() => c);
+    }
+}
+"#,
+        ),
+        (
+            "example.ts",
+            "function",
+            Some("lambda"),
+            r#"function invoke(cb: () => boolean) { return cb(); }
+function final_lambda(c: boolean) {
+    try { if (c) return 1; }
+    finally { invoke(() => c); }
+}"#,
+        ),
+        (
+            "Example.java",
+            "method",
+            None,
+            r#"class Example {
+    boolean invoke(java.util.function.BooleanSupplier cb) { return cb.getAsBoolean(); }
+    int final_lambda(boolean c) {
+        try { if (c) return 1; }
+        finally { invoke(() -> c); }
+        return 0;
+    }
+}"#,
+        ),
+        (
+            "Example.kt",
+            "function",
+            None,
+            r#"fun invoke(cb: () -> Boolean) = cb()
+fun final_lambda(c: Boolean): Int {
+    try { if (c) return 1 }
+    finally { invoke({ c }) }
+    return 0
+}"#,
+        ),
+        (
+            "Example.cs",
+            "method",
+            None,
+            r#"class Example {
+    bool invoke(System.Func<bool> cb) { return cb(); }
+    int final_lambda(bool c) {
+        try { if (c) return 1; }
+        finally { invoke(() => c); }
+        return 0;
+    }
+}"#,
+        ),
+        (
+            "test.php",
+            "function",
+            None,
+            r#"<?php
+function invoke($cb) { return $cb(); }
+function final_lambda($c) {
+    try { if ($c) return 1; }
+    finally { invoke(function () use ($c) { return $c; }); }
+}"#,
+        ),
+    ] {
+        let project = InlineTestProject::new().file(path, source).build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let procedure = format!(r#"(procedure-of ({selector} :name "final_lambda"))"#);
+        let query =
+            CodeQuery::from_sexp(&format!("(callees {procedure})")).expect("callback query");
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        if let Some(kind) = expected_kind {
+            assert_eq!(result.results.len(), 1, "{path}: {result:#?}");
+            assert!(
+                matches!(&result.results[0].value, CodeQueryResultValue::Procedure { value }
+                    if value.procedure_kind == kind && value.evidence.proof == CodeQuerySemanticProof::Proven),
+                "{path}: {result:#?}"
+            );
+        } else {
+            // These adapters reach the callback body without proving the invocation edge.
+            assert!(result.results.is_empty(), "{path}: {result:#?}");
+            assert!(
+                result
+                    .diagnostics
+                    .semantic()
+                    .iter()
+                    .any(|diagnostic| diagnostic.code
+                        == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                        && diagnostic.message == "callback body value-flow coverage is open"),
+                "{path}: {result:#?}"
+            );
+            let selection = CodeQuery::from_sexp(&procedure).expect("procedure query");
+            let selected = execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &selection,
+            );
+            assert_eq!(selected.results.len(), 1, "{path}: {selected:#?}");
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#23579: capturing C# local functions shared an environment locator and panicked in callees"
+)]
+fn local_functions_can_share_an_environment_locator() {
+    let project = InlineTestProject::new()
+        .file(
+            "Example.cs",
+            r#"class C {
+    int Root(int x, int y) {
+        int A() { return x; }
+        int B() { return y; }
+        return A() + B();
+    }
+}"#,
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(r#"(callees (procedure-of (method :name "Root")))"#)
+        .expect("callback query");
+    let result = execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    // These are direct calls, not callbacks passed through an argument.
+    assert!(result.results.is_empty(), "{result:#?}");
+    assert!(
+        result
+            .diagnostics
+            .semantic()
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                    && diagnostic.message.contains("callback dispatch")
+            ),
+        "{result:#?}"
+    );
+}

@@ -7889,7 +7889,13 @@ pub fn resolve_outgoing_call_candidate(
     let mut callees = Vec::new();
     let mut omitted = 0usize;
     for definition in definitions {
-        if let Some(callee) = nearest_call_relation_unit(analyzer, definition) {
+        // A field or other value holder is not the code a call runs, and its
+        // enclosing class or function is not either (#23066). Only a callable
+        // or class definition climbs, so a synthetic constructor still reaches
+        // its owner.
+        if (definition.is_callable() || definition.is_class())
+            && let Some(callee) = nearest_call_relation_unit(analyzer, definition)
+        {
             callees.push(callee);
         } else {
             omitted = omitted.saturating_add(1);

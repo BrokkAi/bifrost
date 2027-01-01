@@ -39,7 +39,7 @@
 //! splits source text on `.` or `::` to recover that structure.
 
 use brokk_bifrost_core::analyzer::tree_walk::{
-    first_named_child_of_kind, is_comment_kind, named_children,
+    first_named_child_of_kind, is_comment_kind, named_children, non_comment_named_children,
 };
 use brokk_bifrost_core::analyzer::usages::common::node_text;
 use tree_sitter::Node;
@@ -349,6 +349,28 @@ pub fn kotlin_dotted_navigation_segments_with_max_depth(
     }
     segments.reverse();
     Some(segments)
+}
+
+/// Whether every link of a navigation chain is joined by a plain `.`, rather than
+/// by the `?.` or `::` operators the grammar gives the same shape. A safe call
+/// selects from a value, so `x?.Base` is never a qualified name.
+pub fn kotlin_navigation_links_are_dots(navigation: Node<'_>) -> bool {
+    let mut current = navigation;
+    loop {
+        let joined_by_dot =
+            first_named_child_of_kind(current, "navigation_suffix").is_some_and(|suffix| {
+                (0..suffix.child_count())
+                    .filter_map(|index| suffix.child(index))
+                    .any(|child| !child.is_named() && child.kind() == ".")
+            });
+        if !joined_by_dot {
+            return false;
+        }
+        match kotlin_navigation_receiver(current) {
+            Some(receiver) if kotlin_is_navigation_kind(receiver.kind()) => current = receiver,
+            _ => return true,
+        }
+    }
 }
 
 /// The node naming the type a *class literal* selects: the `C` of `C::class`, or
@@ -703,7 +725,7 @@ pub fn kotlin_declared_scalar_type(type_node: Node<'_>, source: &str) -> Option<
             // supported scalar: nullability changes equality and comparison.
             "nullable_type" => return None,
             "parenthesized_type" | "not_nullable_type" => {
-                current = named_children(current).into_iter().next()?;
+                current = non_comment_named_children(current).next()?;
             }
             _ => return None,
         }
@@ -711,7 +733,8 @@ pub fn kotlin_declared_scalar_type(type_node: Node<'_>, source: &str) -> Option<
     None
 }
 
-fn kotlin_scalar_type_name(name: &str) -> Option<KotlinScalarType> {
+/// The supported scalar a bare Kotlin type name spells.
+pub fn kotlin_scalar_type_name(name: &str) -> Option<KotlinScalarType> {
     match name {
         "Int" => Some(KotlinScalarType::Int),
         "Long" => Some(KotlinScalarType::Long),
@@ -1048,6 +1071,7 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#23545: a comment hid a wrapped scalar type")]
     fn decimal_literal_boundaries_follow_kotlin_integer_ranges() {
         // Kotlin signed decimal constants: the L suffix fixes Long; an
         // unsuffixed value fitting 32 signed bits defaults to Int.
@@ -1080,7 +1104,7 @@ mod tests {
                 "{spelling}"
             );
         }
-        let source = "fun widths(i: Int, l: Long) {}";
+        let source = "fun widths(i: Int, l: Long, wrapped: (/*inner*/ Int)) {}";
         let tree = crate::kotlin::language::parse_tree(source).unwrap();
         let mut widths = Vec::new();
         walk_named_tree_preorder(tree.root_node(), true, |node| {
@@ -1094,7 +1118,11 @@ mod tests {
         });
         assert_eq!(
             widths,
-            [Some(KotlinScalarType::Int), Some(KotlinScalarType::Long)]
+            [
+                Some(KotlinScalarType::Int),
+                Some(KotlinScalarType::Long),
+                Some(KotlinScalarType::Int)
+            ]
         );
     }
 }

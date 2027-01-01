@@ -44,7 +44,7 @@ use crate::diff_analysis::DiffEndpointParams;
 
 use crate::diff_analysis::PreparedDiff;
 
-use crate::diff_analysis::analyze_prepared_symbol_changes;
+use crate::diff_analysis::analyze_graph_symbol_changes;
 
 use crate::searchtools::scan_usages::ScanUsagesByLocationParams;
 
@@ -289,6 +289,7 @@ fn missing_tests_impl(
             *analyzer,
             cancellation,
         ) {
+            Ok(()) if cancellation.is_cancelled() => return Ok(cancelled_missing_tests(work)),
             Ok(()) => {}
             Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => {
                 return Ok(cancelled_missing_tests(work));
@@ -428,7 +429,7 @@ fn prepare_missing_tests_at_root(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let symbol_changes = analyze_prepared_symbol_changes(&prepared, false)?;
+    let symbol_changes = analyze_graph_symbol_changes(&prepared, false)?;
     let incomplete = symbol_changes.incomplete().to_vec();
     let symbol_changes = symbol_changes.into_symbol_changes();
     let mut candidates = changed_callables(&symbol_changes)

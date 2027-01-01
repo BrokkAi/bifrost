@@ -1258,6 +1258,36 @@ pub fn first_non_extra_named_child(node: Node<'_>) -> Option<Node<'_>> {
     named_children_iter(node).find(|child| !child.is_extra())
 }
 
+/// Whether `node` is a comment the grammar attached as an extra.
+///
+/// `Node::is_extra` alone is not enough: error recovery can also mark an
+/// `ERROR` node as an extra. A walk that skipped every extra would drop that
+/// node and read a damaged list, such as `Pair<A,, B>`, as complete. This
+/// test skips only comments, so `ERROR` and `MISSING` nodes stay visible.
+pub fn is_comment_extra(node: Node<'_>) -> bool {
+    node.is_extra() && is_comment_kind(node.kind())
+}
+
+/// The direct named children of `node` that are not comment extras, in
+/// source order. Recovery `ERROR` and `MISSING` nodes are kept.
+pub fn non_comment_named_children<'tree>(node: Node<'tree>) -> impl Iterator<Item = Node<'tree>> {
+    named_children_iter(node).filter(|child| !is_comment_extra(*child))
+}
+
+/// The next named sibling of `node` that is not a comment extra.
+pub fn next_non_comment_named_sibling(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.next_named_sibling(), |sibling| {
+        sibling.next_named_sibling()
+    })
+    .find(|sibling| !is_comment_extra(*sibling))
+}
+
+/// The number of direct named children of `node` that are not comment
+/// extras. Recovery `ERROR` and `MISSING` nodes are counted.
+pub fn non_comment_named_child_count(node: Node<'_>) -> usize {
+    non_comment_named_children(node).count()
+}
+
 /// Unwrap expression wrappers that contain one named child.
 pub fn expression_target_node(mut node: Node<'_>) -> Node<'_> {
     while matches!(node.kind(), "expression" | "parenthesized_expression") {
@@ -1448,14 +1478,42 @@ pub fn node_for_exact_range_with_step<'tree>(
             // deepest node encountered so far.
             best = Some(node);
         }
+        if range.start_byte < range.end_byte {
+            // Siblings never overlap, so a child containing a non-empty range
+            // covers its start byte, and every earlier sibling ends at or
+            // before that byte. The seek lands on the first child ending after
+            // `start_byte`: that child is the only candidate, and `None`
+            // proves no child contains the range. Tree-sitter's seek does not
+            // back out of a hidden node, so it can return `None` while later
+            // children exist; that happens only when no visible child covers
+            // the goal byte. The goal is therefore `start_byte` itself, never
+            // `start_byte - 1`, which often lies in such a gap (whitespace
+            // after a terminator). The parser balances repetitions, so the
+            // seek is logarithmic in a wide child list where a scan from the
+            // first child made one lookup per declaration quadratic (#23203).
+            cursor.reset(node);
+            if cursor.goto_first_child_for_byte(range.start_byte).is_some() {
+                let child = cursor.node();
+                if child.is_named() {
+                    if !scope_step() {
+                        return None;
+                    }
+                    if child.start_byte() <= range.start_byte && child.end_byte() >= range.end_byte
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+            continue;
+        }
+        // An empty range can lie in several siblings: one ending at it, empty
+        // ones, and one starting at it. The seek can skip those, so scan.
         for child in node.named_children(&mut cursor) {
             if !scope_step() {
                 return None;
             }
             // Named siblings are in source order, so once a child starts after
-            // the range there is no later child that can contain it. A C++
-            // translation unit holds thousands of top-level children and the
-            // full scan ran once per level per call.
+            // the range there is no later child that can contain it.
             if child.start_byte() > range.start_byte {
                 break;
             }
@@ -2119,5 +2177,98 @@ mod tests {
             expanded_comment_start(Language::Cpp, cpp, declaration),
             declaration
         );
+    }
+
+    fn parse_rust(source: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        parser.parse(source, None).unwrap()
+    }
+
+    fn byte_span(start_byte: usize, end_byte: usize) -> crate::analyzer::model::Range {
+        crate::analyzer::model::Range {
+            start_byte,
+            end_byte,
+            start_line: 0,
+            end_line: 0,
+        }
+    }
+
+    #[test]
+    fn exact_range_seek_matches_every_named_span() {
+        use super::node_for_exact_range;
+        // A comment before the first item, trivia between items and an
+        // unterminated item give the seek extras, gaps and ERROR nodes.
+        let source = "// head\n\n/// doc\nfn a(x: i32) -> i32 { (x) }\n\n\
+                      struct S { f: u8 }\n\nfn broken( {\n  let y = ;\n}\n";
+        let tree = parse_rust(source);
+        let root = tree.root_node();
+        assert!(root.has_error());
+        // The reference reaches nodes the way the walk does: through named
+        // children from the root.
+        let mut named = Vec::new();
+        let mut stack = vec![(root, 0usize)];
+        let mut cursor = root.walk();
+        while let Some((node, depth)) = stack.pop() {
+            named.push((node, depth));
+            stack.extend(node.named_children(&mut cursor).map(|c| (c, depth + 1)));
+        }
+        let mut ranges: Vec<(usize, usize)> = named
+            .iter()
+            .map(|(node, _)| (node.start_byte(), node.end_byte()))
+            .collect();
+        for offset in 0..=source.len() {
+            ranges.push((offset, offset));
+            ranges.push((offset, (offset + 1).min(source.len())));
+        }
+        for (start, end) in ranges {
+            let exact: Vec<_> = named
+                .iter()
+                .filter(|(node, _)| node.start_byte() == start && node.end_byte() == end)
+                .collect();
+            let found = node_for_exact_range(root, &byte_span(start, end));
+            assert_eq!(found.is_some(), !exact.is_empty(), "{start}..{end}");
+            let Some(found) = found else { continue };
+            assert_eq!(found.byte_range(), start..end);
+            if start < end {
+                // Non-empty exact spans form one nested chain.
+                let deepest = exact.iter().max_by_key(|(_, depth)| *depth).unwrap().0;
+                assert_eq!(found, deepest, "{start}..{end}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#23203: exact-range lookup scanned every earlier sibling, quadratic per file")]
+    fn exact_range_lookup_steps_do_not_grow_with_earlier_siblings() {
+        use super::node_for_exact_range_with_step;
+        let source: String = (0..2000).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        let tree = parse_rust(&source);
+        let root = tree.root_node();
+        assert_eq!(root.named_child_count(), 2000);
+        let mut cursor = root.walk();
+        for item in root.named_children(&mut cursor) {
+            let name = item.child_by_field_name("name").unwrap();
+            for target in [item, name] {
+                let range = super::node_range(target);
+                let mut steps = 0usize;
+                let found = node_for_exact_range_with_step(root, &range, || {
+                    steps += 1;
+                    true
+                });
+                assert_eq!(found, Some(target));
+                assert!(steps <= 8, "{steps} steps for {range:?}");
+                // A meter that refuses the last step stops the lookup.
+                let mut remaining = steps - 1;
+                let stopped = node_for_exact_range_with_step(root, &range, || {
+                    let admitted = remaining > 0;
+                    remaining = remaining.saturating_sub(1);
+                    admitted
+                });
+                assert_eq!(stopped, None, "{range:?}");
+            }
+        }
     }
 }

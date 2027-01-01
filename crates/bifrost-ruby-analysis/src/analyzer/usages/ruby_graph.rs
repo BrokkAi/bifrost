@@ -131,39 +131,45 @@ where
 {
     let language = tree_sitter_ruby::LANGUAGE.into();
     let constants_by_identifier = SharedConstantsIndex::default();
-    let result = build_edge_output_with_completeness(files, keep_file, |file| {
-        // The edge set also proves absence (dead code), so a file whose
-        // closure stopped at an unindexed require target is omitted like a
-        // file without load facts.
-        let visible_files = RubySemanticIndex::build_for_lookup(graph, ruby)
-            .visible_files_from(file)?
-            .whole()?;
-        let source = analyzer.indexed_source(file)?;
-        if !analyzer.indexed_source_matches(file, &source) {
-            return None;
-        }
-        let declarations = build_file_declarations(analyzer, file);
-        parse_source_and_collect_with_declarations_and_domain(
-            source,
-            file,
-            domain,
-            ParseSpec::whole(&language),
-            declarations,
-            |input| {
-                graph.with_definitions(|support| {
-                    brokk_bifrost_ruby::graph::inverted::scan_file(
-                        graph,
-                        ruby,
-                        support,
-                        file,
-                        input,
-                        visible_files,
-                        &constants_by_identifier,
-                    )
-                })
-            },
-        )
-    });
+    let result = build_edge_output_with_completeness(
+        files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| {
+            // The edge set also proves absence (dead code), so a file whose
+            // closure stopped at an unindexed require target is omitted like a
+            // file without load facts.
+            let visible_files = RubySemanticIndex::build_for_lookup(graph, ruby)
+                .visible_files_from(file)?
+                .whole()?;
+            let source = analyzer.indexed_source(file)?;
+            if !analyzer.indexed_source_matches(file, &source) {
+                return None;
+            }
+            let declarations = build_file_declarations(analyzer, file);
+            parse_source_and_collect_with_declarations_and_domain(
+                source,
+                file,
+                domain,
+                ParseSpec::whole(&language),
+                declarations,
+                |input| {
+                    graph.with_definitions(|support| {
+                        brokk_bifrost_ruby::graph::inverted::scan_file(
+                            graph,
+                            ruby,
+                            support,
+                            file,
+                            input,
+                            visible_files,
+                            &constants_by_identifier,
+                        )
+                    })
+                },
+            )
+        },
+    )
+    .ok()?;
     match result {
         UsageEdgeBuildResult::Complete(output) => Some(output),
         UsageEdgeBuildResult::Uncacheable { omitted_files, .. } => {
@@ -183,7 +189,7 @@ pub fn build_ruby_usage_edges(
     keep_file: impl Fn(&ProjectFile) -> bool + Sync,
 ) -> Option<UsageEdges> {
     let resolver = RubyEdgeResolver::try_new(analyzer)?;
-    resolver.build_edges(analyzer, nodes, keep_file)
+    resolver.build_edges(analyzer, EdgeNodeDomain::Closed(nodes), keep_file)
 }
 
 pub(crate) fn build_rooted_ruby_usage_edges(
@@ -201,7 +207,7 @@ pub(crate) fn build_ruby_usage_edge_weights(
     keep_file: impl Fn(&ProjectFile) -> bool + Sync,
 ) -> Option<UsageEdgeWeights> {
     let resolver = RubyEdgeResolver::try_new(analyzer)?;
-    resolver.build_edges(analyzer, nodes, keep_file)
+    resolver.build_edges(analyzer, EdgeNodeDomain::Graph(nodes), keep_file)
 }
 
 /// Ruby's implementation of the shared query-path contract.

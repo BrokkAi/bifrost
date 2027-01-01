@@ -12,10 +12,15 @@ pub use integrity::{
     GoVendorReplacement, parse_go_sum, parse_vendor_modules,
 };
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::packages::{GoModToken, valid_go_module_path};
+use crate::version::numeric;
 
 /// Limits apply to one supplied document, before allocating its token stream.
 #[derive(Debug, Clone, Copy)]
@@ -110,8 +115,8 @@ impl GoBuildDocument {
     }
 
     /// The module's Go language version; a `go.mod` without a `go` line reads
-    /// as Go 1.16. `None` when an admitted spelling, such as `1.23.0rc1` or a
-    /// number beyond `u64`, has no Go release ordering.
+    /// as Go 1.16. `None` when an admitted spelling, such as `1.23.0rc1`,
+    /// has no Go release ordering.
     pub fn go_language_version(&self) -> Option<crate::version::GoToolchainVersion> {
         let text = self
             .entries
@@ -183,7 +188,14 @@ pub(crate) fn lex(
                 offset += 1;
                 GoModToken::RightParen
             }
-            '"' | '`' => quoted_atom(contents, &mut offset, cancelled)?,
+            '"' | '`' => {
+                let kind = quoted_atom(contents, &mut offset, cancelled)?;
+                // Go's lexer stops at a raw line break inside a string.
+                if contents[start..offset].contains('\n') {
+                    return Err(issue(BuildFileIssueKind::Malformed, start..offset));
+                }
+                kind
+            }
             '[' | ']' | '{' | '}' | ',' => {
                 offset += 1;
                 GoModToken::Identifier(character.to_string())
@@ -200,6 +212,20 @@ pub(crate) fn lex(
                     ) || contents[offset..].starts_with("//")
                     {
                         break;
+                    }
+                    // Go refuses a block comment anywhere a token could begin
+                    // or continue, after the `//` test above.
+                    if contents[offset..].starts_with("/*") {
+                        return Err(issue(BuildFileIssueKind::Malformed, offset..offset + 2));
+                    }
+                    // A rune newer than Unicode 13.0 is left to the
+                    // declaration readers: Go 1.21 and later lex it, so the
+                    // module identity reader keeps the module path.
+                    if unlexable_rune(character) == Some(BuildFileIssueKind::Malformed) {
+                        return Err(issue(
+                            BuildFileIssueKind::Malformed,
+                            offset..offset + character.len_utf8(),
+                        ));
                     }
                     offset += character.len_utf8();
                 }
@@ -238,6 +264,42 @@ fn issue(kind: BuildFileIssueKind, range: Range<usize>) -> BuildFileIssue {
     BuildFileIssue { kind, range }
 }
 
+/// Why Go's modfile lexer, which reads an identifier rune only if
+/// `!unicode.IsSpace(r) && unicode.IsPrint(r)`, would not read `character`.
+///
+/// This is a lookup in Unicode tables, not syntax parsing. Go's tables follow
+/// its release: Unicode 13.0 for Go 1.20, the oldest release Bifrost
+/// documents, 15.0 for Go 1.21 to 1.26, and 17.0 for Go 1.27. Go reads a
+/// non-ASCII rune that is a letter, mark, number, punctuation or symbol in its
+/// table. A rune every one of those releases reads is accepted. A rune only
+/// the 17.0 table reads is `Unsupported`, because the answer depends on the
+/// release. Any other rune is `Malformed`: no release reads it.
+fn unlexable_rune(character: char) -> Option<BuildFileIssueKind> {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+
+    static PRINTABLE_13: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S}&&\p{age:13.0}]$").expect("valid printable class")
+    });
+    // icu_properties 2.2.0 carries Unicode 17.0 data.
+    const PRINTABLE_17: GeneralCategoryGroup = GeneralCategoryGroup::Letter
+        .union(GeneralCategoryGroup::Mark)
+        .union(GeneralCategoryGroup::Number)
+        .union(GeneralCategoryGroup::Punctuation)
+        .union(GeneralCategoryGroup::Symbol);
+    if character.is_ascii() {
+        return (!character.is_ascii_graphic()).then_some(BuildFileIssueKind::Malformed);
+    }
+    let mut buffer = [0; 4];
+    if PRINTABLE_13.is_match(character.encode_utf8(&mut buffer)) {
+        None
+    } else if PRINTABLE_17.contains(CodePointMapData::<GeneralCategory>::new().get(character)) {
+        Some(BuildFileIssueKind::Unsupported)
+    } else {
+        Some(BuildFileIssueKind::Malformed)
+    }
+}
+
 // Quote decoding is shared by declaration and integrity grammars; comment
 // recognition belongs only to the declaration lexer.
 fn quoted_atom(
@@ -259,12 +321,20 @@ fn quoted_atom(
 
 /// Decode the value of one AST-selected Go string literal, not source syntax.
 pub(crate) fn go_string_literal_bytes(literal: &str) -> Option<Vec<u8>> {
+    let (value, rest) = go_string_literal_prefix(literal)?;
+    rest.is_empty().then_some(value)
+}
+
+/// Decode a string at the start of an AST-selected literal or single-line
+/// directive argument list. The caller supplies the line boundary for
+/// interpreted strings. Go byte escapes need not produce valid UTF-8.
+pub fn go_string_literal_prefix(literal: &str) -> Option<(Vec<u8>, &str)> {
     if !matches!(literal.as_bytes().first(), Some(b'"' | b'`')) {
         return None;
     }
     let mut offset = 0;
     let value = quoted_bytes(literal, &mut offset, &|| false).ok()?;
-    (offset == literal.len()).then_some(value)
+    Some((value, &literal[offset..]))
 }
 
 fn quoted_bytes(
@@ -343,21 +413,41 @@ pub fn parse_go_mod(
     limits: &BuildFileLimits,
     cancelled: impl Fn() -> bool,
 ) -> GoBuildDocument {
-    let mut document = parse_directives(
+    // Go checks a retraction against the path of the `module` directive,
+    // which may follow it.
+    let retractions = RefCell::new(Vec::new());
+    let (mut document, stopped) = parse_directives(
         source,
         limits,
         &cancelled,
         Grammar::Module,
-        strict_directive,
+        |keyword, args, indirect| go_mod_directive(&retractions, keyword, args, indirect),
     );
-    if !document
+    let module_path = document
         .entries
         .iter()
-        .any(|entry| matches!(entry.directive, GoDirective::Module(_)))
-    {
-        document
-            .issues
-            .push(issue(BuildFileIssueKind::Malformed, 0..0));
+        .find_map(|entry| match &entry.directive {
+            GoDirective::Module(path) => Some(path.value.as_str()),
+            _ => None,
+        });
+    let Some(module_path) = module_path else {
+        // A parse that stopped early may not have reached the directive.
+        if !stopped {
+            document
+                .issues
+                .push(issue(BuildFileIssueKind::Malformed, 0..0));
+        }
+        return document;
+    };
+    for (range, versions) in retractions.into_inner() {
+        if versions
+            .iter()
+            .any(|version| check_module_version(module_path, version).is_err())
+        {
+            document
+                .issues
+                .push(issue(BuildFileIssueKind::Malformed, range));
+        }
     }
     document
 }
@@ -375,6 +465,7 @@ pub fn parse_go_work(
         Grammar::Workspace,
         strict_directive,
     )
+    .0
 }
 
 /// Every `replace` and `use` of a `go.mod` or `go.work`, or the issues that
@@ -387,7 +478,7 @@ pub fn parse_go_local_paths(
     limits: &BuildFileLimits,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<GoDirectiveEntry>, Vec<BuildFileIssue>> {
-    let mut document = parse_directives(
+    let (mut document, _) = parse_directives(
         source,
         limits,
         &cancelled,
@@ -417,19 +508,24 @@ impl Grammar {
             "go" | "toolchain" if block => Err(BuildFileIssueKind::Malformed),
             "go" | "toolchain" | "godebug" | "replace" => Ok(()),
             "use" if !matches!(self, Self::Module) => Ok(()),
-            "module" | "require" | "exclude" | "retract" | "tool"
+            // `ignore` only removes directories from the go command's
+            // wildcard package patterns such as `./...`. Bifrost gets those
+            // package sets from `go list`, and an explicit import still loads
+            // an ignored package. A consumer that expands a wildcard pattern
+            // or proves vendored package contents statically must first
+            // record and apply the ignored directories.
+            "module" | "require" | "exclude" | "retract" | "tool" | "ignore"
                 if !matches!(self, Self::Workspace) =>
             {
                 Ok(())
             }
-            // Static package discovery does not honor ignored directories, so
-            // only the local-path view, which reads none, admits `ignore`.
-            "ignore" if matches!(self, Self::Either) => Ok(()),
             _ => Err(BuildFileIssueKind::Unsupported),
         }
     }
 }
 
+/// The second value is true when lexing or a limit stopped the parse before the
+/// whole file was read, so entries and issues describe only part of it.
 fn parse_directives(
     source: &str,
     limits: &BuildFileLimits,
@@ -441,7 +537,7 @@ fn parse_directives(
         &[SpannedToken],
         Option<Range<usize>>,
     ) -> Result<Option<GoDirective>, BuildFileIssueKind>,
-) -> GoBuildDocument {
+) -> (GoBuildDocument, bool) {
     let mut document = GoBuildDocument {
         entries: Vec::new(),
         issues: Vec::new(),
@@ -450,19 +546,33 @@ fn parse_directives(
         Ok(tokens) => tokens,
         Err(error) => {
             document.issues.push(error);
-            return document;
+            return (document, true);
         }
     };
+    // Whether Go lexes a rune newer than Unicode 13.0 depends on the
+    // toolchain, so the file is incomplete but its lines are still read.
+    if let Some(token) = tokens.iter().find(|token| {
+        bare(token).is_some_and(|text| {
+            text.chars()
+                .any(|character| unlexable_rune(character).is_some())
+        })
+    }) {
+        document
+            .issues
+            .push(issue(BuildFileIssueKind::Unsupported, token.range.clone()));
+    }
     let mut cursor = 0;
     let mut block: Option<(Option<&str>, Range<usize>)> = None;
     let mut seen = HashSet::new();
     let mut lines = 0;
+    let mut stopped = false;
     while cursor < tokens.len() {
         if cancelled() {
             document.issues.push(issue(
                 BuildFileIssueKind::Cancelled,
                 tokens[cursor].range.clone(),
             ));
+            stopped = true;
             break;
         }
         let start = cursor;
@@ -479,6 +589,7 @@ fn parse_directives(
             document
                 .issues
                 .push(issue(BuildFileIssueKind::EntryLimit, line[0].range.clone()));
+            stopped = true;
             break;
         }
         lines += 1;
@@ -573,7 +684,7 @@ fn parse_directives(
             .issues
             .push(issue(BuildFileIssueKind::Malformed, span));
     }
-    document
+    (document, stopped)
 }
 
 fn atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
@@ -616,10 +727,15 @@ fn punctuation(token: &SpannedToken) -> bool {
 /// A string operand as Go's modfile `parseString` reads it: a bare token may
 /// not contain a quote character, while a quoted token is already decoded.
 fn string_operand(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
+    quote_free(token)?;
+    atom(token)
+}
+
+fn quote_free(token: &SpannedToken) -> Result<(), BuildFileIssueKind> {
     if bare(token).is_some_and(|text| text.contains(['"', '\'', '`'])) {
         return Err(BuildFileIssueKind::Malformed);
     }
-    atom(token)
+    Ok(())
 }
 
 fn bare(token: &SpannedToken) -> Option<&str> {
@@ -647,9 +763,10 @@ fn strict_directive(
             // cmd/go checks keys and other values against the running
             // toolchain at load; `default` must name a Go version.
             if let Some(version) = text.strip_prefix("default=")
-                && !version.strip_prefix("go").is_some_and(|version| {
-                    crate::version::GoToolchainVersion::parse(version).is_ok()
-                })
+                && version
+                    .strip_prefix("go")
+                    .and_then(crate::version::GoToolchainVersion::parse_release)
+                    .is_none()
             {
                 return Err(BuildFileIssueKind::Unsupported);
             }
@@ -665,45 +782,29 @@ fn strict_directive(
             }
             return Ok(None);
         }
-        ("retract", _) => {
-            // Loading the main module resolves any noncanonical endpoint, such
-            // as `v1.2` or `v1.2.3+build`, through the module proxy, so only a
-            // canonical endpoint depends on nothing outside this file. In a
-            // gopkg.in module Go also rewrites a `-gopkgin-` version and
-            // queries the rest.
-            let check = |token: &SpannedToken| {
-                let version = string_operand(token)?.value;
-                if is_canonical_go_module_version(&version) && !version.contains("-gopkgin-") {
-                    Ok(())
-                } else {
-                    Err(BuildFileIssueKind::Unsupported)
-                }
-            };
-            match args {
-                // Go reads an interval only when the first token is `[`.
-                [left, low, comma, high, right]
-                    if bare(left) == Some("[")
-                        && bare(comma) == Some(",")
-                        && bare(right) == Some("]") =>
-                {
-                    check(low)?;
-                    check(high)?;
-                }
-                [version] if bare(version) != Some("[") => check(version)?,
-                _ => return Err(BuildFileIssueKind::Malformed),
+        ("ignore", [path]) => {
+            // Go reads the operand with parseString and does not interpret it
+            // further, so any decoded quoted string is valid, including "" and
+            // one with an escaped line break.
+            quote_free(path)?;
+            if !matches!(path.kind, GoModToken::String(_) | GoModToken::Identifier(_)) {
+                return Err(BuildFileIssueKind::Malformed);
             }
             return Ok(None);
         }
         ("module", [path]) => Ok(GoDirective::Module(module_atom(path)?)),
-        ("require", [path, version]) => Ok(GoDirective::Require {
-            module: module_atom(path)?,
-            version: version_atom(version)?,
-            indirect,
-        }),
-        ("exclude", [path, version]) => Ok(GoDirective::Exclude {
-            module: module_atom(path)?,
-            version: version_atom(version)?,
-        }),
+        ("require", [path, version]) => {
+            let (module, version) = module_version(path, version)?;
+            Ok(GoDirective::Require {
+                module,
+                version,
+                indirect,
+            })
+        }
+        ("exclude", [path, version]) => {
+            let (module, version) = module_version(path, version)?;
+            Ok(GoDirective::Exclude { module, version })
+        }
         ("replace" | "use", _) => return local_path_directive(keyword, args, indirect),
         ("go" | "toolchain", _) => toolchain_directive(keyword, args),
         _ => Err(BuildFileIssueKind::Malformed),
@@ -717,11 +818,197 @@ fn local_path_directive(
     _indirect: Option<Range<usize>>,
 ) -> Result<Option<GoDirective>, BuildFileIssueKind> {
     match (keyword, args) {
-        ("replace", _) => replacement(args).map(Some),
-        ("use", [path]) => Ok(Some(GoDirective::Use(atom(path)?))),
+        ("replace", _) => manifest_replacement(args).map(Some),
+        ("use", [path]) => Ok(Some(GoDirective::Use(string_operand(path)?))),
         ("use", _) => Err(BuildFileIssueKind::Malformed),
         _ => Ok(None),
     }
+}
+
+/// A `go.mod` directive: the shared strict grammar, plus the checks only
+/// `go.mod` has. Retraction endpoints cannot be checked until the `module`
+/// directive is known, so they are collected.
+fn go_mod_directive(
+    retractions: &RefCell<Vec<(Range<usize>, Vec<String>)>>,
+    keyword: &str,
+    args: &[SpannedToken],
+    indirect: Option<Range<usize>>,
+) -> Result<Option<GoDirective>, BuildFileIssueKind> {
+    if keyword == "retract" {
+        let versions = retract_endpoints(args)?;
+        let span = args
+            .first()
+            .expect("a retract with endpoints has operands")
+            .range
+            .start
+            ..args
+                .last()
+                .expect("a retract with endpoints has operands")
+                .range
+                .end;
+        retractions.borrow_mut().push((span, versions));
+        return Ok(None);
+    }
+    let directive = strict_directive(keyword, args, indirect)?;
+    // Cmd/go checks the replacement of the main module against its own path
+    // major version. A workspace replacement is not checked.
+    if let Some(GoDirective::Replace {
+        source,
+        source_version: Some(version),
+        ..
+    }) = &directive
+    {
+        check_module_version(&source.value, &version.value)?;
+    }
+    Ok(directive)
+}
+
+/// The endpoints of a `retract`. Loading the main module resolves any
+/// noncanonical endpoint, such as `v1.2` or `v1.2.3+build`, through the module
+/// proxy, so only a canonical endpoint depends on nothing outside this file.
+/// In a gopkg.in module Go also rewrites a `-gopkgin-` version and queries the
+/// rest.
+fn retract_endpoints(args: &[SpannedToken]) -> Result<Vec<String>, BuildFileIssueKind> {
+    let check = |token: &SpannedToken| {
+        let version = string_operand(token)?.value;
+        if is_canonical_go_module_version(&version) && !version.contains("-gopkgin-") {
+            Ok(version)
+        } else {
+            Err(BuildFileIssueKind::Unsupported)
+        }
+    };
+    match args {
+        // Go reads an interval only when the first token is `[`.
+        [left, low, comma, high, right]
+            if bare(left) == Some("[") && bare(comma) == Some(",") && bare(right) == Some("]") =>
+        {
+            Ok(vec![check(low)?, check(high)?])
+        }
+        [version] if bare(version) != Some("[") => Ok(vec![check(version)?]),
+        _ => Err(BuildFileIssueKind::Malformed),
+    }
+}
+
+/// A module path and version whose major versions agree, as modfile requires
+/// of `require` and `exclude`.
+fn module_version(
+    path: &SpannedToken,
+    version: &SpannedToken,
+) -> Result<(BuildFileAtom, BuildFileAtom), BuildFileIssueKind> {
+    let module = module_atom(path)?;
+    let version = version_atom(version)?;
+    check_module_version(&module.value, &version.value)?;
+    Ok((module, version))
+}
+
+/// Go's `module.SplitPathVersion`: the major-version suffix of a module path
+/// (`/v2`, `.v2`, `.v2-unstable`), empty for none, or `None` when the last
+/// element is an invalid major version such as `/v1`, `/v02` or `/v1.2`, or a
+/// gopkg.in path has no `.vN`.
+fn split_path_major(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    if path.starts_with("gopkg.in/") {
+        let mut end = bytes.len();
+        if path.ends_with("-unstable") {
+            end -= "-unstable".len();
+        }
+        let mut start = end;
+        while start > 0 && bytes[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start <= 1 || bytes[start - 1] != b'v' || bytes[start - 2] != b'.' {
+            return None;
+        }
+        let major = &path[start - 2..];
+        return (major.len() > 2 && (bytes[start] != b'0' || major == ".v0")).then_some(major);
+    }
+    let mut start = bytes.len();
+    let mut dot = false;
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        dot |= bytes[start - 1] == b'.';
+        start -= 1;
+    }
+    if start <= 1 || start == bytes.len() || bytes[start - 1] != b'v' || bytes[start - 2] != b'/' {
+        return Some("");
+    }
+    let major = &path[start - 2..];
+    (!dot && major.len() > 2 && bytes[start] != b'0' && major != "/v1").then_some(major)
+}
+
+/// Go's `module.CheckPathMajor` for a canonical version.
+fn path_major_matches(version: &str, path_major: &str) -> bool {
+    let path_major = if path_major.starts_with(".v") {
+        path_major.strip_suffix("-unstable").unwrap_or(path_major)
+    } else {
+        path_major
+    };
+    // An old bug generated v0.0.0 pseudo-versions for gopkg.in `.v1` paths.
+    if version.starts_with("v0.0.0-") && path_major == ".v1" {
+        return true;
+    }
+    let (major, _) = version
+        .split_once('.')
+        .expect("a canonical version has a minor number");
+    match path_major.strip_prefix(['/', '.']) {
+        None => {
+            assert!(path_major.is_empty(), "path major {path_major:?}");
+            major == "v0" || major == "v1" || version.ends_with("+incompatible")
+        }
+        Some(expected) => major == expected,
+    }
+}
+
+/// Whether `path` is a module path Go accepts with `version`, for a version
+/// that `is_canonical_go_module_version`.
+fn check_module_version(path: &str, version: &str) -> Result<(), BuildFileIssueKind> {
+    split_path_major(path)
+        .filter(|path_major| path_major_matches(version, path_major))
+        .map(|_| ())
+        .ok_or(BuildFileIssueKind::Malformed)
+}
+
+/// A replacement in `go.mod` or `go.work`, which Go checks beyond the syntax
+/// shared with `vendor/modules.txt`.
+fn manifest_replacement(args: &[SpannedToken]) -> Result<GoDirective, BuildFileIssueKind> {
+    let directive = replacement(args)?;
+    let GoDirective::Replace {
+        module,
+        version,
+        source,
+        local,
+        ..
+    } = &directive
+    else {
+        unreachable!("replacement decoder returns only replacements");
+    };
+    match version {
+        Some(version) => check_module_version(&module.value, &version.value)?,
+        None => {
+            split_path_major(&module.value).ok_or(BuildFileIssueKind::Malformed)?;
+        }
+    }
+    // Go reads a directory with parseString. vendor/modules.txt writes one
+    // with a bare quote, so `replacement` itself allows it.
+    if *local {
+        string_operand(args.last().expect("a replacement has a target"))?;
+    }
+    // Go refuses a backslash in a directory on a host whose separator is `/`.
+    if *local && !cfg!(windows) && source.value.contains('\\') {
+        return Err(BuildFileIssueKind::Malformed);
+    }
+    Ok(directive)
+}
+
+/// Go's `modfile.IsDirectoryPath`, which accepts every known Unix and Windows
+/// path syntax because a go.mod can move between systems.
+fn is_directory_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path == "."
+        || path == ".."
+        || ["./", ".\\", "../", "..\\", "/", "\\"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 fn toolchain_directive(
@@ -783,12 +1070,6 @@ fn valid_go_release(value: &str) -> bool {
         && parts.next().is_some_and(numeric)
         && parts.next().is_none_or(numeric)
         && parts.next().is_none()
-}
-
-fn numeric(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| byte.is_ascii_digit())
-        && (value.len() == 1 || !value.starts_with('0'))
 }
 
 /// Whether `version` is a canonical Go module version: `v<major>.<minor>.<patch>`
@@ -854,17 +1135,7 @@ fn replacement(args: &[SpannedToken]) -> Result<GoDirective, BuildFileIssueKind>
         [path] => {
             let source = atom(path)?;
             let path = source.value.as_str();
-            let local = path == "."
-                || path == ".."
-                || path.starts_with("./")
-                || path.starts_with("../")
-                || path.starts_with('/')
-                || path.starts_with(".\\")
-                || path.starts_with("..\\")
-                || path.starts_with("\\\\")
-                || (path.as_bytes().get(1) == Some(&b':')
-                    && path.as_bytes()[0].is_ascii_alphabetic()
-                    && matches!(path.as_bytes().get(2), Some(b'/' | b'\\')));
+            let local = is_directory_path(path);
             if !local {
                 return Err(BuildFileIssueKind::Malformed);
             }
@@ -1116,6 +1387,52 @@ mod tests {
             ("replace example.com/lib => ..", true),
             ("replace example.com/lib => /foo", true),
             ("replace example.com/lib => ..foo", false),
+            // modfile.IsDirectoryPath: a drive letter and colon is a directory.
+            ("replace example.com/lib => X:x", true),
+            ("replace example.com/lib => X:", true),
+            ("replace example.com/lib => c:/x", true),
+            ("replace example.com/lib => x", false),
+            ("replace example.com/lib => 1:x", false),
+            // module.CheckPathMajor and module.SplitPathVersion, in every
+            // directive that names a module and version.
+            ("require example.com/m/v2 v2.0.0+incompatible", true),
+            ("require example.com/m v2.0.0+incompatible", true),
+            ("exclude example.com/m v1.2.3+incompatible", true),
+            (
+                "require example.com/m v0.0.0-20200101000000-abcdefabcdef",
+                true,
+            ),
+            ("require gopkg.in/foo.v2 v2.1.0", true),
+            ("require gopkg.in/foo.v0 v0.1.0", true),
+            ("exclude gopkg.in/foo.v2-unstable v2.0.0", true),
+            (
+                "replace gopkg.in/foo.v1 v0.0.0-20200101000000-abcdefabcdef => ../x",
+                true,
+            ),
+            ("replace example.com/m/v2 v2.0.0+incompatible => ../x", true),
+            ("replace example.com/m/v2 => ../x", true),
+            ("replace gopkg.in/foo.v2 => ../x", true),
+            ("replace example.com/a => example.com/b/v2 v2.0.0", true),
+            ("require example.com/m/v2 v1.2.3", false),
+            ("exclude example.com/m/v2 v1.2.3", false),
+            ("replace example.com/m/v2 v1.2.3 => ../x", false),
+            ("require example.com/m v2.0.0", false),
+            ("exclude example.com/m v2.0.0", false),
+            ("replace example.com/m v2.0.0 => ../x", false),
+            ("require gopkg.in/foo.v2 v1.0.0", false),
+            ("require gopkg.in/foo.v2-unstable v1.0.0", false),
+            ("require gopkg.in/foo v1.0.0", false),
+            ("exclude gopkg.in/foo v1.0.0", false),
+            ("require example.com/m/v1 v1.0.0", false),
+            ("require example.com/m/v02 v2.0.0", false),
+            ("require example.com/m/v2.1 v1.0.0", false),
+            ("replace example.com/m/v1 v1.0.0 => ../x", false),
+            ("replace example.com/m/v1 => ../x", false),
+            ("replace example.com/m/v02 => ../x", false),
+            ("replace gopkg.in/foo => ../x", false),
+            // The replacement of the main module is checked against its path.
+            ("replace example.com/a => example.com/b/v2 v1.0.0", false),
+            ("replace example.com/a => example.com/b v2.0.0", false),
         ] {
             let source = format!("module example.com/app\n{directive}\n");
             let result = module(&source);
@@ -1128,6 +1445,228 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23472: a replace target with a backslash read as a complete local directory on Linux, where Go rejects it"
+    )]
+    fn go_mod_refuses_windows_directories_only_on_hosts_with_a_slash_separator() {
+        // Go 1.26.11 rejects each of these on Linux in go.mod and go.work.
+        // The vendor reader does not apply the host rule.
+        for target in ["\\x", ".\\x", "C:\\x", "./a\\b", "\\\\srv\\x", "/a\\b"] {
+            let line = format!("replace example.com/lib => {target}");
+            let mod_source = format!("module example.com/app\n{line}\n");
+            let work_source = format!("go 1.26\nuse .\n{line}\n");
+            for (complete, kind) in [
+                (module(&mod_source).complete(), "go.mod"),
+                (
+                    parse_go_work(&work_source, &BuildFileLimits::default(), || false).complete(),
+                    "go.work",
+                ),
+                (
+                    parse_go_local_paths(&mod_source, &BuildFileLimits::default(), || false)
+                        .is_ok(),
+                    "local paths",
+                ),
+            ] {
+                assert_eq!(complete, cfg!(windows), "{kind}: {target}");
+            }
+            let vendor = format!("# example.com/lib v1.0.0 => {target}\n## explicit\n");
+            let vendor = parse_vendor_modules(&vendor, &BuildFileLimits::default(), || false);
+            assert!(vendor.complete(), "{target}: {vendor:?}");
+            assert!(vendor.modules[0].replacement.as_ref().unwrap().local);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23102: require, exclude and retract read as complete with a version whose major did not match the module path"
+    )]
+    fn versions_match_the_major_version_of_their_module_path() {
+        // Go 1.26.11 `go list -m all` rejects the false rows with a version
+        // that should be another major. Go parses the file before it applies
+        // the module directive, so a later `module` line counts for retract.
+        for (source, complete) in [
+            (
+                "module example.com/a\nrequire example.com/m/v2 v1.2.3\n",
+                false,
+            ),
+            (
+                "module example.com/a\nexclude example.com/m v2.0.0\n",
+                false,
+            ),
+            (
+                "module example.com/a\nrequire example.com/m/v2 v2.0.0\n",
+                true,
+            ),
+            ("module example.com/m/v2\nretract v1.2.3\n", false),
+            ("module example.com/m/v2\nretract [v1.0.0, v1.2.0]\n", false),
+            ("module example.com/m/v2\nretract [v2.0.0, v2.1.0]\n", true),
+            (
+                "module example.com/m/v2\nretract v2.0.0+incompatible\n",
+                true,
+            ),
+            ("module example.com/m\nretract v2.0.0\n", false),
+            ("module example.com/m\nretract v2.0.0+incompatible\n", true),
+            ("module gopkg.in/foo.v2\nretract v1.0.0\n", false),
+            ("retract v1.2.3\nmodule example.com/m/v2\n", false),
+            ("retract v2.1.3\nmodule example.com/m/v2\n", true),
+            (
+                "module example.com/m/v2\nretract (\n v2.0.0\n v1.0.0\n)\n",
+                false,
+            ),
+        ] {
+            let document = module(source);
+            assert_eq!(document.complete(), complete, "{source}: {document:?}");
+            if !complete {
+                assert_eq!(
+                    document
+                        .issues
+                        .iter()
+                        .map(|issue| issue.kind)
+                        .collect::<Vec<_>>(),
+                    [BuildFileIssueKind::Malformed],
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lexer_runes_follow_the_unicode_13_and_17_printable_tables() {
+        // Go's isIdent is !unicode.IsSpace(r) && unicode.IsPrint(r). Outside
+        // Go's own delimiters, Go 1.20.14 reads exactly the 143,672 accepted
+        // runes and Go 1.27.5 exactly those plus the 15,933 Unsupported ones
+        // (each compared rune by rune with a Go program). Go 1.26.11 reads
+        // 148,990, all within the Go 1.27.5 set.
+        let delimiters = [' ', '(', ')', '[', ']', '{', '}', ','];
+        let count = |expected: Option<BuildFileIssueKind>| {
+            (0..=0x10FFFF)
+                .filter_map(char::from_u32)
+                .filter(|character| !delimiters.contains(character))
+                .filter(|character| unlexable_rune(*character) == expected)
+                .count()
+        };
+        assert_eq!(count(None), 143_672);
+        assert_eq!(count(Some(BuildFileIssueKind::Unsupported)), 15_933);
+        for (character, expected) in [
+            ('a', None),
+            ('~', None),
+            ('\u{e9}', None),
+            ('\u{fffd}', None),
+            ('\u{4e2d}', None),
+            ('\u{7f}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{a0}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{200b}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{feff}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{1fae0}', Some(BuildFileIssueKind::Unsupported)),
+            ('\u{1fae8}', Some(BuildFileIssueKind::Unsupported)),
+            // Unicode 15.1, 16.0 and 17.0 additions that Go 1.27 reads.
+            ('\u{2ffc}', Some(BuildFileIssueKind::Unsupported)),
+            ('\u{10d40}', Some(BuildFileIssueKind::Unsupported)),
+            ('\u{1faea}', Some(BuildFileIssueKind::Unsupported)),
+            ('\u{323b0}', Some(BuildFileIssueKind::Unsupported)),
+            // Unassigned in 17.0, or a format character, in every release.
+            ('\u{378}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{1343f}', Some(BuildFileIssueKind::Malformed)),
+            ('\u{3347a}', Some(BuildFileIssueKind::Malformed)),
+        ] {
+            assert_eq!(unlexable_rune(character), expected, "{character:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23113: the strict readers accepted tokens Go's lexer rejects, so a go.mod Go refuses read as complete"
+    )]
+    fn go_lexer_failures_refuse_the_whole_file() {
+        // Go 1.26.11 rejects each of these files with a parse error.
+        for source in [
+            "\u{feff}module example.com/app\n",
+            "module example.com/app\nuse /*\n",
+            "module example.com/app\nrequire example.com/lib/* v1.0.0\n",
+            "module example.com/app\nrequire example.com/lib\u{0}x v1.0.0\n",
+            "module example.com/app\nreplace example.com/a => \"./a\nb\"\n",
+            "module example.com/app\nreplace example.com/a => ./a\u{200b}b\n",
+        ] {
+            let document = module(source);
+            assert!(document.entries.is_empty(), "{source:?}: {document:?}");
+            assert_eq!(
+                document
+                    .issues
+                    .iter()
+                    .map(|issue| issue.kind)
+                    .collect::<Vec<_>>(),
+                [BuildFileIssueKind::Malformed],
+                "{source:?}"
+            );
+        }
+        // A bad rune in a line the local-path reader skips still refuses.
+        let read = |source: &str| {
+            parse_go_local_paths(source, &BuildFileLimits::default(), || false).is_ok()
+        };
+        assert!(!read(
+            "module example.com/app\nrequire example.com/lib v1.0.0 // \u{200b}\nrequire example.com/lib\u{200b} v1.0.0\n"
+        ));
+        assert!(read(
+            "module example.com/app\nrequire example.com/lib v1.0.0 // \u{200b} /*\nuse ./a\n"
+        ));
+        // Go accepts non-ASCII paths, and a quote only in a quoted operand.
+        let work =
+            |source: &str| parse_go_work(source, &BuildFileLimits::default(), || false).complete();
+        assert!(work("go 1.26\nuse ./caf\u{e9}\nuse ./\u{4e2d}\u{6587}\n"));
+        // Go 1.20 rejects a rune from Unicode 14.0 that later Go accepts: the
+        // file is Unsupported, but the module identity reader keeps its path.
+        let newer = "module example.com/app\ngo 1.26\nignore ./\u{1fae0}\n";
+        assert_eq!(
+            module(newer)
+                .issues
+                .iter()
+                .map(|issue| issue.kind)
+                .collect::<Vec<_>>(),
+            [BuildFileIssueKind::Unsupported]
+        );
+        assert_eq!(
+            crate::packages::go_module_path_from_source(newer).as_deref(),
+            Some("example.com/app")
+        );
+        // A rune no Go release reads refuses the whole file and its identity.
+        for rune in ['\u{378}', '\u{1343f}'] {
+            let source = format!("module example.com/app\ngo 1.26\nignore ./{rune}\n");
+            assert_eq!(
+                module(&source)
+                    .issues
+                    .iter()
+                    .map(|issue| issue.kind)
+                    .collect::<Vec<_>>(),
+                [BuildFileIssueKind::Malformed],
+                "{rune:?}"
+            );
+            assert_eq!(crate::packages::go_module_path_from_source(&source), None);
+        }
+        // A Unicode 17.0 rune that Go 1.27 reads keeps the identity.
+        let newest = "module example.com/app\ngo 1.27\nignore ./\u{323b0}\n";
+        assert_eq!(
+            crate::packages::go_module_path_from_source(newest).as_deref(),
+            Some("example.com/app")
+        );
+        assert!(work("go 1.26\nuse \"./a\\\"b\"\n"));
+        assert!(!work("go 1.26\nuse ./a\"b\n"));
+        assert!(!work("go 1.26\nuse ./a'b\n"));
+        assert!(!work("go 1.26\nreplace example.com/a => ./a`b\n"));
+        assert!(work("go 1.26\nreplace example.com/a => \"./a'b\"\n"));
+        // vendor/modules.txt writes a local path with a quote bare.
+        let vendor = parse_vendor_modules(
+            "# example.com/a v1.0.0 => ./O'Brien\n## explicit\n",
+            &BuildFileLimits::default(),
+            || false,
+        );
+        assert!(vendor.complete(), "{vendor:?}");
+        assert_eq!(
+            vendor.modules[0].replacement.as_ref().unwrap().source.value,
+            "./O'Brien"
+        );
     }
 
     #[test]
@@ -1227,7 +1766,22 @@ mod tests {
             )),
             Ok(vec!["/a".into(), "/b".into(), "/c".into()])
         );
+        // Go accepts a drive letter and colon as a directory, and a module
+        // replacement with a version of another major in go.work.
+        assert_eq!(
+            read("replace (\n\texample.com/a => X:x\n\texample.com/b => X:\n)\n"),
+            Ok(vec!["X:x".into(), "X:".into()])
+        );
+        assert_eq!(
+            read("replace example.com/a => example.com/b/v2 v1.0.0\n"),
+            Ok(vec!["example.com/b/v2".into()])
+        );
         for hidden in [
+            // Go rejects an old module path with an invalid or mismatched
+            // major version even without a replacement directory version.
+            "replace example.com/m/v2 v1.0.0 => /dir\n",
+            "replace example.com/m/v1 => /dir\n",
+            "replace gopkg.in/foo => /dir\n",
             // Go accepts these two and reads `/dir`.
             "require[ v1.0.0\nreplace[ => /dir\n",
             "replace(\n[ => /dir\n)\n",
@@ -1254,6 +1808,7 @@ mod tests {
     fn workspace_directives_keep_use_members() {
         // Go 1.26.11 accepts these forms and rejects the second group.
         let accepted = [
+            "godebug default=go1.24preview",
             "godebug default=go1.21",
             "godebug (\ndefault=go1.21\n)",
             "toolchain default",
@@ -1313,8 +1868,7 @@ mod tests {
         "#22918: valid Go module syntax discarded dependency evidence"
     )]
     fn module_metadata_and_version_ordering() {
-        // Go 1.26.11 accepts these directives, including ignore, which our
-        // static package walk cannot yet implement.
+        // Go 1.26.11 accepts these directives.
         let parse = |line: &str| module(&format!("module example.com/a\n{line}\n"));
         for line in [
             "tool example.com/a/cmd",
@@ -1327,6 +1881,27 @@ mod tests {
             "tool \"example.com/a/cmd\"",
             "require ()",
             "go 1.24alpha1",
+            "ignore ./x",
+            "ignore ()",
+            "ignore (\n./x\nx\n)",
+            "ignore ./x // reason\nignore ./x",
+            "ignore /x",
+            "ignore ../x",
+            "ignore [",
+            "ignore \"./x/*\"",
+            "ignore \"\"",
+            // Non-ASCII letters, a comment marker inside a token or string, a
+            // quote inside a quoted string and an escaped line break.
+            "ignore ./\u{e9}",
+            "ignore ./\u{4e2d}\u{6587}",
+            "ignore ./\u{fffd}",
+            "ignore a//*b",
+            "ignore \"a/*b\"",
+            "ignore ./x // /*",
+            "ignore \"./a\\\"b\"",
+            "ignore \"a\\nb\"",
+            "// /* */\nignore ./x",
+            "ignore \"a'b\" // it's `quoted`",
         ] {
             assert!(parse(line).complete(), "{line}");
         }
@@ -1335,29 +1910,68 @@ mod tests {
             "retract [v1.0.0, 'v1.2']",
             "tool 'example.com/a/cmd'",
             "tool example.com/a/`cmd",
+            "ignore",
+            "ignore ./a ./b",
+            "ignore ./a,b",
+            "ignore (\n./a ./b\n)",
+            "ignore a'b",
+            "ignore `./x`",
+            "ignore \"./x\\q\"",
         ] {
             assert!(!parse(line).complete(), "{line}");
         }
         // Go resolves a noncanonical retraction through the module proxy and
-        // rejects an invalid tool import path.
+        // rejects an invalid tool import path. Bifrost refuses a toolchain or
+        // godebug text with a path separator, which Go accepts.
         for line in [
-            "ignore ./x",
-            "ignore ()",
-            "ignore (\n./x\n)",
             "tool example.com/a@b",
             "tool -example.com/cmd",
             "tool example.com/~1",
             "retract v1.2",
             "retract v1.2.3+build.1",
             "retract v1.2.3-gopkgin-main",
-            "toolchain go1.24.0/*custom*/",
-            "toolchain go1.24\u{200b}",
-            "godebug a=/*x*/",
-            "godebug a=\u{7f}",
+            "toolchain go1.24.0/custom",
+            "godebug default=gogo1.21",
+            "godebug default=go1.21-custom",
             "godebug default=bogus",
             "godebug default=go1.x",
             "go 2.0",
         ] {
+            let kinds: Vec<_> = parse(line).issues.iter().map(|issue| issue.kind).collect();
+            assert_eq!(kinds, [BuildFileIssueKind::Unsupported], "{line}");
+        }
+        // Go's lexer rejects these anywhere in the file, so nothing is read
+        // and no missing `module` is added. Go reads an identifier rune only
+        // if it is printable and not a space: a `/*` that is not inside a
+        // comment or string, a raw line break in a string, an ASCII control or
+        // DEL, and a non-ASCII rune that is not a letter, mark, number,
+        // punctuation or symbol (no-break space, zero width space).
+        for line in [
+            "ignore ./x/*",
+            "ignore /*x",
+            "ignore a/*b*/",
+            "ignore \"a\nb\"",
+            "toolchain go1.24.0/*custom*/",
+            "toolchain go1.24\u{200b}",
+            "godebug a=/*x*/",
+            "godebug a=\u{7f}",
+            "ignore ./a\u{0}b",
+            "ignore ./a\u{c}b",
+            "ignore ./a\u{b}b",
+            "ignore ./a\u{85}b",
+            "ignore ./a\u{a0}b",
+            "ignore ./a\u{3000}b",
+            "ignore ./a\u{feff}b",
+            "ignore ./a\u{e000}b",
+            "ignore (\n./x\n/*\n)",
+        ] {
+            let kinds: Vec<_> = parse(line).issues.iter().map(|issue| issue.kind).collect();
+            assert_eq!(kinds, [BuildFileIssueKind::Malformed], "{line:?}");
+            assert!(parse(line).entries.is_empty(), "{line:?}");
+        }
+        // Printable in Unicode 15.0, which Go 1.26 reads, but not assigned in
+        // Unicode 13.0, which Go 1.20 uses: the toolchain decides.
+        for line in ["ignore ./\u{1fae0}", "ignore ./\u{1fae8}"] {
             let kinds: Vec<_> = parse(line).issues.iter().map(|issue| issue.kind).collect();
             assert_eq!(kinds, [BuildFileIssueKind::Unsupported], "{line}");
         }

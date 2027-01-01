@@ -148,7 +148,6 @@ fn catalog_libraries(input: &Input<'_>) -> Result<Vec<CatalogLibrary>, String> {
 enum CatalogLookup<'a> {
     Found(&'a Input<'a>),
     Unavailable(PathBuf),
-    Truncated,
     Absent,
 }
 
@@ -163,17 +162,10 @@ fn catalog_for<'a>(
             return CatalogLookup::Unavailable(candidate);
         }
         if let Some(input) = named(inputs, &candidate) {
-            if unavailable.truncated() && level != directory {
-                return CatalogLookup::Truncated;
-            }
             return CatalogLookup::Found(input);
         }
     }
-    if unavailable.truncated() {
-        CatalogLookup::Truncated
-    } else {
-        CatalogLookup::Absent
-    }
+    CatalogLookup::Absent
 }
 
 /// The scope a set of resolution configurations implies.
@@ -208,12 +200,14 @@ pub(super) fn gradle_rows(
     rows: &mut Vec<DependencyEvidence>,
     gaps: &mut Vec<DependencyEvidenceGap>,
 ) {
-    let gradle = projects
+    let mut gradle = projects
         .iter()
         .filter(|project| project.system == BuildSystem::Gradle)
         .collect::<Vec<_>>();
-    if !gradle.is_empty() && (unavailable.has_any_gradle_settings() || unavailable.truncated()) {
-        for project in gradle {
+    // Unknown settings preclude project ownership, but readable catalogs
+    // still supply unowned constraints, as on the store's filtered path.
+    if unavailable.truncated() || unavailable.has_any_gradle_settings() {
+        for project in gradle.drain(..) {
             gaps.push(gap(
                 DependencyEvidenceGapKind::Unresolved,
                 &project.declaration,
@@ -224,7 +218,6 @@ pub(super) fn gradle_rows(
                 ),
             ));
         }
-        return;
     }
     // Each catalog's libraries are constraints of the build root it serves.
     let mut catalogs = BTreeMap::<&Path, Vec<CatalogLibrary>>::new();
@@ -295,8 +288,7 @@ pub(super) fn gradle_rows(
         let script = named(inputs, &project.directory.join("build.gradle.kts"));
         let build_script_unavailable = unavailable
             .is_unavailable(&project.directory.join("build.gradle.kts"))
-            || unavailable.is_unavailable(&project.directory.join("build.gradle"))
-            || (script.is_none() && unavailable.truncated());
+            || unavailable.is_unavailable(&project.directory.join("build.gradle"));
         let mut requested_runtime = false;
         let mut declares = false;
         if let Some(script) = script {
@@ -320,9 +312,7 @@ pub(super) fn gradle_rows(
             let catalog_lookup = catalog_for(inputs, &project.directory, unavailable);
             let catalog = match &catalog_lookup {
                 CatalogLookup::Found(input) => (|| Some((input.path, catalogs.get(input.path)?)))(),
-                CatalogLookup::Unavailable(_)
-                | CatalogLookup::Truncated
-                | CatalogLookup::Absent => None,
+                CatalogLookup::Unavailable(_) | CatalogLookup::Absent => None,
             };
             for declaration in &build.declarations {
                 let scope = gradle_configuration_scope(&declaration.configuration);
@@ -335,40 +325,21 @@ pub(super) fn gradle_rows(
                         ..
                     } => (format!("{group}:{name}"), version.clone(), Vec::new()),
                     GradleTarget::Catalog(accessor) => {
-                        match &catalog_lookup {
-                            CatalogLookup::Unavailable(path) => {
-                                gaps.push(gap(
-                                    DependencyEvidenceGapKind::Unresolved,
-                                    script.path,
-                                    declaration.range.clone(),
-                                    format!(
-                                        concat!(
-                                            "the build's version catalog at {} is unavailable, ",
-                                            "so libs.{accessor} cannot be resolved"
-                                        ),
-                                        path.display(),
-                                        accessor = accessor
+                        if let CatalogLookup::Unavailable(path) = &catalog_lookup {
+                            gaps.push(gap(
+                                DependencyEvidenceGapKind::Unresolved,
+                                script.path,
+                                declaration.range.clone(),
+                                format!(
+                                    concat!(
+                                        "the build's version catalog at {} is unavailable, ",
+                                        "so libs.{accessor} cannot be resolved"
                                     ),
-                                ));
-                                continue;
-                            }
-                            CatalogLookup::Truncated => {
-                                gaps.push(gap(
-                                    DependencyEvidenceGapKind::Unresolved,
-                                    script.path,
-                                    declaration.range.clone(),
-                                    format!(
-                                        concat!(
-                                            "the build's version catalog could not be verified ",
-                                            "(unavailable inputs truncated), so libs.{accessor} ",
-                                            "cannot be resolved"
-                                        ),
-                                        accessor = accessor
-                                    ),
-                                ));
-                                continue;
-                            }
-                            CatalogLookup::Found(_) | CatalogLookup::Absent => {}
+                                    path.display(),
+                                    accessor = accessor
+                                ),
+                            ));
+                            continue;
                         }
                         let library = catalog.and_then(|(_, libraries)| {
                             libraries
@@ -440,8 +411,7 @@ pub(super) fn gradle_rows(
         }
         let lock_path = project.directory.join(GRADLE_LOCKFILE);
         let lock = named(inputs, &lock_path);
-        let lock_unavailable =
-            unavailable.is_unavailable(&lock_path) || (lock.is_none() && unavailable.truncated());
+        let lock_unavailable = unavailable.is_unavailable(&lock_path);
         match lock {
             Some(lockfile) => gradle_lock_rows(lockfile, owner, rows, gaps),
             None if declares && !lock_unavailable => gaps.push(gap(

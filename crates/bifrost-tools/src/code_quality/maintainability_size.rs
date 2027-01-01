@@ -5,6 +5,9 @@
 //! to bifrost. Output is byte-for-byte equivalent to brokk-core MCP.
 
 use crate::code_quality::ReportLines;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use crate::code_quality::append_ambiguous_path_notes;
 
@@ -543,7 +546,11 @@ pub struct ReportLongMethodAndGodObjectSmellsResult {
     pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
-crate::code_quality::impl_read_completed_report!(ReportLongMethodAndGodObjectSmellsResult);
+crate::code_quality::impl_read_completed_report!(
+    ReportLongMethodAndGodObjectSmellsResult,
+    truncated,
+    ambiguous_paths
+);
 
 pub fn report_long_method_and_god_object_smells(
     analyzer: &dyn IAnalyzer,
@@ -631,7 +638,11 @@ fn long_method_and_god_object_report(
 
     let mut selected_files: Vec<ProjectFile> = Vec::new();
     let mut seen_files: HashSet<ProjectFile> = HashSet::new();
+    let cancellation = current_query_cancellation();
     for file in resolved.files {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if !seen_files.insert(file.clone()) {
             continue;
         }
@@ -644,6 +655,9 @@ fn long_method_and_god_object_report(
 
     let mut findings: Vec<MaintainabilitySizeSmell> = Vec::new();
     for file in &selected_files {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let (file_findings, file_truncated) =
             find_long_method_and_god_object_smells(analyzer, file, weights);
         findings.extend(file_findings);

@@ -31,7 +31,8 @@
 
 use brokk_bifrost_core::analyzer::model::ImportInfo;
 use brokk_bifrost_core::analyzer::tree_walk::{
-    WalkControl, first_named_child_of_kind, named_children, try_walk_named_tree_preorder,
+    WalkControl, first_named_child_of_kind, named_children, non_comment_named_children,
+    try_walk_named_tree_preorder,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -637,7 +638,7 @@ pub fn kotlin_written_type_is_function(written: Node<'_>) -> bool {
         match current.kind() {
             "function_type" => return true,
             "nullable_type" | "parenthesized_type" | "not_nullable_type" => {
-                match named_children(current).into_iter().next() {
+                match non_comment_named_children(current).next() {
                     Some(inner) => current = inner,
                     None => return false,
                 }
@@ -979,8 +980,7 @@ impl<'tree> KotlinValueClassIndex<'tree> {
             });
         };
         let arguments = match first_named_child_of_kind(user_type, "type_arguments") {
-            Some(arguments) => named_children(arguments)
-                .into_iter()
+            Some(arguments) => non_comment_named_children(arguments)
                 .map(|argument| self.written_type_key_at(argument, source, depth + 1))
                 .collect::<Option<Vec<_>>>()?,
             None => Vec::new(),
@@ -2124,10 +2124,11 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon("#23545: a comment hid a wrapped function type")]
     fn a_written_function_type_is_what_makes_a_binding_invokable() {
         let source = concat!(
             "package pay\n\n",
-            "fun f(call: (Long) -> String, nullableCall: ((Long) -> String)?, plain: Long) {}\n",
+            "fun f(call: (Long) -> String, nullableCall: (/*inner*/ (Long) -> String)?, plain: Long) {}\n",
         );
         let tree = parse(source);
         let mut parameters = Vec::new();

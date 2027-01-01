@@ -794,7 +794,11 @@ impl AnalyzerStore {
                 (
                     "context_publication",
                     key(b"python-summary-read:v1", &["inventory"]),
-                    digest_unknown(hash.finish(), &unknown),
+                    digest_unknown(
+                        hash.finish(),
+                        &unknown,
+                        &refused_python_paths(tx, snapshot)?,
+                    ),
                 ),
             ];
             expected.sort_by_key(|read| read.1);
@@ -842,6 +846,7 @@ impl AnalyzerStore {
             PythonUnitSummaries {
                 profile,
                 staging: Some(PythonEnvironmentStaging {
+                    refused: std::sync::Mutex::new(Vec::new()),
                     unknown: std::sync::Mutex::new(Vec::new()),
                     workspace_root: Box::new(workspace_root),
                     cancellation: cancellation.clone(),
@@ -1130,6 +1135,7 @@ type WorkspaceRoot =
     dyn Fn(&Path, &PythonEnvironmentSnapshotInputs) -> Result<PythonWorkspaceRoot> + Send;
 
 struct PythonEnvironmentStaging {
+    refused: std::sync::Mutex<Vec<String>>,
     unknown: std::sync::Mutex<
         Vec<(
             String,
@@ -1206,6 +1212,8 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
             .as_ref()
             .expect("Python summary staging operation");
         staging.unknown.lock().expect("python unknown lock").clear();
+        *staging.refused.lock().expect("python refused lock") =
+            refused_python_paths(conn, snapshot)?;
         let inputs = if matches!(self.profile.authority, PythonSummaryAuthority::Workspace) {
             PythonEnvironmentSnapshotInputs::read(conn, snapshot, &staging.cancellation)?
         } else {
@@ -1478,6 +1486,13 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                 .unknown
                 .lock()
                 .expect("python unknown lock"),
+            &self
+                .staging
+                .as_ref()
+                .expect("staging")
+                .refused
+                .lock()
+                .expect("python refused lock"),
         );
         Ok(UnitInputs {
             unit_id,
@@ -1515,6 +1530,13 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
         let mut gaps = vec![UnitGap { kind:"python_environment_open",subject:"provider/activation/package_path".into(),
             detail:"{\"activation\":\"unproven\",\"package_path\":\"dynamic_uninspected\",\"external_providers\":\"unacquired\"}".into() }];
         if let Some(staging) = &self.staging {
+            for path in staging.refused.lock().expect("python refused lock").iter() {
+                gaps.push(UnitGap {
+                    kind: "python_source_admission_refused",
+                    subject: path.clone(),
+                    detail: serde_json::json!({"has_imports": false}).to_string(),
+                });
+            }
             let unknown = staging.unknown.lock().expect("python unknown lock");
             if !unknown.is_empty() {
                 let mut has_imports = conn.prepare_cached(
@@ -1549,7 +1571,11 @@ impl UnitSummaryLanguage for PythonUnitSummaries {
                 hash.field("relations", &public_surface_digest(conn)?);
                 let base = hash.finish();
                 if let Some(staging) = &self.staging {
-                    digest_unknown(base, &staging.unknown.lock().expect("python unknown lock"))
+                    digest_unknown(
+                        base,
+                        &staging.unknown.lock().expect("python unknown lock"),
+                        &staging.refused.lock().expect("python refused lock"),
+                    )
                 } else {
                     base
                 }
@@ -1897,6 +1923,7 @@ fn digest_unknown(
         PathBuf,
         brokk_bifrost_store_api::python_unit_summaries::PythonWorkspaceRootUnknownCause,
     )],
+    refused: &[String],
 ) -> [u8; 32] {
     let mut hash = CanonicalHasher::new(b"python-summary-placement-unknown:v1");
     hash.field("base", &base);
@@ -1910,7 +1937,31 @@ fn digest_unknown(
         hash.field("manifest", portable(manifest).as_bytes());
         hash.field("cause", format!("{cause:?}").as_bytes());
     }
+    if !refused.is_empty() {
+        let mut ordered: Vec<_> = refused.iter().collect();
+        ordered.sort();
+        for path in ordered {
+            hash.field("refused", path.as_bytes());
+        }
+    }
     hash.finish()
+}
+
+/// Read refused Python paths in SQL path order. These potential suppliers
+/// have no workspace file version from which to derive a module.
+fn refused_python_paths(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare_cached(super::workspace_inputs::SOURCE_ADMISSION_REFUSALS_SQL)?;
+    let rows = statement.query_map(
+        params![
+            snapshot.workspace_id.as_str(),
+            "python",
+            snapshot.generation.get(),
+            snapshot.revision
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn staging_input_digest(conn: &Connection) -> Result<[u8; 32]> {
@@ -2122,6 +2173,7 @@ mod surface_admission_tests {
                 python_version: None,
             },
             staging: Some(PythonEnvironmentStaging {
+                refused: std::sync::Mutex::new(Vec::new()),
                 unknown: std::sync::Mutex::new(Vec::new()),
                 workspace_root: Box::new(|_, _| {
                     unreachable!("supplied roots do not call the hook")

@@ -413,10 +413,11 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
                 .preparation_proof = Some((key, proven));
             return Ok(Some(proven));
         }
-        let Some(selection) = self
-            .operation
-            .go_context_selection(self.demand.context_id, role)?
-        else {
+        let Some(selection) = go_read_or!(
+            self.operation
+                .go_context_selection(self.demand.context_id, role, self.cancellation),
+            None
+        ) else {
             return Ok(Some(false));
         };
         let connection = self.operation.ready.inventory.connection();
@@ -601,14 +602,15 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
     fn root_source_mount_scope(
         &mut self,
         endpoints: &[EndpointSignature],
-    ) -> Result<Option<Vec<SelectedResolutionMountOrdinal>>> {
+    ) -> Result<super::demand_closure::SourceScope> {
+        use super::demand_closure::SourceScope;
         if self.remote_root_expansion != GoRemoteRootExpansion::CallerContextOnly
             || !endpoints.iter().any(|endpoint| {
                 endpoint.node() == BindingNodeId::universal_root()
                     && endpoint.scopes().fixed().is_empty()
             })
         {
-            return Ok(None);
+            return Ok(SourceScope::DemandedMounts);
         }
 
         let mut mounts = self.base_context_mounts.clone();
@@ -619,17 +621,30 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
             .iter()
             .filter_map(|((source, _), package)| mounts.contains(source).then_some(*package))
             .collect::<HashSet<_>>();
-        for package in packages {
-            let Some(providers) = self.package_provider_mounts(package)? else {
-                break;
-            };
-            mounts.extend(providers);
-        }
-        let mut mounts = mounts.into_iter().collect::<Vec<_>>();
-        mounts.sort_unstable_by_key(|mount| mount.get());
-        Ok(Some(mounts))
+        provider_scope(
+            mounts,
+            packages
+                .into_iter()
+                .map(|package| self.package_provider_mounts(package)),
+        )
     }
+}
 
+pub(super) fn provider_scope(
+    mut mounts: HashSet<SelectedResolutionMountOrdinal>,
+    providers: impl Iterator<Item = Result<Option<Vec<SelectedResolutionMountOrdinal>>>>,
+) -> Result<super::demand_closure::SourceScope> {
+    use super::demand_closure::SourceScope;
+    for read in providers {
+        let Some(providers) = read? else {
+            return Ok(SourceScope::Cancelled(cancelled_completion()));
+        };
+        mounts.extend(providers);
+    }
+    Ok(SourceScope::Mounts(mounts.into_iter().collect()))
+}
+
+impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
     fn export_halves(
         &mut self,
         mount: SelectedResolutionMountOrdinal,
@@ -1757,6 +1772,7 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         }
         let witness = !package_targets.is_empty();
         let mut exports = Vec::new();
+        let mut matching_mounts = Vec::new();
         for (_, package) in package_targets {
             if self.language.cancellation.is_cancelled() || !self.language.session.scope_step() {
                 return Ok(Read::Cancelled(cancelled_completion()));
@@ -1806,6 +1822,15 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                         .operation
                         .record_go_package_inventory_state(&selected.inventory);
                     assert!(self.language.package_inventories.insert(package));
+                }
+                // A constrained file in this package affects only names it exports.
+                if !rows.is_empty()
+                    && self
+                        .language
+                        .operation
+                        .go_is_inventory_package(self.language.demand.context_id, package)
+                {
+                    matching_mounts.push(mount);
                 }
                 exports.extend(rows);
             }
@@ -1862,7 +1887,29 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         } else if exports.is_empty() {
             binding.clone()
         } else {
-            binding.combine(&context_completion)
+            let Some(gaps) = self.language.operation.go_candidate_gaps(
+                self.language.demand.context_id,
+                &matching_mounts,
+                self.language.cancellation,
+            )?
+            else {
+                return Ok(Read::Cancelled(cancelled_completion()));
+            };
+            if gaps.is_empty() {
+                binding.combine(&context_completion)
+            } else {
+                let completions = [&binding, &context_completion]
+                    .into_iter()
+                    .chain(matching_mounts.iter().filter_map(|mount| gaps.get(mount)));
+                let Some(combined) =
+                    ResolutionCompletion::combine_all_with_poll(completions, &mut || {
+                        self.language.cancellation.is_cancelled()
+                    })
+                else {
+                    return Ok(Read::Cancelled(cancelled_completion()));
+                };
+                combined
+            }
         };
         // Retain the actual import's obligation, or the inability to exclude
         // an import with an unknown local name. Proved non-imports keep the
@@ -1965,12 +2012,16 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         endpoint: &EndpointSignature,
     ) -> Result<super::demand_closure::SourceScope> {
         use super::demand_closure::SourceScope;
-        let Some(mut mounts) = self
+        let mut mounts = match self
             .language
             .root_source_mount_scope(std::slice::from_ref(endpoint))?
-        else {
-            return Ok(SourceScope::DemandedMounts);
+        {
+            SourceScope::Mounts(mounts) => mounts.into_vec(),
+            scope => return Ok(scope),
         };
+        if self.language.cancellation.is_cancelled() || self.language.session.is_stopped() {
+            return Ok(SourceScope::Cancelled(cancelled_completion()));
+        }
         // External tests are separate selected units in the same package
         // directory. A reverse bound includes both roles without conflating
         // their context identities or inferring a package from its spelling.
@@ -2539,7 +2590,6 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn with_go_forward_operation_inner_effective<T>(
         &self,
         mut context: GoForwardOperationContext<'_>,
@@ -2553,10 +2603,10 @@ impl SelectedResolutionOperation<'_, '_> {
                 crate::analyzer::resolution::cancelled_completion(),
             )));
         }
-        let Some(caller) = self
-            .mount_table()
-            .mount_for_path("go", context.caller_path)?
-        else {
+        let Some(caller) = go_read_or!(
+            self.go_mount_for_path(context.caller_path, effective),
+            std::ops::ControlFlow::Break(GoForwardStop::Cancelled(cancelled_completion()))
+        ) else {
             return Ok(std::ops::ControlFlow::Break(GoForwardStop::Unavailable));
         };
         assert_eq!(caller.semantic_language(), Language::Go);
@@ -2652,11 +2702,10 @@ impl SelectedResolutionOperation<'_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(caller.ordinal())?;
-        let Some(caller_version) = super::go_context::go_placement_file_version(
-            self.ready.inventory.connection(),
-            &caller_record,
-        )?
-        else {
+        let Some(caller_version) = go_read_or!(
+            self.ready.go_placement_version(&caller_record, effective),
+            std::ops::ControlFlow::Break(GoForwardStop::Cancelled(cancelled_completion()))
+        ) else {
             return Ok(std::ops::ControlFlow::Break(GoForwardStop::Unavailable));
         };
         let existing_world = self

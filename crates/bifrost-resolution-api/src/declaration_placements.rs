@@ -72,6 +72,36 @@ impl PlacementMemoIdentity {
     }
 }
 
+/// Whether the builds that compile a file are test builds, as a provider's
+/// source-only reader decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFileTestScope {
+    /// A non-test build compiles the file.
+    Production,
+    /// Only test builds compile the file.
+    TestOnly,
+    /// Every placement of the file is inactive in the selected builds.
+    Inactive,
+    /// A placement of the file is undecided, so its builds are not known.
+    Undecided,
+    /// No build places the file.
+    Unmounted,
+    /// The reader does not cover every build, and what it covers proves no
+    /// production build of the file.
+    Unknown,
+}
+
+/// A provider's source-only placement reader of one selected revision: file
+/// placements and test scopes from source facts and build configuration alone,
+/// without published placement topology.
+pub trait SourceDeclarationPlacements: Send + Sync {
+    /// The placements of one relative file path.
+    fn placements_for_file(&self, rel_path: &Path) -> FileDeclarationPlacementRead;
+
+    /// Whether the builds that compile one relative file path are test builds.
+    fn file_test_scope(&self, rel_path: &Path) -> SourceFileTestScope;
+}
+
 /// Per-language selected declaration placement provider exposed via
 /// [`DeclarationPlacementProvider`].
 pub trait DeclarationPlacementProvider: Send + Sync {
@@ -116,6 +146,19 @@ pub trait DeclarationPlacementProvider: Send + Sync {
         rel_path: &Path,
         overlay: Option<&dyn DeclarationPlacementOverlay>,
     ) -> Result<Option<FileDeclarationPlacementRead>>;
+
+    /// The source-only placement reader of the selected revision. A request
+    /// keeps the reader it gets until it ends, so the provider builds it once
+    /// for the request whether or not it retains it. `Ok(None)` means the
+    /// provider has no source-only reader.
+    fn source_placements(
+        &self,
+        _store: &dyn AnalyzerStoreApi,
+        _snapshots: &WorkspaceSnapshots,
+        _cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<Arc<dyn SourceDeclarationPlacements>>> {
+        Ok(None)
+    }
 
     /// Read the mounted source paths that may define or contain `name`.
     /// `Ok(None)` means placements are unpublished for the selected revision.

@@ -18,6 +18,7 @@ pub fn queries() -> impl Iterator<Item = &'static QueryRegistration> {
     [
         queries::rust::QUERIES,
         queries::go::QUERIES,
+        queries::go_linkname::QUERIES,
         queries::go_world_reverse::QUERIES,
         queries::jvm::QUERIES,
         queries::python::QUERIES,

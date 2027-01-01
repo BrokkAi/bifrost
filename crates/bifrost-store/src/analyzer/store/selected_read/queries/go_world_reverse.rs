@@ -71,15 +71,17 @@ pub(crate) fn go_reverse_sibling_row_limit() -> usize {
 pub(crate) const GO_REVERSE_WORLD_ANCHORS_SQL: &str = "SELECT DISTINCT for_test FROM main.go_package_instances INDEXED BY go_package_instances_for_test \
      WHERE context_id=?1 AND for_test>'' LIMIT 65537";
 
-/// Whether a workspace package of the context may compile a file that the
+/// Whether a workspace package or local replacement compiles source that the
 /// search cannot read, for example one that Bifrost does not index. Every gap
-/// counts, including an unknown one or an incomplete package with no gap of
+/// counts, including an unknown one or an incomplete workspace package with no gap of
 /// its own, except the listed gaps about the whole package: each compiled
 /// file that the tool lists and Bifrost does not admit records its own gap.
 /// `?2=1` includes test variants.
-pub(crate) const GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL: &str = r#"
+pub(crate) const GO_REVERSE_UNSEARCHED_COMPILED_PACKAGE_SOURCE_SQL: &str = r#"
 SELECT EXISTS(SELECT 1 FROM main.go_package_instances AS package INDEXED BY go_package_instances_for_test
- WHERE package.context_id=?1 AND (?2=1 OR package.for_test='') AND package.provider_kind='workspace' AND package.complete=0
+ WHERE package.context_id=?1 AND (?2=1 OR package.for_test='')
+  AND ((package.provider_kind='workspace' AND package.complete=0)
+    OR (package.provider_kind='module' AND json_array_length(package.gaps)>0))
   AND (json_array_length(package.gaps)=0 OR EXISTS(SELECT 1 FROM json_each(package.gaps) AS gap
    WHERE gap.type<>'object' OR coalesce(json_extract(gap.value,'$.code'),'') NOT IN ('tool_package_error','tool_incomplete','tool_dependency_error','cgo_build_selection_unavailable','uncaptured_provider_configuration','missing_package_name','missing_selected_package_source'))))
 "#;
@@ -555,13 +557,13 @@ selected_queries! {
         contract: |_: &(i64,String,String), _: &bool| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
         cache_in_memo: false, selection_stable: false
     }
-    selection GoReverseIncompleteWorkspacePackage {
-        params: (i64,bool), answer: bool, sql: GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL,
+    selection GoReverseUnsearchedCompiledPackageSource {
+        params: (i64,bool), answer: bool, sql: GO_REVERSE_UNSEARCHED_COMPILED_PACKAGE_SOURCE_SQL,
         read: |statement: &mut rusqlite::Statement<'_>, key: &(i64,bool)| Ok(statement.query_row(rusqlite::params![key.0,key.1], |row| row.get(0))?),
         bytes: |_: &bool| 1,
         params_bytes: |_: &(i64,bool)| 16,
         contract: |_: &(i64,bool), _: &bool| NonEmpty::one(SelectedDependency::Scope { languages: vec![Language::Go].into_boxed_slice() }),
-        cache_in_memo: false, selection_stable: false
+        cache_in_memo: true, selection_stable: false
     }
     selection GoReverseWorldAnchors {
         params: i64, answer: Vec<String>,
@@ -578,13 +580,13 @@ selected_queries! {
 
 #[cfg(test)]
 mod tests {
-    use super::GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL;
+    use super::GO_REVERSE_UNSEARCHED_COMPILED_PACKAGE_SOURCE_SQL;
 
     /// Only gaps about the whole package leave every listed compiled file
     /// readable. An incomplete package without gaps, or with any other gap,
     /// may hide a caller.
     #[test]
-    fn incomplete_workspace_package_fails_closed_by_default() {
+    fn unsearched_compiled_package_source_fails_closed_by_default() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE go_package_instances(package_id INTEGER PRIMARY KEY, context_id INTEGER NOT NULL, for_test TEXT NOT NULL, complete INTEGER NOT NULL, gaps BLOB NOT NULL, provider_kind TEXT NOT NULL);
@@ -600,7 +602,7 @@ mod tests {
             )
             .unwrap();
             conn.query_row(
-                GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL,
+                GO_REVERSE_UNSEARCHED_COMPILED_PACKAGE_SOURCE_SQL,
                 rusqlite::params![1, tests],
                 |row| row.get::<_, bool>(0),
             )
@@ -635,6 +637,18 @@ mod tests {
         ));
         assert!(!unseen("workspace", "", true, "[]", false));
         assert!(!unseen("module", "", false, "[]", false));
+        assert!(!unseen("module", "", true, "[]", false));
+        assert!(!unseen("module", "", true, tool, false));
+        for gap in [
+            r#"[{"code":"unselected_source_input"}]"#,
+            r#"[{"code":"source_admission_refused"}]"#,
+            r#"[{"code":"future_gap"}]"#,
+        ] {
+            assert!(unseen("module", "", true, gap, false));
+            assert!(!unseen("standard", "", true, gap, false));
+            assert!(!unseen("module", "m/p [m/p.test]", true, gap, false));
+            assert!(unseen("module", "m/p [m/p.test]", true, gap, true));
+        }
         assert!(!unseen("workspace", "m/p [m/p.test]", false, "[]", false));
         assert!(unseen("workspace", "m/p [m/p.test]", false, "[]", true));
     }

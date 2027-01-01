@@ -48,7 +48,7 @@ use brokk_bifrost_core::analyzer::structural::resolution::{
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_core::analyzer::tree_walk::{
     expression_target_node, first_non_extra_named_child, named_children_iter, node_range,
-    unwrap_parenthesized_expression,
+    non_comment_named_child_count, non_comment_named_children, unwrap_parenthesized_expression,
 };
 use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -3476,23 +3476,16 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 declaration,
                 placement_gap_site: self.placement_site,
             });
-            let mut path_nodes = if let Some(origin) = origin {
-                package_ancestor_nodes(origin)
-            } else {
-                Vec::new()
+            // Unbraced root clauses have no body, so they never appear among a
+            // braced route's package ancestors: the prefix always precedes them.
+            let path_nodes = match origin {
+                Some(origin) => {
+                    let mut path_nodes = root_package_prefix.clone();
+                    path_nodes.extend(package_ancestor_nodes(origin));
+                    path_nodes
+                }
+                None => own_nodes,
             };
-            if origin.is_none() {
-                path_nodes.extend(own_nodes);
-            } else if path_nodes
-                .iter()
-                .filter(|node| node.kind() == "package_clause")
-                .count()
-                <= 1
-            {
-                let own_path = path_nodes;
-                path_nodes = root_package_prefix.clone();
-                path_nodes.extend(own_path);
-            }
             let mut segments = Vec::new();
             for package_node in path_nodes {
                 if let Some(name) = package_node.child_by_field_name("name") {
@@ -3748,7 +3741,9 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                             activation_end: scope_fact.end_byte,
                         });
                         if identity_slots.is_empty() {
-                            let identity = if let Some(annotation) = node.named_child(1) {
+                            let identity = if let Some(annotation) =
+                                non_comment_named_children(node).nth(1)
+                            {
                                 self.declared_type_identity_slot(alias, annotation)
                             } else {
                                 // Without an ascription the alias denotes the
@@ -4744,8 +4739,8 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         {
             return;
         }
-        let Some(head) = instance
-            .named_child(0)
+        let Some(head) = non_comment_named_children(instance)
+            .next()
             .and_then(scala_callable_result_type_head)
         else {
             return;
@@ -4805,10 +4800,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         }
         let lists = argument_nodes
             .into_iter()
-            .map(|arguments| {
-                let mut cursor = arguments.walk();
-                arguments.named_children(&mut cursor).collect()
-            })
+            .map(|arguments| non_comment_named_children(arguments).collect())
             .collect();
         self.publish_call_argument_lists(call, lists);
         self.facts.calls.push(ResolutionCallFact {
@@ -5075,8 +5067,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                             .unwrap_or_default()
                     } else if let Some(arguments) = application.child_by_field_name("arguments") {
                         if arguments.kind() == "arguments" {
-                            let mut cursor = arguments.walk();
-                            arguments.named_children(&mut cursor).collect()
+                            non_comment_named_children(arguments).collect()
                         } else {
                             vec![arguments]
                         }
@@ -5699,8 +5690,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         while let Some((declaration, owner, function, scope)) = self.pending_function_types.pop() {
             let mut types = Vec::new();
             if let Some(parameters) = function.child_by_field_name("parameter_types") {
-                let mut cursor = parameters.walk();
-                types.extend(parameters.named_children(&mut cursor));
+                types.extend(non_comment_named_children(parameters));
             }
             let Some(result) = function
                 .child_by_field_name("return_type")
@@ -7268,7 +7258,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         instance: Node<'source>,
         scope: ResolutionScopeId,
     ) -> ResolutionTypeSlotId {
-        let constructed = instance.named_child(0).filter(|_| {
+        let constructed = non_comment_named_children(instance).next().filter(|_| {
             let mut cursor = instance.walk();
             !instance
                 .named_children(&mut cursor)
@@ -8743,9 +8733,8 @@ fn scala_given_type_name(node: Node<'_>, source: &str, follow_args: bool) -> Opt
                         let head = node.child_by_field_name("type")?;
                         if follow_args {
                             let arguments = node.child_by_field_name("type_arguments")?;
-                            let mut cursor = arguments.walk();
                             let arguments =
-                                arguments.named_children(&mut cursor).collect::<Vec<_>>();
+                                non_comment_named_children(arguments).collect::<Vec<_>>();
                             work.push(Work::Join(arguments.len() + 1));
                             work.extend(
                                 arguments
@@ -8757,8 +8746,7 @@ fn scala_given_type_name(node: Node<'_>, source: &str, follow_args: bool) -> Opt
                         work.push(Work::Visit(head, false));
                     }
                     "tuple_type" => {
-                        let mut cursor = node.walk();
-                        let elements = node.named_children(&mut cursor).collect::<Vec<_>>();
+                        let elements = non_comment_named_children(node).collect::<Vec<_>>();
                         work.push(Work::Join(elements.len()));
                         work.extend(
                             elements
@@ -9233,7 +9221,9 @@ fn scala_enclosing_value_declaration(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn import_clauses<'tree>(node: Node<'tree>) -> Vec<(Vec<Node<'tree>>, Vec<Node<'tree>>)> {
+pub(super) fn import_clauses<'tree>(
+    node: Node<'tree>,
+) -> Vec<(Vec<Node<'tree>>, Vec<Node<'tree>>)> {
     let mut clauses = Vec::new();
     let mut path = Vec::new();
     let mut selectors = Vec::new();
@@ -9789,8 +9779,7 @@ fn scala_path_segments(root: Node<'_>) -> Option<Vec<Node<'_>>> {
         if !is_scala_path_kind(node.kind()) {
             return None;
         }
-        let mut cursor = node.walk();
-        let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+        let children = non_comment_named_children(node).collect::<Vec<_>>();
         stack.extend(children.into_iter().rev());
     }
     Some(segments)
@@ -9830,14 +9819,11 @@ fn scala_callable_result_type_head(node: Node<'_>) -> Option<Node<'_>> {
             }
             "generic_type" => current = current.child_by_field_name("type")?,
             "annotated_type" => {
-                let mut cursor = current.walk();
-                current = current
-                    .named_children(&mut cursor)
+                current = non_comment_named_children(current)
                     .find(|child| child.kind() != "annotation")?;
             }
             "repeated_parameter_type" | "by_name_type" | "lazy_parameter_type" => {
-                let mut cursor = current.walk();
-                current = current.named_children(&mut cursor).next()?;
+                current = non_comment_named_children(current).next()?;
             }
             _ => return None,
         }
@@ -9847,14 +9833,9 @@ fn scala_callable_result_type_head(node: Node<'_>) -> Option<Node<'_>> {
 fn scala_intrinsic_declared_type_name(node: Node<'_>) -> Option<String> {
     let arity = match node.kind() {
         "function_type" => {
-            let parameters = node.child_by_field_name("parameter_types")?;
-            let mut cursor = parameters.walk();
-            parameters.named_children(&mut cursor).count()
+            non_comment_named_child_count(node.child_by_field_name("parameter_types")?)
         }
-        "tuple_type" => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor).count()
-        }
+        "tuple_type" => non_comment_named_child_count(node),
         _ => return None,
     };
     let constructor = match node.kind() {
@@ -10112,6 +10093,136 @@ mod tests {
                 assert_eq!(present, expected.contains(&name), "{expression}: {name}");
             }
         }
+    }
+
+    /// Everything a resolution fact walk publishes that does not depend on
+    /// byte offsets, so a source and its comment-free twin must agree.
+    fn offset_free_shape(source: &str) -> String {
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let mut sites = facts
+            .sites
+            .iter()
+            .map(|site| format!("{:?}", site.kind))
+            .collect::<Vec<_>>();
+        sites.sort();
+        let mut identifiers = facts
+            .identifiers
+            .iter()
+            .map(|identifier| {
+                format!(
+                    "{:?}:{}",
+                    identifier.role,
+                    facts.names[identifier.name.index()].spelling
+                )
+            })
+            .collect::<Vec<_>>();
+        identifiers.sort();
+        let mut gaps = facts
+            .gaps
+            .iter()
+            .map(|gap| format!("{:?}", gap.kind))
+            .collect::<Vec<_>>();
+        gaps.sort();
+        let mut seeds = facts
+            .intrinsic_type_seeds
+            .iter()
+            .map(|seed| facts.names[seed.name.index()].spelling.clone())
+            .collect::<Vec<_>>();
+        seeds.sort();
+        format!(
+            "sites={sites:?}\nidentifiers={identifiers:?}\ngaps={gaps:?}\nseeds={seeds:?}\n\
+             call_lists={}\ncall_arguments={}\ntype_slots={}\ntransfers={}\nbinders={}",
+            facts.call_argument_lists.len(),
+            facts.call_arguments.len(),
+            facts.type_slots.len(),
+            facts.type_transfers.len(),
+            facts.binders.len(),
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#23546: Scala resolution walks counted comment extras as call arguments, function and tuple type elements, given-name type arguments, path segments and constructed types"
+    )]
+    fn comment_extras_do_not_change_resolution_facts() {
+        // Each source places `/*c*/ ` beside one walked list. Removing the
+        // comments leaves the same program, so the published facts must match.
+        for commented in [
+            "object O { def f(a: Int, b: Int) = 1; def g = f(1, /*c*/ 2) }",
+            "object O { def f(a: Int)(b: Int) = 1; def g = f(/*c*/ 1)(/*c*/ 2) }",
+            "class C(a: Int, b: Int); object O { def g = new C(1, /*c*/ 2) }",
+            "class C; object O { def g = new /*c*/ C() }",
+            "class C; object O { def h(c: C) = 1; def g = h(new /*c*/ C()) }",
+            "class C; object O { val x = new /*c*/ C; val y = new /*c*/ C() }",
+            "class C; object O { def h(c: C) = 1; def g = h(new /*c*/ C) }",
+            "class C; object O { val v: C /*c*/ @deprecated = ???; def f(x: C /*c*/ @deprecated): C /*c*/ @deprecated = x }",
+            "object O { val h: (Int, /*c*/ String) => Int = ??? }",
+            "object O { val t: (Int, /*c*/ String) = ??? }",
+            "object O { given Ord[/*c*/ Int] = ???; given (Int, /*c*/ String) = ??? }",
+            "object O { val v: a./*c*/ B = ???; def f(x: a./*c*/ B): Int = 1 }",
+            "object O { def f(x: /*c*/ Int*): Int = 1; def g(x: => /*c*/ Int): Int = x }",
+            "object O { def f(x: Int /*c*/ @deprecated): Int = x }",
+            "trait T { self: /*c*/ (A, B) => ; def f = 1 }",
+            "trait T { self: /*c*/ A with B => ; def f = 1 }",
+        ] {
+            let plain = commented.replace("/*c*/ ", "");
+            assert_ne!(commented, plain);
+            assert_eq!(
+                offset_free_shape(commented),
+                offset_free_shape(&plain),
+                "{commented}"
+            );
+        }
+
+        // The shared shape comparison must not pass because nothing was
+        // published: the commented sources lower real arguments and seeds.
+        let call = parse("object O { def f(a: Int, b: Int) = 1; def g = f(1, /*c*/ 2) }");
+        assert_eq!(call.resolution_facts.call_arguments.len(), 2);
+        let facts = parse("object O { val h: (Int, /*c*/ String) => Int = ???; val t: (Int, /*c*/ String) = ??? }")
+            .resolution_facts;
+        let seeds = facts
+            .intrinsic_type_seeds
+            .iter()
+            .map(|seed| facts.names[seed.name.index()].spelling.as_str())
+            .collect::<Vec<_>>();
+        assert!(seeds.contains(&"scala.Function2"), "{seeds:?}");
+        assert!(seeds.contains(&"scala.Tuple2"), "{seeds:?}");
+        let facts =
+            parse("object O { given Ord[/*c*/ Int] = ???; given (Int, /*c*/ String) = ??? }")
+                .resolution_facts;
+        let declared = facts
+            .identifiers
+            .iter()
+            .filter(|identifier| identifier.role == ResolutionIdentifierRole::Declaration)
+            .map(|identifier| facts.names[identifier.name.index()].spelling.as_str())
+            .collect::<Vec<_>>();
+        assert!(declared.contains(&"given_Ord_Int"), "{declared:?}");
+        assert!(declared.contains(&"given_Int_String"), "{declared:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#23546: a comment between a for-comprehension pattern and `<-` became the generator source, so the loop variable activated inside its own generator"
+    )]
+    fn comment_extras_do_not_move_enumerator_activation() {
+        let source = "object O { def f(x: List[Int]) = for (x /*c*/ <- x) yield x }";
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        let generator_end = source.find("<- x").expect("generator") + "<- x".len();
+        let loop_variable = facts
+            .binders
+            .iter()
+            .find(|binder| {
+                binder.kind == ResolutionBinderKind::Pattern
+                    && facts.sites[binder.declaration.index()].start_byte
+                        == source.find("(x /*c*/").unwrap() + 1
+            })
+            .expect("loop variable binder");
+        assert_eq!(
+            loop_variable.activation_start, generator_end,
+            "the loop variable must activate after its generator source"
+        );
     }
 
     #[test]
@@ -10979,6 +11090,73 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["base"]
         );
+    }
+
+    /// The dotted package path of every package route, in route order. A route
+    /// without a declaration (the default-package root) renders `<undeclared>`.
+    fn package_routes(source: &str) -> Vec<String> {
+        let parsed = parse(source);
+        let facts = &parsed.resolution_facts;
+        facts
+            .packages
+            .iter()
+            .map(|package| {
+                let mut segments = facts
+                    .package_segments
+                    .iter()
+                    .filter(|segment| segment.root_scope == package.root_scope)
+                    .map(|segment| (segment.ordinal, segment.name))
+                    .collect::<Vec<_>>();
+                segments.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+                if package.declaration.is_none() {
+                    assert!(segments.is_empty(), "undeclared routes carry no segments");
+                    return "<undeclared>".to_owned();
+                }
+                segments
+                    .iter()
+                    .map(|(_, name)| facts.names[name.index()].spelling.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#23487: a nested braced package route dropped the unbraced root package prefix, so `package x; package a { package b {} }` routed `b` as `a.b`"
+    )]
+    fn issue_23487_nested_braced_routes_keep_unbraced_root_prefix() {
+        for (source, routes) in [
+            (
+                "package x\npackage a {\n  package b {\n    class Util\n  }\n}\n",
+                vec!["x", "x.a", "x.a.b"],
+            ),
+            (
+                "package x\npackage y\npackage a { package b { package c { class Util } } }\n",
+                vec!["x.y", "x.y.a", "x.y.a.b", "x.y.a.b.c"],
+            ),
+            // Scala 3 indentation clauses parse as the same bodied clause.
+            (
+                "package x\npackage a:\n  package b:\n    class Util\n",
+                vec!["x", "x.a", "x.a.b"],
+            ),
+            (
+                "package x\npackage a { package object b { def f = 1 } }\n",
+                vec!["x", "x.a", "x.a.b"],
+            ),
+            (
+                "package x\npackage a { class A }\npackage b { class B }\n",
+                vec!["x", "x.a", "x.b"],
+            ),
+            // Without an unbraced prefix the routes are the authored nesting
+            // under the undeclared default-package root.
+            (
+                "package a { package b { class Util } }\n",
+                vec!["<undeclared>", "a", "a.b"],
+            ),
+        ] {
+            assert_eq!(package_routes(source), routes, "{source:?}");
+        }
     }
 
     fn parse(source: &str) -> ParsedFile {

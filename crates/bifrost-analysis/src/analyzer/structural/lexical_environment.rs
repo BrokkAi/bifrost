@@ -984,6 +984,7 @@ fn binding_rows(
             }
         };
     let mut barriers = Vec::new();
+    let mut selector = spec.binding_scope_selector(source);
     let mut pending = vec![root];
     pending.extend(forest.trees().iter().map(|tree| tree.root()));
     while let Some(syntax) = pending.pop() {
@@ -1036,7 +1037,7 @@ fn binding_rows(
                         BindingScopeSelection::Continue
                     }
                 } else {
-                    spec.binding_scope_selection(binder, candidate)
+                    selector.select(binder, candidate)
                 };
                 match selection {
                     BindingScopeSelection::Use => break Some(candidate_index),

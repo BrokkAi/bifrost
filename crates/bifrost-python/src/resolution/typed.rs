@@ -35,6 +35,7 @@ struct Typed<'a, 'source, 'collector, 'tree> {
     annotation_binder_sites: HashSet<ResolutionSiteId>,
     values: HashMap<usize, ResolutionTypeSlotId>,
     type_nodes: HashSet<usize>,
+    future_annotations: bool,
 }
 
 impl Typed<'_, '_, '_, '_> {
@@ -746,9 +747,14 @@ impl Typed<'_, '_, '_, '_> {
         let mut pending = vec![(root, false)];
         let mut slots = HashMap::default();
         while let Some((node, ready)) = pending.pop() {
+            // A call in an evaluated annotation is a runtime value. The
+            // expression producer owns its references in the Value namespace;
+            // as a type it stays unsupported.
+            let value_call = node.kind() == "call"
+                && python_node_is_in_evaluated_annotation_call(node, self.future_annotations);
             if !ready {
                 pending.push((node, true));
-                if node.kind() != "string" && !annotation_binder(node) {
+                if node.kind() != "string" && !annotation_binder(node) && !value_call {
                     // The owner of a qualified type is an ordinary Python
                     // expression. Only its terminal is a type reference.
                     for child in named_children_iter(node)
@@ -766,9 +772,22 @@ impl Typed<'_, '_, '_, '_> {
                 }
                 continue;
             }
+            if value_call {
+                let slot = self.slot(node, ResolutionTypeSlotRole::TargetTypeIdentity);
+                let site = self.p.facts.type_slots[slot.index()].site;
+                self.p
+                    .facts
+                    .add_gap(site, ResolutionGapKind::UnsupportedExpressionType);
+                slots.insert(node.id(), slot);
+                continue;
+            }
             self.type_nodes.insert(node.id());
             let slot = match node.kind() {
-                "string" => self.quoted_annotation(node),
+                // A string argument of a call is a runtime value, never a
+                // deferred annotation, even when the call is not evaluated.
+                "string" if !crate::syntax::python_node_is_in_annotation_call(node) => {
+                    self.quoted_annotation(node)
+                }
                 "identifier" if !node.is_missing() && !self.is_binding_target(node) => {
                     let site = self.reference(
                         node,
@@ -981,6 +1000,9 @@ impl Typed<'_, '_, '_, '_> {
                     mode: PythonNativeAnnotationMode::Quoted,
                 });
         } else {
+            // Keep the inventory incomplete even for excluded positions
+            // such as Literal values and Annotated metadata. The syntax
+            // gate cannot prove the typing name was not shadowed (#2058).
             self.p.facts.add_route_gap(
                 site,
                 ResolutionRouteGap::OmittedReference {
@@ -1249,6 +1271,7 @@ pub(super) fn produce(
         .iter()
         .map(|event| event.target)
         .collect();
+    let future_annotations = super::future_annotations_enabled(nodes, p.source);
     let mut t = Typed {
         p,
         scopes,
@@ -1258,6 +1281,7 @@ pub(super) fn produce(
         annotation_binder_sites: HashSet::default(),
         values: HashMap::default(),
         type_nodes: HashSet::default(),
+        future_annotations,
     };
     for node in nodes.iter().copied() {
         if formal_lists.contains(&node.id()) {
@@ -1364,7 +1388,7 @@ pub(super) fn produce(
         .filter(|node| node.kind() == "yield")
         .map(|node| t.scopes[&node.id()])
         .collect::<HashSet<_>>();
-    let deferred = super::future_annotations_enabled(nodes, t.p.source);
+    let deferred = t.future_annotations;
     for node in nodes
         .iter()
         .copied()
@@ -2027,8 +2051,10 @@ pub(super) fn produce(
         if matches!(node.kind(), "call" | "attribute")
             && !python_call_callee(node)
             && !t.type_nodes.contains(&node.id())
-            && !python_node_is_in_annotation(node)
-            && find_ancestor(node, |ancestor| ancestor.kind() == "type_parameter").is_none()
+            && (python_node_is_in_evaluated_annotation_call(node, t.future_annotations)
+                || (!python_node_is_in_annotation(node)
+                    && find_ancestor(node, |ancestor| ancestor.kind() == "type_parameter")
+                        .is_none()))
         {
             t.expression(node);
         }
@@ -2495,7 +2521,7 @@ pub(super) fn produce(
     // Run after assignment annotations so every owned string is already marked.
     for node in nodes.iter().copied() {
         if node.kind() == "string"
-            && python_node_is_in_annotation(node)
+            && crate::syntax::python_node_is_in_annotation_outside_call(node)
             && !t.type_nodes.contains(&node.id())
         {
             t.quoted_annotation(node);
@@ -2771,6 +2797,22 @@ pub(super) fn produce(
             (site.start_byte, site.end_byte)
         })
         .collect::<HashSet<_>>();
+    // Type production does not enter a call in an evaluated annotation, so it
+    // cannot mark a binder in that call's arguments. Its enumeration stays
+    // incomplete as for any other annotation binder.
+    for node in nodes.iter().copied().filter(|node| {
+        annotation_binder(*node)
+            && python_node_is_in_evaluated_annotation_call(*node, t.future_annotations)
+    }) {
+        let site = t.p.site(
+            node,
+            t.scopes[&node.id()],
+            ResolutionSiteKind::UnsupportedExpression,
+        );
+        t.annotation_binder_sites.insert(site);
+        t.p.facts
+            .add_reference_enumeration_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+    }
     let argument_containers = nodes
         .iter()
         .filter(|node| node.kind() == "type_parameter" && t.type_nodes.contains(&node.id()))

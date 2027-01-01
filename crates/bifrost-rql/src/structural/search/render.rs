@@ -2396,7 +2396,12 @@ pub(super) fn render_cross_domain(
         CrossDomainValue::ConfigurationCodeAbsent { configuration, key } => {
             (None, Some(configuration), Some(key), None)
         }
-        CrossDomainValue::CodeWitness(code) => (Some(*code), None, None, None),
+        CrossDomainValue::CodeWitness(code) => {
+            if matches!(*code, PipelineValue::DependencyEvidence(_)) {
+                dependency_id = code_id.clone();
+            }
+            (Some(*code), None, None, None)
+        }
         CrossDomainValue::ConfigurationWitness(configuration) => {
             (None, Some(configuration), None, None)
         }

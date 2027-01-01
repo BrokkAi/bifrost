@@ -26,3 +26,8 @@
 22007-cpp-declarator-allocation-identity
 22018-cpp-reference-alias-gap
 22699-cpp-static-memory-gap
+# #22700: static members of class templates get one location per access
+22700-cpp-template-static-identity
+23727-cpp-local-enumerators
+22160-cpp-member-pointer-reference-gap
+23733-cpp-enum-macro-declarator-shadow

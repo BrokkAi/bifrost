@@ -7841,12 +7841,10 @@ fn rust_placement_unready_result(
                 "resolution is still being prepared",
             ),
         ),
-        Ok(ResolutionEnsureOutcome::NotPrepared { .. }) => semantic_ir_unready_result(
+        Ok(ResolutionEnsureOutcome::NotPrepared { cause, .. }) => semantic_ir_unready_result(
             session_subset(analyzer),
             CodeQueryDiagnosticCode::SemanticProviderFailed,
-            brokk_bifrost_core::bounded_output::BoundedProse::fixed(
-                "resolution is not prepared for this snapshot",
-            ),
+            brokk_bifrost_core::bounded_prose!("{}", cause.snapshot_message()),
         ),
         Ok(ResolutionEnsureOutcome::Ready(_)) => unreachable!("ready retries before refusal"),
         Err(error) => semantic_ir_unready_result(
@@ -9801,6 +9799,7 @@ fn execute_query_rows_with_exact_root_finalizer<F: QueryRowsFinalizer>(
                 );
             }
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                cause,
                 ..
             }) => {
                 return finish_unexecuted_query(
@@ -9808,9 +9807,7 @@ fn execute_query_rows_with_exact_root_finalizer<F: QueryRowsFinalizer>(
                     semantic_ir_unready_result(
                         session_subset(analyzer),
                         CodeQueryDiagnosticCode::SemanticProviderFailed,
-                        brokk_bifrost_core::bounded_output::BoundedProse::fixed(
-                            "resolution is not prepared for this snapshot",
-                        ),
+                        brokk_bifrost_core::bounded_prose!("{}", cause.snapshot_message()),
                     ),
                     query,
                     &scope,

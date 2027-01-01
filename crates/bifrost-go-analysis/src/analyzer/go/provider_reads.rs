@@ -28,9 +28,8 @@ use super::workspace_facts::{
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::store::go_package_context::go_provider_root;
 use brokk_bifrost_core::contained_read::{self, ContainedRoot, NonRegularFile};
-use brokk_bifrost_core::path_normalization::NormalizePath;
 use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_local_paths};
-use brokk_bifrost_go::package_discovery::GoLocalPathDirective;
+use brokk_bifrost_go::package_discovery::{GoLocalPathDirective, go_manifest_target};
 use brokk_bifrost_resolution::store_rust_go_types::GoSelectedProviderPackage;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
@@ -374,11 +373,17 @@ impl ProviderAccess {
                 continue;
             };
             for base in &bases {
+                let target = go_manifest_target(base, &source.value).ok_or_else(|| {
+                    unavailable(format!(
+                        "{manifest_path:?} replaces with {:?}, which this host cannot spell as a directory",
+                        source.value
+                    ))
+                })?;
                 self.check_local_path_directive(&GoLocalPathDirective {
                     directive: "replace",
                     file: manifest.clone(),
                     written: source.value.clone(),
-                    target: base.join(&source.value).normalize(),
+                    target,
                 })?;
             }
         }
@@ -479,13 +484,19 @@ pub(super) fn check_local_path_directive_in_project(
         else {
             continue;
         };
+        let target = go_manifest_target(&directive.target, &source.value).ok_or_else(|| {
+            unavailable(format!(
+                "{manifest_path:?} replaces with {:?}, which this host cannot spell as a directory",
+                source.value
+            ))
+        })?;
         check_local_path_directive_in_project(
             project,
             &GoLocalPathDirective {
                 directive: "replace",
                 file: manifest.clone(),
                 written: source.value.clone(),
-                target: directive.target.join(&source.value).normalize(),
+                target,
             },
         )?;
     }
@@ -920,6 +931,7 @@ pub(super) fn provider_roots_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brokk_bifrost_core::path_normalization::NormalizePath;
     use brokk_bifrost_test_macros::hardwon;
 
     /// A host with a GOROOT and a GOMODCACHE, a checkout, and a directory
@@ -1220,10 +1232,7 @@ mod tests {
             directive: "replace",
             file: PathBuf::from("app/go.mod"),
             written: written.into(),
-            target: {
-                use brokk_bifrost_core::path_normalization::NormalizePath;
-                base.join(written).normalize()
-            },
+            target: go_manifest_target(base, written).unwrap(),
         };
         let app = layout.checkout.join("app");
         // checkout/app -> ../submod stays in the checkout; so does a target

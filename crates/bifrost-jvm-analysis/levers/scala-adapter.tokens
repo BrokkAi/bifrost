@@ -34,3 +34,9 @@
 21743-scala-operand-obligation-verifier
 22205-scala-stable-identifier-patterns
 21738-scala-string-interpolation
+21603-jvm-bodiless-declaration-only
+# #23546: comments no longer hide or shift Scala type arguments, arities and enumerator sources.
+23546-scala-comment-extras
+# #23465: Scala scalar classification and literal identity ignore same-file shadows of Int/Long/Short/Byte/Boolean (and literal type names); lowered guards and return gaps change for unchanged source.
+23465-scala-scalar-shadow
+23632-scala-scalar-member-scope

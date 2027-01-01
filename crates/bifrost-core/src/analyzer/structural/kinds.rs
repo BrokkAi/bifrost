@@ -607,6 +607,23 @@ pub const COVERAGE_ROLES: &[Role] = &[Role::Parameters, Role::Members, Role::Ele
 pub const MAP_TARGET_ROLES: &[Role] = &[Role::Kwarg];
 
 impl Role {
+    const SELECTION_CALL_ROLES: [(Self, Self); 2] =
+        [(Self::Field, Self::Callee), (Self::Object, Self::Receiver)];
+
+    /// The call role a selection target fills when resolution admits the call.
+    pub fn selection_call_role(self) -> Option<Self> {
+        Self::SELECTION_CALL_ROLES
+            .into_iter()
+            .find_map(|(selection, call)| (self == selection).then_some(call))
+    }
+
+    /// The selection target required to support this role on a call.
+    pub fn selection_backing_role(self) -> Option<Self> {
+        Self::SELECTION_CALL_ROLES
+            .into_iter()
+            .find_map(|(selection, call)| (self == call).then_some(selection))
+    }
+
     pub fn single_target_roles() -> &'static [Role] {
         SINGLE_TARGET_ROLES
     }

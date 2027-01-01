@@ -1,3 +1,4 @@
+use super::i_analyzer::{current_query_cancellation, query_stop_observed};
 use crate::analyzer::common::language_for_file;
 use crate::analyzer::tree_walk::push_children_reversed;
 use crate::analyzer::{
@@ -347,9 +348,16 @@ where
     let candidate_index = CloneCandidateIndex::new(&all_candidates);
 
     let mut findings = Vec::new();
+    let cancellation = current_query_cancellation();
     for left in requested_candidates {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         let peer_indices = candidate_index.peer_indices(left, &all_candidates, weights);
         for peer_index in peer_indices {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             let right = &all_candidates[peer_index];
             if left.data.unit == right.data.unit {
                 continue;
@@ -413,7 +421,11 @@ struct CloneCandidateIndex {
 impl CloneCandidateIndex {
     fn new(all_candidates: &[CloneCandidateProfile]) -> Self {
         let mut candidates_by_shingle: HashMap<u64, Vec<usize>> = HashMap::new();
+        let cancellation = current_query_cancellation();
         for (candidate_index, candidate) in all_candidates.iter().enumerate() {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             for shingle in candidate.shingles.values() {
                 candidates_by_shingle
                     .entry(*shingle)
@@ -432,43 +444,84 @@ impl CloneCandidateIndex {
         all_candidates: &[CloneCandidateProfile],
         weights: CloneSmellWeights,
     ) -> Vec<usize> {
+        // Poll while enumerating, so a stop does not wait for every posting list.
+        let cancellation = current_query_cancellation();
+        let cancellation = cancellation.as_ref();
         let min_shared_shingles = weights.min_shared_shingles.max(0) as usize;
+        let mut peers = Vec::new();
+        let reachable = |index: usize| {
+            can_reach_clone_similarity(
+                left.shingle_count,
+                all_candidates[index].shingle_count,
+                weights,
+            )
+        };
         if min_shared_shingles == 0 {
-            return (0..all_candidates.len())
-                .filter(|index| {
-                    can_reach_clone_similarity(
-                        left.shingle_count,
-                        all_candidates[*index].shingle_count,
-                        weights,
-                    )
-                })
-                .collect();
+            for index in 0..all_candidates.len() {
+                if Self::stopped_at_checkpoint(cancellation, index) {
+                    return Vec::new();
+                }
+                if reachable(index) {
+                    peers.push(index);
+                }
+            }
+            return peers;
         }
-
         let mut shared_shingle_counts = HashMap::new();
+        let mut visited = 0;
         for shingle in left.shingles.values() {
+            if query_stop_observed(cancellation) {
+                return Vec::new();
+            }
             let Some(candidate_indices) = self.candidates_by_shingle.get(shingle) else {
                 continue;
             };
-            for candidate_index in candidate_indices {
-                *shared_shingle_counts
-                    .entry(*candidate_index)
-                    .or_insert(0usize) += 1;
+            if Self::count_postings(
+                candidate_indices.iter().copied(),
+                &mut shared_shingle_counts,
+                &mut visited,
+                cancellation,
+            )
+            .is_break()
+            {
+                return Vec::new();
             }
         }
+        for (index, (candidate_index, shared_shingles)) in
+            shared_shingle_counts.into_iter().enumerate()
+        {
+            if Self::stopped_at_checkpoint(cancellation, index) {
+                return Vec::new();
+            }
+            if shared_shingles >= min_shared_shingles && reachable(candidate_index) {
+                peers.push(candidate_index);
+            }
+        }
+        peers
+    }
 
-        shared_shingle_counts
-            .into_iter()
-            .filter_map(|(candidate_index, shared_shingles)| {
-                (shared_shingles >= min_shared_shingles
-                    && can_reach_clone_similarity(
-                        left.shingle_count,
-                        all_candidates[candidate_index].shingle_count,
-                        weights,
-                    ))
-                .then_some(candidate_index)
-            })
-            .collect()
+    fn stopped_at_checkpoint(
+        token: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        index: usize,
+    ) -> bool {
+        brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint(token, index)
+            && query_stop_observed(token)
+    }
+
+    fn count_postings(
+        candidate_indices: impl Iterator<Item = usize>,
+        counts: &mut HashMap<usize, usize>,
+        visited: &mut usize,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> std::ops::ControlFlow<()> {
+        for candidate_index in candidate_indices {
+            if Self::stopped_at_checkpoint(cancellation, *visited) {
+                return std::ops::ControlFlow::Break(());
+            }
+            *visited += 1;
+            *counts.entry(candidate_index).or_default() += 1;
+        }
+        std::ops::ControlFlow::Continue(())
     }
 }
 
@@ -518,8 +571,10 @@ where
     // declares, and the scope's file-state snapshot serves those repeats
     // from memory instead of the store.
     let _query_scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+    let cancellation = current_query_cancellation();
     let all_candidates = corpus_units
         .iter()
+        .take_while(|_| !query_stop_observed(cancellation.as_ref()))
         .filter_map(build_candidate)
         .map(|candidate| CloneCandidateProfile::create(candidate, weights))
         .collect();
@@ -1032,5 +1087,54 @@ mod tests {
             min_shared_shingles,
             ast_similarity_percent,
         }
+    }
+
+    #[test]
+    fn stop_inside_one_posting_list() {
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let postings = (0..1024).inspect(|&index| {
+            if index == 12 {
+                token.cancel()
+            }
+        });
+        let mut counts = Default::default();
+        let mut visited = 0;
+        assert!(
+            super::CloneCandidateIndex::count_postings(
+                postings,
+                &mut counts,
+                &mut visited,
+                Some(&token)
+            )
+            .is_break()
+        );
+        assert_eq!(visited, 256);
+        assert_eq!(counts.len(), visited);
+    }
+
+    #[test]
+    fn ambient_stop_comparison() {
+        let fixture = crate::test_support::AnalyzerFixture::new(&[]);
+        let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_cancellation(
+            fixture.analyzer.analyzer(),
+            &token,
+        );
+        let weights = weights(1, 70, 1, 3, 70);
+        let candidates = ["a.cpp", "b.cpp", "c.cpp"]
+            .map(|path| candidate(path, "func", &["A", "B", "C", "D"], weights));
+        let files = candidates.each_ref().map(|c| c.data.unit.source().clone());
+        let calls = std::cell::Cell::new(0);
+        super::detect_structural_clone_smells(
+            &files,
+            candidates.into(),
+            weights,
+            |_, _, score, _| {
+                calls.set(calls.get() + 1);
+                token.cancel();
+                score
+            },
+        );
+        assert_eq!(calls.get(), 1);
     }
 }

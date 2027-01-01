@@ -109,6 +109,7 @@ impl GraphUsageAnalyzer for RustNativeUsageStrategy {
         analyzer: &dyn IAnalyzer,
         overloads: &[CodeUnit],
         _candidate_files: &HashSet<ProjectFile>,
+        _include_tests: bool,
         cancellation: &CancellationToken,
     ) -> Option<Box<dyn PreparedUsageQuery>> {
         let rust = resolve_analyzer::<RustAnalyzer>(analyzer)?;
@@ -1104,6 +1105,7 @@ mod tests {
                 &rust,
                 &targets,
                 &HashSet::default(),
+                true,
                 &CancellationToken::new(),
             )
             .expect("native Rust candidate inventory");
@@ -1313,6 +1315,7 @@ mod tests {
                 &rust,
                 std::slice::from_ref(&target),
                 &HashSet::default(),
+                true,
                 &CancellationToken::new(),
             )
             .expect("native Rust candidate inventory");
@@ -1439,6 +1442,7 @@ mod tests {
                 &rust,
                 std::slice::from_ref(&target),
                 &HashSet::default(),
+                true,
                 &CancellationToken::new(),
             )
             .expect("native Rust candidate inventory");

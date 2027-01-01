@@ -1117,6 +1117,7 @@ fn listing_omissions_that_can_hide_a_source_make_the_inventory_unknown() {
         WorkspaceFileOmissionReason::Symlink,
         WorkspaceFileOmissionReason::NotSupplied,
         WorkspaceFileOmissionReason::NonRegular,
+        WorkspaceFileOmissionReason::SymlinkToNonRegular,
         WorkspaceFileOmissionReason::NonUtf8Name,
     ] {
         let (_temp, analyzer) = rebuilt("pkg/notes.txt", reason);
@@ -1143,6 +1144,7 @@ fn listing_omissions_that_can_hide_a_source_make_the_inventory_unknown() {
         WorkspaceFileOmissionReason::Symlink,
         WorkspaceFileOmissionReason::NotSupplied,
         WorkspaceFileOmissionReason::NonRegular,
+        WorkspaceFileOmissionReason::SymlinkToNonRegular,
     ] {
         let (_temp, analyzer) = rebuilt("pkg/Hidden.java", reason);
         assert!(

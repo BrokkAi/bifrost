@@ -53,12 +53,121 @@ pub trait ResolutionBackfillProvider: Send + Sync {
     ) -> Result<Option<PreparedResolutionRows>, StoreError>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Define the stable diagnostic labels and the test inventory together.
+macro_rules! resolution_sites {
+    ($($site:ident => $label:literal,)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ResolutionNotPreparedSite { $($site,)+ }
+
+        impl ResolutionNotPreparedSite {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$site,)+];
+
+            pub const fn label(self) -> &'static str {
+                match self { $(Self::$site => $label,)+ }
+            }
+        }
+    };
+}
+
+resolution_sites! {
+    ToolProviderMissing => "tool_provider_missing",
+    PlanInvalidated => "plan_invalidated",
+    PlanChangedAfterEnsure => "plan_changed_after_ensure",
+    DeferredCompletionRefused => "deferred_completion_refused",
+    ProviderFailed => "provider_failed",
+    UnsupportedFiles => "unsupported_files",
+    UnresolvedPlanKeys => "unresolved_plan_keys",
+    MissingRows => "missing_rows",
+    ContextUnready => "context_unready",
+    SnapshotMissing => "snapshot_missing",
+    CandidateFenceMissing => "candidate_fence_missing",
+    CandidateIrreversible => "candidate_irreversible",
+    ReportMissing => "report_missing",
+    ReportNonterminal => "report_nonterminal",
+    WriteEpochMissing => "write_epoch_missing",
+    QuiescentProofMissing => "quiescent_proof_missing",
+    CandidatePublicationUnconfirmed => "candidate_publication_unconfirmed",
+    ReadinessDerivationMissing => "readiness_derivation_missing",
+    SummaryVerificationFailed => "summary_verification_failed",
+    CandidateBuildActive => "candidate_build_active",
+    ReconcileErrorSuperseded => "reconcile_error_superseded",
+    ReconcileSuccessSuperseded => "reconcile_success_superseded",
+}
+
+/// Equality and hashing compare the classification only: `detail` is the
+/// producer's error text for human-facing messages and may name temporary
+/// paths, so it never distinguishes two causes.
+#[derive(Clone, Debug)]
+pub struct ResolutionNotPreparedCause {
+    pub language: Option<Language>,
+    pub site: ResolutionNotPreparedSite,
+    /// The producer's own error text, when its refusal has one to name.
+    pub detail: Option<Arc<str>>,
+}
+
+impl PartialEq for ResolutionNotPreparedCause {
+    fn eq(&self, other: &Self) -> bool {
+        (self.language, self.site) == (other.language, other.site)
+    }
+}
+
+impl Eq for ResolutionNotPreparedCause {}
+
+impl std::hash::Hash for ResolutionNotPreparedCause {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.language, self.site).hash(state);
+    }
+}
+
+impl std::fmt::Display for ResolutionNotPreparedCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(language) = self.language {
+            write!(f, "{}/", language.config_label())?;
+        }
+        f.write_str(self.site.label())?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ResolutionNotPreparedCause {
+    fn new(language: Language, site: ResolutionNotPreparedSite) -> Self {
+        Self {
+            language: Some(language),
+            site,
+            detail: None,
+        }
+    }
+
+    pub fn snapshot_message(&self) -> String {
+        format!(
+            "resolution is not prepared for this snapshot{}",
+            self.message_suffix()
+        )
+    }
+
+    pub fn files_message(&self, missing_count: usize) -> String {
+        format!(
+            "resolution is not prepared for {missing_count} file(s){}",
+            self.message_suffix()
+        )
+    }
+
+    pub fn message_suffix(&self) -> String {
+        format!(" (cause: {self})")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolutionContextEnsureOutcome {
     Ready,
     Cancelled,
-    NotPrepared,
-    Failed,
+    NotPrepared(ResolutionNotPreparedSite),
+    /// The provider failed; the text names its error.
+    Failed(String),
 }
 
 thread_local! { static ENSURING_RESOLUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -458,22 +567,38 @@ enum ResolutionView<'a> {
     Standalone {
         language: Language,
         provider: Arc<dyn ResolutionBackfillProvider>,
+        #[cfg(test)]
+        runtime_cache:
+            Option<Arc<crate::analyzer::semantic_model::runtime::SemanticModelRuntimeCache>>,
     },
 }
 
 // Only a newly spawned flight can outlive the caller's workspace.
 enum OwnedResolutionView {
     Workspace(WorkspaceAnalyzer),
-    Standalone(Language, Arc<dyn ResolutionBackfillProvider>),
+    Standalone {
+        language: Language,
+        provider: Arc<dyn ResolutionBackfillProvider>,
+        #[cfg(test)]
+        runtime_cache:
+            Option<Arc<crate::analyzer::semantic_model::runtime::SemanticModelRuntimeCache>>,
+    },
 }
 
 impl OwnedResolutionView {
     fn as_view(&self) -> ResolutionView<'_> {
         match self {
             Self::Workspace(workspace) => ResolutionView::Workspace(workspace),
-            Self::Standalone(language, provider) => ResolutionView::Standalone {
+            Self::Standalone {
+                language,
+                provider,
+                #[cfg(test)]
+                runtime_cache,
+            } => ResolutionView::Standalone {
                 language: *language,
                 provider: Arc::clone(provider),
+                #[cfg(test)]
+                runtime_cache: runtime_cache.clone(),
             },
         }
     }
@@ -483,9 +608,17 @@ impl ResolutionView<'_> {
     fn for_worker(&self) -> OwnedResolutionView {
         match self {
             Self::Workspace(workspace) => OwnedResolutionView::Workspace((*workspace).clone()),
-            Self::Standalone { language, provider } => {
-                OwnedResolutionView::Standalone(*language, Arc::clone(provider))
-            }
+            Self::Standalone {
+                language,
+                provider,
+                #[cfg(test)]
+                runtime_cache,
+            } => OwnedResolutionView::Standalone {
+                language: *language,
+                provider: Arc::clone(provider),
+                #[cfg(test)]
+                runtime_cache: runtime_cache.clone(),
+            },
         }
     }
 
@@ -505,6 +638,7 @@ impl ResolutionView<'_> {
             Self::Standalone {
                 language: selected,
                 provider,
+                ..
             } if *selected == language => Some(provider.as_ref()),
             Self::Standalone { .. } => None,
         }
@@ -516,6 +650,9 @@ impl ResolutionView<'_> {
             Self::Workspace(workspace) => {
                 Some(workspace.analyzer().snapshot_caches()?.semantic_models())
             }
+            #[cfg(test)]
+            Self::Standalone { runtime_cache, .. } => runtime_cache.as_deref(),
+            #[cfg(not(test))]
             Self::Standalone { .. } => None,
         }
     }
@@ -575,6 +712,7 @@ impl ResolutionView<'_> {
             Self::Standalone {
                 language: selected,
                 provider,
+                ..
             } if *selected == language => Some(provider.selected_snapshots()),
             Self::Standalone { .. } => None,
         }
@@ -747,8 +885,16 @@ pub struct ResolutionEnsureReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionEnsureOutcome {
     Ready(ResolutionEnsureReport),
-    StillPreparing { completed: usize, total: usize },
-    NotPrepared { missing_count: usize },
+    StillPreparing {
+        completed: usize,
+        total: usize,
+    },
+    /// missing_count sums deficits across languages. The first contributing cause
+    /// in Language order wins, with plan deficits before flights within a language.
+    NotPrepared {
+        cause: ResolutionNotPreparedCause,
+        missing_count: usize,
+    },
     Cancelled,
 }
 
@@ -952,14 +1098,14 @@ fn run_language(
     #[cfg(any(test, feature = "test-support"))]
     test_gate::run_before_witness(store);
     let witnesses: HashMap<_, _> = store.source_publications(&keys)?.into_iter().collect();
-    let mut work = std::collections::VecDeque::new();
+    let mut work = Vec::new();
     let mut report = ResolutionEnsureReport::default();
     for key in keys {
         match (plan.files.get(&key), witnesses.get(&key)) {
             (Some((files, source_bytes)), Some(witness))
                 if plan.generations.get(&key.lang).copied() == Some(witness.generation()) =>
             {
-                work.push_back((
+                work.push((
                     key,
                     files.clone(),
                     witness.clone(),
@@ -986,6 +1132,10 @@ fn run_language(
     #[cfg(any(test, feature = "test-support"))]
     test_gate::run(store);
     let limits = PersistBatchTargets::PRODUCTION;
+    // Most resolution tables are keyed by blob id first. Lowering in blob-id
+    // order makes each commit append to them. In any other order a commit
+    // inserts at unrelated places and later commits rewrite the same pages.
+    work.sort_unstable_by_key(|(_, _, witness, _)| witness.blob_id());
     let items = work
         .into_iter()
         .map(|(key, files, witness, bytes)| ((key, files, witness), bytes))
@@ -1048,11 +1198,8 @@ fn run_language(
             })
         },
         |mut publish, cancel| {
-            publish.sort_unstable_by(|(a, _), (b, _)| {
-                let a = a.key();
-                let b = b.key();
-                (&a.lang, a.oid, a.variant).cmp(&(&b.lang, b.oid, b.variant))
-            });
+            // Workers finish out of order; restore blob-id order within the batch.
+            publish.sort_unstable_by_key(|(witness, _)| witness.blob_id());
             #[cfg(any(test, feature = "test-support"))]
             test_gate::run_publish(store, publish.len());
             let publication_guard = PublicationGuard::new(store);
@@ -1100,7 +1247,7 @@ fn run_language(
     if cancel.is_cancelled() {
         return Ok(ResolutionEnsureOutcome::Cancelled);
     }
-    let python_plan_current = || {
+    let plan_current = || {
         let Some(snapshot) = &plan.python_snapshot else {
             return true;
         };
@@ -1116,11 +1263,19 @@ fn run_language(
             .and_then(|cache| cache.pending_python_runtime_token(snapshot))
             == plan.python_token
     };
-    if !python_plan_current() || view.python_runtime_retired(language) {
-        return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 });
+    if !plan_current() || view.python_runtime_retired(language) {
+        return Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause: ResolutionNotPreparedCause::new(
+                language,
+                ResolutionNotPreparedSite::PlanInvalidated,
+            ),
+            missing_count: 1,
+        });
     }
     let mut remaining = missing(store, language, plan)?.len();
     let mut ready = remaining == 0 && view.context_ready(store, language, plan.epoch, &cancel)?;
+    // A post-ensure refusal whose cause the row and context counts cannot show.
+    let mut refusal = None;
     if plan.unresolved == 0 && remaining == 0 {
         let provider = view.provider(language).expect("flight has a provider");
         if cancel.is_cancelled() {
@@ -1129,19 +1284,39 @@ fn run_language(
         if !ready {
             let _guard = EnsureGuard::enter();
             let outcome = provider.ensure_resolution_context(store, &cancel)?;
-            if !python_plan_current() {
-                return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 });
+            if !plan_current() {
+                return Ok(ResolutionEnsureOutcome::NotPrepared {
+                    cause: ResolutionNotPreparedCause::new(
+                        language,
+                        ResolutionNotPreparedSite::PlanChangedAfterEnsure,
+                    ),
+                    missing_count: 1,
+                });
             }
             match outcome {
                 ResolutionContextEnsureOutcome::Ready => {
                     remaining = missing(store, language, plan)?.len();
+                    // Never probe a runtime already seen retired, and remember
+                    // that observation: recovery can clear it before the refusal.
+                    let retired_before = remaining == 0 && view.python_runtime_retired(language);
                     let provider_ready = remaining == 0
-                        && !view.python_runtime_retired(language)
+                        && !retired_before
                         && provider.resolution_context_ready(store, plan.epoch, &cancel)?;
                     if cancel.is_cancelled() {
                         return Ok(ResolutionEnsureOutcome::Cancelled);
                     }
-                    ready = provider_ready && python_plan_current();
+                    ready = provider_ready && plan_current();
+                    // Name a refusal the row and context counts cannot show,
+                    // whatever the probe returned. A failed final comparison
+                    // stays a plan change even if a re-read would pass.
+                    let plan_changed = provider_ready && !ready;
+                    if !ready && remaining == 0 {
+                        if retired_before || view.python_runtime_retired(language) {
+                            refusal = Some(ResolutionNotPreparedSite::PlanInvalidated);
+                        } else if plan_changed || !plan_current() {
+                            refusal = Some(ResolutionNotPreparedSite::PlanChangedAfterEnsure);
+                        }
+                    }
                     if ready
                         && let (Some(cache), Some(snapshot), Some(token)) = (
                             view.python_runtime_cache(),
@@ -1150,10 +1325,16 @@ fn run_language(
                         )
                         && !cache.complete_deferred_python_runtime(snapshot, token)
                     {
-                        return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 });
+                        return Ok(ResolutionEnsureOutcome::NotPrepared {
+                            cause: ResolutionNotPreparedCause::new(
+                                language,
+                                ResolutionNotPreparedSite::DeferredCompletionRefused,
+                            ),
+                            missing_count: 1,
+                        });
                     }
                 }
-                ResolutionContextEnsureOutcome::Failed => {
+                ResolutionContextEnsureOutcome::Failed(detail) => {
                     if let (Some(cache), Some(snapshot), Some(token)) = (
                         view.python_runtime_cache(),
                         plan.python_snapshot.as_ref(),
@@ -1161,13 +1342,25 @@ fn run_language(
                     ) {
                         cache.retire_deferred_python_runtime(snapshot, token);
                     }
-                    return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 });
+                    return Ok(ResolutionEnsureOutcome::NotPrepared {
+                        cause: ResolutionNotPreparedCause {
+                            detail: Some(detail.into()),
+                            ..ResolutionNotPreparedCause::new(
+                                language,
+                                ResolutionNotPreparedSite::ProviderFailed,
+                            )
+                        },
+                        missing_count: 1,
+                    });
                 }
                 ResolutionContextEnsureOutcome::Cancelled => {
                     return Ok(ResolutionEnsureOutcome::Cancelled);
                 }
-                ResolutionContextEnsureOutcome::NotPrepared => {
-                    return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count: 1 });
+                ResolutionContextEnsureOutcome::NotPrepared(site) => {
+                    return Ok(ResolutionEnsureOutcome::NotPrepared {
+                        cause: ResolutionNotPreparedCause::new(language, site),
+                        missing_count: 1,
+                    });
                 }
             }
         }
@@ -1179,8 +1372,22 @@ fn run_language(
         Ok(ResolutionEnsureOutcome::Ready(report))
     } else {
         Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause: ResolutionNotPreparedCause::new(
+                language,
+                refusal.unwrap_or_else(|| deficit_site(plan.unresolved, remaining)),
+            ),
             missing_count: remaining.max(1),
         })
+    }
+}
+
+fn deficit_site(unresolved: usize, missing_rows: usize) -> ResolutionNotPreparedSite {
+    if unresolved > 0 {
+        ResolutionNotPreparedSite::UnresolvedPlanKeys
+    } else if missing_rows > 0 {
+        ResolutionNotPreparedSite::MissingRows
+    } else {
+        ResolutionNotPreparedSite::ContextUnready
     }
 }
 
@@ -1283,6 +1490,7 @@ fn verify_resolution_view(
             .map(|&language| capture_warm_probe(view, store, language))
             .collect::<Vec<_>>();
         let mut missing_count = 0usize;
+        let mut first = None;
         let mut certified = 0usize;
         let mut preparing = (0usize, 0usize);
         let mut still_preparing = false;
@@ -1295,12 +1503,16 @@ fn verify_resolution_view(
                 if cancel.is_cancelled() {
                     return Ok(ResolutionEnsureOutcome::Cancelled);
                 }
+                let rows = missing(store, language, &plan)?.len();
                 let missing = plan
                     .unresolved
-                    .saturating_add(missing(store, language, &plan)?.len())
+                    .saturating_add(rows)
                     .saturating_add(usize::from(!ready));
                 missing_count = missing_count.saturating_add(missing);
-                if missing == 0 {
+                if missing > 0 {
+                    let site = deficit_site(plan.unresolved, rows);
+                    first.get_or_insert(ResolutionNotPreparedCause::new(language, site));
+                } else {
                     let key = (
                         view.path(),
                         Arc::as_ptr(store) as *const () as usize,
@@ -1316,8 +1528,14 @@ fn verify_resolution_view(
                 }
                 certified += 1;
             } else {
-                missing_count =
-                    missing_count.saturating_add(unsupported_file_count(view, language));
+                let count = unsupported_file_count(view, language);
+                if count > 0 {
+                    first.get_or_insert(ResolutionNotPreparedCause::new(
+                        language,
+                        ResolutionNotPreparedSite::UnsupportedFiles,
+                    ));
+                }
+                missing_count = missing_count.saturating_add(count);
             }
         }
         if build.is_cancelled() || wait.is_cancelled() {
@@ -1357,7 +1575,10 @@ fn verify_resolution_view(
         };
         if certified == 0 || stable {
             if missing_count > 0 {
-                return Ok(ResolutionEnsureOutcome::NotPrepared { missing_count });
+                return Ok(ResolutionEnsureOutcome::NotPrepared {
+                    missing_count,
+                    cause: first.expect("verification deficit has a cause"),
+                });
             }
             if let Some(stamp) = end_witness
                 .and_then(|witness| witness.quiescent_stamp)
@@ -1423,15 +1644,29 @@ fn ensure_resolution_view(
         return Ok(ResolutionEnsureOutcome::Ready(report));
     }
     let mut flights = Vec::new();
+    let mut first = None;
     let mut unresolved = 0usize;
     for language in sorted {
         if build.is_cancelled() {
             return Ok(ResolutionEnsureOutcome::Cancelled);
         }
         let Some(plan) = language_plan(view, store, language)? else {
-            unresolved = unresolved.saturating_add(unsupported_file_count(view, language));
+            let count = unsupported_file_count(view, language);
+            if count > 0 {
+                first.get_or_insert(ResolutionNotPreparedCause::new(
+                    language,
+                    ResolutionNotPreparedSite::UnsupportedFiles,
+                ));
+            }
+            unresolved = unresolved.saturating_add(count);
             continue;
         };
+        if plan.unresolved > 0 {
+            first.get_or_insert(ResolutionNotPreparedCause::new(
+                language,
+                ResolutionNotPreparedSite::UnresolvedPlanKeys,
+            ));
+        }
         unresolved = unresolved.saturating_add(plan.unresolved);
         let key = (
             view.path(),
@@ -1550,7 +1785,18 @@ fn ensure_resolution_view(
                 report.stale_epoch += extra.stale_epoch;
                 report.statistics_refreshed |= extra.statistics_refreshed;
             }
-            ResolutionEnsureOutcome::NotPrepared { missing_count } => {
+            ResolutionEnsureOutcome::NotPrepared {
+                missing_count,
+                cause,
+            } => {
+                // Plans were counted before waiting. Keep the earliest language,
+                // with plan deficits taking precedence within that language.
+                if first
+                    .as_ref()
+                    .is_none_or(|prior| cause.language < prior.language)
+                {
+                    first = Some(cause);
+                }
                 unresolved = unresolved.saturating_add(missing_count)
             }
             ResolutionEnsureOutcome::StillPreparing { completed, total } => {
@@ -1570,6 +1816,7 @@ fn ensure_resolution_view(
     if unresolved > 0 {
         return Ok(ResolutionEnsureOutcome::NotPrepared {
             missing_count: unresolved,
+            cause: first.expect("resolution deficit has a cause"),
         });
     }
     for _ in 0..16 {
@@ -1639,7 +1886,12 @@ pub fn ensure_standalone_resolution(
 ) -> Result<ResolutionEnsureOutcome, StoreError> {
     let _tier_attribution = crate::analyzer::i_analyzer::install_tier_attribution(&[]);
     let read_only = !provider.can_write();
-    let view = ResolutionView::Standalone { language, provider };
+    let view = ResolutionView::Standalone {
+        language,
+        provider,
+        #[cfg(test)]
+        runtime_cache: None,
+    };
     if read_only {
         verify_resolution_view(&view, &[language], build, wait)
     } else {
@@ -1650,6 +1902,206 @@ pub fn ensure_standalone_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_site_labels_are_unique_snake_case() {
+        let mut labels = std::collections::HashSet::new();
+        for site in ResolutionNotPreparedSite::ALL {
+            let label = site.label();
+            assert!(labels.insert(label), "{label}");
+            assert!(
+                label
+                    .split('_')
+                    .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21227: post-ensure Python runtime retirement or plan change must keep PlanInvalidated or PlanChangedAfterEnsure instead of context_unready"
+    )]
+    fn python_post_ensure_plan_changes_preserve_refusal_site() {
+        use crate::analyzer::semantic_model::runtime::SemanticModelRuntimeCache;
+        use crate::analyzer::store::{
+            WorkspaceId, WorkspaceSnapshotId, python_runtime::PythonRuntimeProviderPublication,
+        };
+        use brokk_bifrost_store_api::python_runtime::PythonRuntimeAcquisitionId;
+        use std::sync::atomic::AtomicBool;
+
+        struct PythonProvider {
+            store: Arc<AnalyzerStore>,
+            publication: PythonRuntimeProviderPublication,
+            cache: Arc<SemanticModelRuntimeCache>,
+            mode: Mode,
+            ensured: AtomicBool,
+            rechecked: AtomicBool,
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mode {
+            RetireDuringEnsure,
+            RetireDuringProbe,
+            ArmDuringProbe,
+            ArmDuringFailingProbe,
+        }
+        impl PythonProvider {
+            fn arm_and_retire(&self) {
+                self.cache
+                    .arm_deferred_python_runtime(self.publication.clone());
+                let snapshot = &self.publication.snapshot;
+                let token = self.cache.pending_python_runtime_token(snapshot).unwrap();
+                assert!(self.cache.retire_deferred_python_runtime(snapshot, token));
+                assert!(self.cache.pending_runtime_recovery().is_some());
+            }
+        }
+        impl ResolutionBackfillProvider for PythonProvider {
+            fn indexed_files(&self) -> Vec<ProjectFile> {
+                Vec::new()
+            }
+
+            fn selected_blob_key(&self, _file: &ProjectFile) -> SelectedBlobKey {
+                SelectedBlobKey::Unresolved
+            }
+
+            fn selected_snapshots(&self) -> Arc<crate::analyzer::store::WorkspaceSnapshots> {
+                let mut snapshots = crate::analyzer::store::WorkspaceSnapshots::default();
+                snapshots.insert("python".into(), self.publication.snapshot.clone());
+                Arc::new(snapshots)
+            }
+
+            fn store(&self) -> &Arc<AnalyzerStore> {
+                &self.store
+            }
+
+            fn can_write(&self) -> bool {
+                true
+            }
+
+            fn resolution_epoch(&self) -> &'static str {
+                "python-plan-test"
+            }
+
+            fn warm_view_identity(
+                &self,
+            ) -> Option<(Weak<dyn std::any::Any + Send + Sync>, StableDigest)> {
+                None
+            }
+
+            fn possible_projections(&self, _file: &ProjectFile) -> &'static [&'static str] {
+                &[]
+            }
+
+            fn prepare_resolution(
+                &self,
+                _file: &ProjectFile,
+                _key: &BlobKey,
+                _max_source_bytes: usize,
+                _cancellation: &CancellationToken,
+            ) -> Result<Option<PreparedResolutionRows>, StoreError> {
+                Ok(None)
+            }
+
+            fn ensure_resolution_context(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &CancellationToken,
+            ) -> Result<ResolutionContextEnsureOutcome, StoreError> {
+                assert!(!self.ensured.swap(true, Ordering::SeqCst));
+                if self.mode == Mode::RetireDuringEnsure {
+                    self.arm_and_retire();
+                }
+                Ok(ResolutionContextEnsureOutcome::Ready)
+            }
+            fn resolution_context_ready(
+                &self,
+                _: &Arc<AnalyzerStore>,
+                _: &str,
+                _: &CancellationToken,
+            ) -> Result<bool, StoreError> {
+                if !self.ensured.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                self.rechecked.store(true, Ordering::SeqCst);
+                match self.mode {
+                    // A visible retirement must skip this fallible probe, so an
+                    // error here cannot hide the refusal cause.
+                    Mode::RetireDuringEnsure => Err(StoreError::new("probed a retired runtime")),
+                    Mode::RetireDuringProbe => {
+                        self.arm_and_retire();
+                        Ok(false)
+                    }
+                    Mode::ArmDuringProbe | Mode::ArmDuringFailingProbe => {
+                        // Change the plan only after the first post-ensure currency check.
+                        self.cache
+                            .arm_deferred_python_runtime(self.publication.clone());
+                        Ok(self.mode == Mode::ArmDuringProbe)
+                    }
+                }
+            }
+        }
+
+        for (mode, site) in [
+            (
+                Mode::RetireDuringEnsure,
+                ResolutionNotPreparedSite::PlanInvalidated,
+            ),
+            (
+                Mode::RetireDuringProbe,
+                ResolutionNotPreparedSite::PlanInvalidated,
+            ),
+            (
+                Mode::ArmDuringProbe,
+                ResolutionNotPreparedSite::PlanChangedAfterEnsure,
+            ),
+            (
+                Mode::ArmDuringFailingProbe,
+                ResolutionNotPreparedSite::PlanChangedAfterEnsure,
+            ),
+        ] {
+            let provider = Arc::new(PythonProvider {
+                store: Arc::new(
+                    crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap(),
+                ),
+                publication: PythonRuntimeProviderPublication {
+                    snapshot: WorkspaceSnapshotId {
+                        workspace_id: WorkspaceId("a".repeat(64)),
+                        lang: "python".into(),
+                        generation: GenerationId::from_persisted(0),
+                        revision: 1,
+                    },
+                    acquisition_id: PythonRuntimeAcquisitionId::from_raw(1),
+                    evidence_digest: [1; 32],
+                },
+                cache: Arc::new(SemanticModelRuntimeCache::default()),
+                mode,
+                ensured: AtomicBool::new(false),
+                rechecked: AtomicBool::new(false),
+            });
+            let language = Language::Python;
+            let owned = Arc::new(OwnedResolutionView::Standalone {
+                language,
+                provider: provider.clone(),
+                runtime_cache: Some(Arc::clone(&provider.cache)),
+            });
+            let plan = language_plan(&owned.as_view(), &provider.store, language)
+                .unwrap()
+                .unwrap();
+            let flight = crate::analyzer::backfill_flight::new_flight(1);
+            let outcome = run_language(&owned, language, &plan, &flight).unwrap();
+            assert_eq!(
+                outcome,
+                ResolutionEnsureOutcome::NotPrepared {
+                    cause: ResolutionNotPreparedCause::new(language, site),
+                    missing_count: 1
+                }
+            );
+            assert_eq!(
+                provider.rechecked.load(Ordering::SeqCst),
+                mode != Mode::RetireDuringEnsure
+            );
+        }
+    }
 
     #[test]
     fn rust_snapshot_revisions_have_independent_resolution_flights() {
@@ -1756,10 +2208,12 @@ mod tests {
         let old_view = ResolutionView::Standalone {
             language: Language::Rust,
             provider: old.clone(),
+            runtime_cache: None,
         };
         let new_view = ResolutionView::Standalone {
             language: Language::Rust,
             provider: new.clone(),
+            runtime_cache: None,
         };
         let old_plan = language_plan(&old_view, &store, Language::Rust)
             .unwrap()

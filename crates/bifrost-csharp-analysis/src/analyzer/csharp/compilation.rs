@@ -20,8 +20,10 @@ pub(super) use symbols::{
 };
 
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
-use brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause;
 use brokk_bifrost_analysis::analyzer::store::csharp_compilation::SelectedCSharpCompilationsApi;
+use brokk_bifrost_analysis::analyzer::store::{
+    UnavailableConfigurationCause, listing_omission_reason_text,
+};
 use brokk_bifrost_analysis::analyzer::workspace_authority::{AuthorityInputs, memo_attribution};
 
 use super::cache::CSharpMemoCaches;
@@ -104,8 +106,10 @@ fn compilation_membership_completeness(
     if let Some(omission) = omissions
         .iter()
         .filter(|omission| {
-            omission.reason != Reason::NonRegular
-                && is_csharp_project_file(&omission.path)
+            !matches!(
+                omission.reason,
+                Reason::NonRegular | Reason::SymlinkToNonRegular
+            ) && is_csharp_project_file(&omission.path)
                 && !present.contains(&workspace_relative_slash_path(&omission.path))
         })
         .min_by(|left, right| {
@@ -2892,29 +2896,11 @@ fn open_cause_label(cause: CSharpCompilationMembershipOpenCause) -> String {
             "listing_unavailable".to_owned()
         }
         CSharpCompilationMembershipOpenCause::ProjectFileUnknown(reason) => {
-            format!("project_file_unknown_{}", omission_reason_label(reason))
+            format!(
+                "project_file_unknown_{}",
+                listing_omission_reason_text(reason)
+            )
         }
-    }
-}
-
-fn omission_reason_label(
-    reason: brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
-) -> &'static str {
-    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
-    match reason {
-        Reason::Unknown => "unknown",
-        Reason::NotSupplied => "not_supplied",
-        Reason::WalkError => "walk_error",
-        Reason::NonUtf8GitPath => "non_utf8_git_path",
-        Reason::Symlink => "symlink",
-        Reason::SymlinkToDirectory => "symlink_to_directory",
-        Reason::DanglingSymlink => "dangling_symlink",
-        Reason::UnreadableSymlink => "unreadable_symlink",
-        Reason::NonRegular => "non_regular",
-        Reason::NonUtf8Name => "non_utf8_name",
-        Reason::NonUtf8Directory => "non_utf8_directory",
-        Reason::BoundedTree => "bounded_tree",
-        Reason::NotSelected => "not_selected",
     }
 }
 
@@ -6409,10 +6395,11 @@ mod tests {
             ),
             "file_present false is not a read"
         );
-        let non_regular = [project_omission(
-            "Hidden/Hidden.csproj",
+        let non_regular = [
             WorkspaceFileOmissionReason::NonRegular,
-        )];
+            WorkspaceFileOmissionReason::SymlinkToNonRegular,
+        ]
+        .map(|reason| project_omission("Hidden/Hidden.csproj", reason));
         assert_eq!(
             super::compilation_membership_completeness(&non_regular, &[]),
             CSharpCompilationMembershipCompleteness::Complete,
@@ -6485,12 +6472,12 @@ mod tests {
             );
         }
         assert_eq!(
-            omission_reason_label(WorkspaceFileOmissionReason::NotSelected),
+            listing_omission_reason_text(WorkspaceFileOmissionReason::NotSelected),
             "not_selected"
         );
         assert_ne!(
-            omission_reason_label(WorkspaceFileOmissionReason::NotSelected),
-            omission_reason_label(WorkspaceFileOmissionReason::Unknown)
+            listing_omission_reason_text(WorkspaceFileOmissionReason::NotSelected),
+            listing_omission_reason_text(WorkspaceFileOmissionReason::Unknown)
         );
         // An unselected csproj under a selection is not a directory omission
         // by name; the root row keeps membership open on its own.

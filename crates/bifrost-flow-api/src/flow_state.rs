@@ -246,8 +246,8 @@ pub enum FlowStateIncompleteReason {
     GoPanicTerminatorUnproven,
     /// A Go predeclared identifier may denote a package declaration.
     GoPredeclaredBuiltinUnproven,
-    /// The language has no structural facts arena, so no event can carry an
-    /// `ast_id` join.
+    /// The file's structural facts could not be acquired, so no event can
+    /// carry an `ast_id` join. The producer treats this as an execution stop.
     NoStructuralFacts,
     /// The lowering published an explicit gap over a capability this
     /// derivation reads. The gap's own capability decides which axes it

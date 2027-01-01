@@ -259,6 +259,24 @@ pub fn bind_unavailable_configuration_digest<'a>(
     }
     brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
 }
+/// Bind sorted (path, reason) pairs without changing clean captures.
+pub fn bind_listing_omissions(
+    configuration: brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest,
+    rows: &[(String, String)],
+) -> brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest {
+    if rows.is_empty() {
+        return configuration;
+    }
+    debug_assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+        b"bifrost.configuration-listing-omissions.v1",
+    );
+    hash.field("configuration", configuration.as_bytes());
+    for (path, reason) in rows {
+        hash.field(path, reason.as_bytes());
+    }
+    brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
+}
 
 /// Projection-side evidence supplied by the analysis publication producer.
 /// The producer cannot say "known": the store derives that from the blob.

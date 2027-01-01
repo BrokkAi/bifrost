@@ -196,33 +196,48 @@ pub fn reference_hits_from_fuzzy_result(
         FuzzyResult::Success {
             hits_by_overload,
             unproven_by_overload,
-            ..
+            unproven_total_by_overload,
         }
         | FuzzyResult::Incomplete {
             hits_by_overload,
             unproven_by_overload,
+            unproven_total_by_overload,
             ..
-        } => (
-            hits_by_overload
-                .into_iter()
-                .flat_map(|(target, hits)| {
-                    hits.into_iter().map(move |hit| {
-                        reference_hit_for_target(analyzer, hit, target.clone(), UsageProof::Proven)
+        } => {
+            let truncated = unproven_total_by_overload.keys().any(|overload| {
+                FuzzyResult::unproven_sample_truncated(
+                    &unproven_by_overload,
+                    &unproven_total_by_overload,
+                    overload,
+                )
+            });
+            (
+                hits_by_overload
+                    .into_iter()
+                    .flat_map(|(target, hits)| {
+                        hits.into_iter().map(move |hit| {
+                            reference_hit_for_target(
+                                analyzer,
+                                hit,
+                                target.clone(),
+                                UsageProof::Proven,
+                            )
+                        })
                     })
-                })
-                .chain(unproven_by_overload.into_iter().flat_map(|(target, hits)| {
-                    hits.into_iter().map(move |hit| {
-                        reference_hit_for_target(
-                            analyzer,
-                            hit,
-                            target.clone(),
-                            UsageProof::Unproven,
-                        )
-                    })
-                }))
-                .collect(),
-            false,
-        ),
+                    .chain(unproven_by_overload.into_iter().flat_map(|(target, hits)| {
+                        hits.into_iter().map(move |hit| {
+                            reference_hit_for_target(
+                                analyzer,
+                                hit,
+                                target.clone(),
+                                UsageProof::Unproven,
+                            )
+                        })
+                    }))
+                    .collect(),
+                truncated,
+            )
+        }
         FuzzyResult::TooManyCallsites {
             sample_hits, limit, ..
         } => fallback_targets.first().map_or_else(
@@ -398,6 +413,55 @@ struct RoleOwner {
     mode: ArgumentMode,
 }
 
+/// The parent relation of one exact role-target span.
+#[derive(Clone, Copy)]
+enum SpanOwner {
+    /// The only parent edge. A transparent edge continues to its parent.
+    One(RoleOwner),
+    /// Several parent edges, such as a Go `go` statement and the call it
+    /// starts, which both publish the call's arguments. Each edge claims how
+    /// its fact uses the span, so the claims prove an access only when every
+    /// one decides it alike. Any transparent, undecided or differing claim
+    /// leaves it undecided, and the walk never continues past such a span.
+    Several(AccessDisposition),
+}
+
+/// How one parent edge uses its target span.
+fn owner_access_disposition(
+    language: Language,
+    facts: &FileFacts,
+    owner: RoleOwner,
+    operator: Option<&str>,
+) -> AccessDisposition {
+    let kind = facts.node(owner.parent).kind;
+    // A member initializer may mutate an existing value through a nested
+    // initializer. Only an exact RHS fact proves this is an ordinary
+    // assignment rather than that unrepresented shape.
+    if language == Language::CSharp
+        && kind == NormalizedKind::Assignment
+        && owner.role == Role::Left
+        && facts
+            .role_targets(owner.parent, Role::InitializerOf)
+            .next()
+            .is_some()
+        && !facts.role_targets(owner.parent, Role::Right).any(|right| {
+            right
+                .node
+                .is_some_and(|id| facts.node(id).span() == right.span)
+        })
+    {
+        return AccessDisposition::Undecided;
+    }
+    access_disposition(language, kind, owner.role, owner.mode, operator)
+}
+
+fn owner_operator(facts: &FileFacts, parent: u32) -> Option<&str> {
+    facts
+        .role_targets(parent, Role::Operator)
+        .next()
+        .map(|operator| operator.span.text(facts.source()))
+}
+
 /// Reusable per-file index for source-level reference classification.
 ///
 /// Construction reads one immutable structural-facts snapshot and performs one
@@ -411,8 +475,7 @@ pub struct ReferenceSiteClassifier<'analyzer> {
     pub facts: Arc<FileFacts>,
     named_accesses: ContainingSpanIndex<u32>,
     exact_calls: HashMap<(usize, usize), u32>,
-    // None marks an ambiguous exact owner; ambiguity cannot certify a position.
-    role_owners: HashMap<(usize, usize), Option<RoleOwner>>,
+    role_owners: HashMap<(usize, usize), SpanOwner>,
     language: Language,
     // A whole role target is positive evidence that the selected name is bare.
     bare_role_targets: HashSet<(usize, usize)>,
@@ -717,46 +780,24 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
             let mut span = access_span;
             let mut disposition = AccessDisposition::Undecided;
             for _ in 0..self.facts.nodes().len() {
-                let Some(Some(RoleOwner { parent, role, mode })) = self
-                    .role_owners
-                    .get(&(span.start_byte, span.end_byte))
-                    .copied()
-                else {
-                    break;
+                let owner = match self.role_owners.get(&(span.start_byte, span.end_byte)) {
+                    Some(&SpanOwner::One(owner)) => owner,
+                    Some(&SpanOwner::Several(agreed)) => {
+                        disposition = agreed;
+                        break;
+                    }
+                    None => break,
                 };
-                // A member initializer may mutate an existing value through
-                // a nested initializer. Only an exact RHS fact proves this is
-                // an ordinary assignment rather than that unrepresented shape.
-                if self.language == Language::CSharp
-                    && self.facts.node(parent).kind == NormalizedKind::Assignment
-                    && role == Role::Left
-                    && self
-                        .facts
-                        .role_targets(parent, Role::InitializerOf)
-                        .next()
-                        .is_some()
-                    && !self.facts.role_targets(parent, Role::Right).any(|right| {
-                        right
-                            .node
-                            .is_some_and(|id| self.facts.node(id).span() == right.span)
-                    })
-                {
-                    break;
-                }
-                disposition = access_disposition(
+                disposition = owner_access_disposition(
                     self.language,
-                    self.facts.node(parent).kind,
-                    role,
-                    mode,
-                    self.facts
-                        .role_targets(parent, Role::Operator)
-                        .next()
-                        .map(|operator| operator.span.text(self.facts.source())),
+                    &self.facts,
+                    owner,
+                    owner_operator(&self.facts, owner.parent),
                 );
                 if disposition != AccessDisposition::Transparent {
                     break;
                 }
-                let parent_span = self.facts.node(parent).span();
+                let parent_span = self.facts.node(owner.parent).span();
                 if parent_span == span {
                     disposition = AccessDisposition::Undecided;
                     break;
@@ -862,6 +903,7 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
         let mut named_accesses = Vec::new();
         let mut exact_calls = HashMap::default();
         let mut role_owners = HashMap::default();
+        let mut operators = HashMap::default();
         let mut bare_role_targets = HashSet::default();
         let mut decorator_names = HashSet::default();
         let mut implicit_applications = HashSet::default();
@@ -894,14 +936,39 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
                 // label) is not a parent relation; indexing it would make
                 // the real parent edge look ambiguous.
                 if span != node.span() {
-                    role_owners
-                        .entry((span.start_byte, span.end_byte))
-                        .and_modify(|owner: &mut Option<RoleOwner>| *owner = None)
-                        .or_insert(Some(RoleOwner {
-                            parent: id,
-                            role: target.role,
-                            mode: target.mode,
-                        }));
+                    let owner = RoleOwner {
+                        parent: id,
+                        role: target.role,
+                        mode: target.mode,
+                    };
+                    match role_owners.entry((span.start_byte, span.end_byte)) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(SpanOwner::One(owner));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            // Operators are looked up once per parent, so a
+                            // parent republishing many spans stays linear.
+                            let mut vote = |owner: RoleOwner| {
+                                let operator = *operators
+                                    .entry(owner.parent)
+                                    .or_insert_with(|| owner_operator(&facts, owner.parent));
+                                owner_access_disposition(language, &facts, owner, operator)
+                            };
+                            let agreed = match *entry.get() {
+                                SpanOwner::One(first) => vote(first),
+                                SpanOwner::Several(agreed) => agreed,
+                            };
+                            let agreed = if agreed != AccessDisposition::Transparent
+                                && agreed != AccessDisposition::Undecided
+                                && vote(owner) == agreed
+                            {
+                                agreed
+                            } else {
+                                AccessDisposition::Undecided
+                            };
+                            entry.insert(SpanOwner::Several(agreed));
+                        }
+                    }
                 }
                 bare_role_targets.insert((target.span.start_byte, target.span.end_byte));
             }
@@ -1651,7 +1718,7 @@ enum Owner {
 /// needs the declaration lookup, which is also the only case where that
 /// lookup can succeed.
 fn owner_of(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<Owner> {
-    if unit.is_class() {
+    if class_owns_itself(unit) {
         return Some(Owner::Type(unit.clone()));
     }
     if unit.is_module() || unit.is_file_scope() {
@@ -1661,9 +1728,22 @@ fn owner_of(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -> Option<Owner> {
         return Some(Owner::Namespace(namespace));
     }
     match analyzer.parent_of(unit)? {
-        parent if parent.is_class() => Some(Owner::Type(parent)),
+        parent if class_owns_itself(&parent) => Some(Owner::Type(parent)),
+        // A class-shaped value owns no declarations; a unit recorded under
+        // one has no owner the structure establishes.
+        parent if parent.is_class() => None,
         parent => Some(Owner::Namespace(parent.fq().clone())),
     }
+}
+
+/// Whether `unit` is a class-like scope that owns itself, as the language of
+/// its declaration states.
+fn class_owns_itself(unit: &CodeUnit) -> bool {
+    unit.is_class()
+        && crate::analyzer::languages::language_knowledge(
+            crate::analyzer::common::language_for_file(unit.source()),
+        )
+        .is_none_or(|knowledge| knowledge.class_unit_owns_itself(unit))
 }
 
 /// How the declaration enclosing a use site relates to the edge's target.
@@ -3081,6 +3161,73 @@ class Child extends Base {
                 .matches(ReferenceKindSet::from_kinds([ReferenceKind::FieldRead])),
             Truth::False
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23623: reference hits reported truncated=false after the unproven sample hit MAX_UNPROVEN_HITS_PER_SYMBOL"
+    )]
+    fn unproven_sample_cap_reports_truncated_reference_hits() {
+        use std::collections::BTreeSet;
+
+        let temp = tempfile::tempdir().unwrap();
+        let analyzer = super::super::identity_routes::tests::MetadataAnalyzer::new(temp.path());
+        let file = ProjectFile::new(temp.path(), "example.scala");
+        let target = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Function,
+            "p.Foo",
+            "apply",
+        );
+        let unproven = |count: usize| {
+            (0..count)
+                .map(|line| {
+                    let start = line * 16;
+                    UsageHit::new(
+                        file.clone(),
+                        line + 1,
+                        start,
+                        start + 5,
+                        target.clone(),
+                        0.0,
+                        "apply",
+                    )
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let cap = FuzzyResult::MAX_UNPROVEN_HITS_PER_SYMBOL;
+        for (count, expected_truncated) in [(cap, false), (cap + 5, true)] {
+            let success = FuzzyResult::success_with_unproven(
+                target.clone(),
+                BTreeSet::new(),
+                unproven(count),
+            );
+            let FuzzyResult::Success {
+                hits_by_overload,
+                unproven_by_overload,
+                unproven_total_by_overload,
+            } = success.clone()
+            else {
+                unreachable!("success constructor produces Success");
+            };
+            let incomplete = FuzzyResult::Incomplete {
+                hits_by_overload,
+                unproven_by_overload,
+                unproven_total_by_overload,
+                diagnostics: Vec::new(),
+            };
+            for result in [success, incomplete] {
+                let label = format!("{count} unproven hits in {result:?}");
+                let (hits, truncated) = reference_hits_from_fuzzy_result(
+                    &analyzer,
+                    result,
+                    std::slice::from_ref(&target),
+                );
+                assert_eq!(truncated, expected_truncated, "{label}");
+                assert_eq!(hits.len(), cap, "{label}");
+                assert!(hits.iter().all(|hit| hit.proof == UsageProof::Unproven));
+            }
+        }
     }
 
     #[cfg(test)]

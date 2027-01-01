@@ -10,6 +10,9 @@
 
 use crate::code_quality::sanitize_table_cell;
 use crate::searchtools::summaries::SummaryIncompleteReason;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    current_query_cancellation, query_stop_observed,
+};
 
 use brokk_bifrost_core::analyzer::model::CommentDensityStats;
 
@@ -53,7 +56,7 @@ pub struct ReportCommentDensityForCodeUnitResult {
     pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
-crate::code_quality::impl_read_completed_report!(ReportCommentDensityForCodeUnitResult);
+crate::code_quality::impl_read_completed_report!(ReportCommentDensityForCodeUnitResult, truncated);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportCommentDensityForFilesParams {
@@ -82,7 +85,11 @@ pub struct ReportCommentDensityForFilesResult {
     pub incomplete_reason: Option<SummaryIncompleteReason>,
 }
 
-crate::code_quality::impl_read_completed_report!(ReportCommentDensityForFilesResult);
+crate::code_quality::impl_read_completed_report!(
+    ReportCommentDensityForFilesResult,
+    truncated,
+    ambiguous_paths
+);
 
 /// MCP `report_comment_density_for_code_unit` handler. Looks up the requested
 /// symbol, selects the first parsed definition that supports density, then renders the per-symbol
@@ -184,8 +191,10 @@ fn comment_density_for_code_unit_report(
             incomplete_reason: None,
         };
     }
+    let cancellation = current_query_cancellation();
     let Some(stats) = defs
         .iter()
+        .take_while(|_| !query_stop_observed(cancellation.as_ref()))
         .find_map(|code_unit| analyzer.comment_density(code_unit))
     else {
         return ReportCommentDensityForCodeUnitResult {
@@ -258,7 +267,11 @@ fn comment_density_for_files_report(
     let mut files_truncated = false;
     let mut ambiguous_paths = Vec::new();
 
+    let cancellation = current_query_cancellation();
     'outer: for input in params.file_paths.iter() {
+        if query_stop_observed(cancellation.as_ref()) {
+            break;
+        }
         if files_shown >= file_cap {
             files_truncated = true;
             break;

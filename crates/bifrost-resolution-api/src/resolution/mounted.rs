@@ -1553,6 +1553,9 @@ impl<S> Mounted<S> {
             RustImplementedTraits::Traits(traits) => {
                 RustImplementedTraits::Traits(self.results(&traits))
             }
+            RustImplementedTraits::Undecided(traits) => {
+                RustImplementedTraits::Undecided(self.results(&traits))
+            }
             other => other,
         }
     }

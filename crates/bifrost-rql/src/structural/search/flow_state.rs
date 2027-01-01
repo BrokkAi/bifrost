@@ -214,12 +214,8 @@ impl FlowStateFileEntry {
 /// (Content verdict) and carries no typed operational cause in its global or
 /// ANY procedure's completeness, whatever axes the consumer publishes.
 fn state_is_cross_owner_content(state: &FileFlowState) -> bool {
-    let operational = |completeness: &FlowStateCompleteness| {
-        completeness
-            .reasons()
-            .iter()
-            .any(|reason| classify_reason(reason).2.is_some())
-    };
+    let operational =
+        |completeness: &FlowStateCompleteness| flow_cause(completeness.reasons()).is_some();
     state.reuse_verdict().is_content()
         && !operational(&state.completeness)
         && state
@@ -1151,6 +1147,22 @@ impl<'a> FlowStateTraversalCache<'a> {
 pub(super) const STATE_EVENT_AXES: &[FlowStateAxis] =
     &[FlowStateAxis::BindingEvents, FlowStateAxis::PropertyEvents];
 
+pub(super) fn flow_cause(
+    reasons: &[FlowStateIncompleteReason],
+) -> Option<DerivationExecutionCause> {
+    reasons.iter().find_map(|r| classify_reason(r).2)
+}
+
+/// Only the selected procedure and its enclosing file contribute to this projection.
+pub(super) fn projection_incompleteness(
+    state: &FileFlowState,
+    selected: Option<&FlowStateDerivation>,
+) -> Incompleteness {
+    flow_cause(state.completeness.reasons())
+        .or_else(|| flow_cause(selected?.completeness.reasons()))
+        .map_or(Incompleteness::Content, Incompleteness::Operational)
+}
+
 /// The diagnostic code and human reason of one incompleteness.
 ///
 /// Total on purpose: a reason added to the derivation layer must be classified
@@ -1194,10 +1206,12 @@ pub(super) fn classify_reason(
             "the analyzed content changed under the derivation",
             Some(DerivationExecutionCause::Snapshot),
         ),
+        // Its only producer reports the file's facts acquisition as an
+        // execution stop; nothing certifies a provider-independent gap.
         NoStructuralFacts => (
             CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
-            "the language has no structural facts arena to join events onto",
-            None,
+            "the file's structural facts were unavailable to join events onto",
+            Some(DerivationExecutionCause::Provider),
         ),
         LoweringGap {
             kind: crate::analyzer::semantic::SemanticGapKind::ExceededBudget,
@@ -2193,6 +2207,44 @@ func second(input int) int {
                 "{axis:?}: {state:?}"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23499: a failed structural facts acquisition was reported as a Content gap"
+    )]
+    fn unavailable_structural_facts_are_an_operational_provider_stop() {
+        let fixture = SeedFixture::new();
+        let procedure = SeedFixture::handles(&fixture.native)[0].clone();
+        // A workspace opened after the source was removed has no facts for
+        // the file, while the artifact lowered from its bytes remains.
+        std::fs::remove_file(fixture.file.abs_path()).expect("remove analyzed source");
+        let reopened = fixture
+            ._project
+            .workspace_analyzer(AnalyzerConfig::default());
+        let state = FlowStateTraversalCache::default().for_materialized_procedure(
+            &reopened,
+            &fixture.file,
+            fixture.native.clone(),
+            &procedure,
+            None,
+        );
+        // The producer path ran: the artifact was available, so only the facts
+        // acquisition can have stopped the derivation.
+        assert!(state.procedures.is_empty(), "{state:#?}");
+        assert!(!state.reuse_verdict().is_content(), "{state:#?}");
+        assert!(
+            state
+                .completeness
+                .reasons()
+                .contains(&FlowStateIncompleteReason::NoStructuralFacts),
+            "{state:#?}"
+        );
+        assert!(!state_is_cross_owner_content(&state), "{state:#?}");
+        assert_eq!(
+            classify_reason(&FlowStateIncompleteReason::NoStructuralFacts).2,
+            Some(DerivationExecutionCause::Provider)
+        );
     }
 
     #[test]

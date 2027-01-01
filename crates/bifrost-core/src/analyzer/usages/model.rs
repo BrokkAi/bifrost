@@ -736,6 +736,22 @@ pub enum FuzzyResult {
 impl FuzzyResult {
     pub const MAX_UNPROVEN_HITS_PER_SYMBOL: usize = 20;
 
+    /// Whether the retained unproven sample for `overload` omits external
+    /// unproven hits. The retained sample keeps external hits before
+    /// editor-only ones, so it is short exactly when the recorded external
+    /// total exceeds its length.
+    pub fn unproven_sample_truncated(
+        unproven_by_overload: &HashMap<CodeUnit, BTreeSet<UsageHit>>,
+        unproven_total_by_overload: &HashMap<CodeUnit, usize>,
+        overload: &CodeUnit,
+    ) -> bool {
+        unproven_total_by_overload
+            .get(overload)
+            .copied()
+            .unwrap_or_default()
+            > unproven_by_overload.get(overload).map_or(0, BTreeSet::len)
+    }
+
     pub fn success(target: CodeUnit, hits: BTreeSet<UsageHit>) -> Self {
         Self::success_with_unproven(target, hits, BTreeSet::new())
     }

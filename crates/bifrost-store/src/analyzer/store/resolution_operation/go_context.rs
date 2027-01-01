@@ -20,10 +20,124 @@ use crate::analyzer::resolution::{
     SharedNameId, SharedNameInterner,
 };
 
+use crate::analyzer::store::selected_read::queries::go::{
+    GoCandidateParticipation, GoDotImportTargets,
+};
+
+type GoCandidateKey = (i64, SelectedResolutionMountOrdinal, [u8; 32], (u64, u64));
+
+#[derive(Default)]
+pub(super) struct GoCandidateBuilds {
+    // Recorded by the existing package inventory read, including demand
+    // providers whose caller's prepared context came from a shared cache.
+    source_inventory: HashMap<(i64, i64), bool>,
+    selected: ExactReadMemo<GoCandidateKey, bool>,
+}
+
+impl GoCandidateBuilds {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.source_inventory.is_empty() && self.selected.is_empty()
+    }
+}
+
+impl SelectedResolutionOperation<'_, '_> {
+    pub(super) fn go_is_inventory_package(&self, context_id: i64, package_id: i64) -> bool {
+        *self
+            .go_candidate_builds
+            .borrow()
+            .source_inventory
+            .get(&(context_id, package_id))
+            .expect("candidate admission follows provider inventory selection")
+    }
+
+    // Only inventory providers need a participation read. Keep the candidate
+    // even when participation is unproven, and open only routes to that
+    // target. The provider's context selects the publication for these mounts.
+    pub(super) fn go_candidate_gaps(
+        &self,
+        context_id: i64,
+        mounts: &[SelectedResolutionMountOrdinal],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<HashMap<SelectedResolutionMountOrdinal, ResolutionCompletion>>> {
+        let mut gaps = HashMap::default();
+        if mounts.is_empty() {
+            return Ok(Some(gaps));
+        }
+        let revision = self
+            .ready
+            .snapshot("go")
+            .expect("Go mounts have a selected snapshot")
+            .revision;
+        let inventory = &self.ready.inventory;
+        let scope = inventory.scope_identity();
+        let epoch = inventory.staged_read_epoch();
+        let key = |mount| (context_id, mount, scope, epoch);
+        let mut cache = self.go_candidate_builds.borrow_mut();
+        let mut pending = Vec::new();
+        let mut unproven = Vec::new();
+        let mut seen = HashSet::default();
+        for &mount in mounts {
+            if cancellation.is_cancelled() || inventory.selected_read_cancelled() {
+                return Ok(None);
+            }
+            if seen.insert(mount) {
+                match cache.selected.get(&key(mount)) {
+                    Some(true) => (),
+                    Some(false) => unproven.push(mount),
+                    None => pending.push(mount),
+                }
+            }
+        }
+        for batch in pending.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
+            let ordinals = batch.iter().map(|mount| mount.get()).collect();
+            let selected = go_read_or!(
+                self.ready.go_selection::<GoCandidateParticipation>(
+                    &(ordinals, context_id, revision),
+                    cancellation,
+                ),
+                None
+            );
+            for (&mount, participates) in batch.iter().zip(selected) {
+                cache.selected.insert_bounded(key(mount), participates);
+                if !participates {
+                    unproven.push(mount);
+                }
+            }
+        }
+        drop(cache);
+        for mount in unproven {
+            if cancellation.is_cancelled() || inventory.selected_read_cancelled() {
+                return Ok(None);
+            }
+            let record = inventory.mount_record_by_ordinal(mount)?;
+            let path = record.persisted_relative_path();
+            let evidence = format!("Go target file {path:?} has no proven build selection");
+            let mut hash = CanonicalHasher::new(b"bifrost-go-file-build-selection-unavailable:v1");
+            hash.field("context", &context_id.to_le_bytes());
+            hash.field("evidence", evidence.as_bytes());
+            let reason = self.ready.context_identities.named_unaudited_semantic(
+                hash.finish(),
+                brokk_bifrost_store_api::resolution::FrozenLabel::GoFileBuildSelectionUnavailable,
+                &evidence,
+            );
+            gaps.insert(
+                mount,
+                ResolutionCompletion::incomplete([
+                    ResolutionIncompleteReason::UnsupportedSemantic(reason),
+                ]),
+            );
+        }
+        Ok(Some(gaps))
+    }
+}
+
 // The go_context_source_files view's semantics in version-led order for
 // file-keyed probes. The view keeps context-led order for plan stability.
 // `probe` supplies the selected revision; the caller constrains the version.
-pub(in crate::analyzer::store) const GO_CONTEXT_SOURCE_FILE_BY_VERSION_JOIN: &str = r#"
+macro_rules! go_context_source_file_by_version_join {
+    () => {
+        r#"
 CROSS JOIN main.workspace_file_versions versions
   ON versions.input_kind='source'
  AND versions.valid_from<=probe.revision
@@ -37,7 +151,10 @@ CROSS JOIN main.go_context_publications publication
  AND versions.generation=publication.generation
  AND publication.valid_from<=probe.revision
  AND (publication.valid_until IS NULL OR probe.revision<publication.valid_until)
-"#;
+"#
+    };
+}
+pub(in crate::analyzer::store) use go_context_source_file_by_version_join;
 
 // File-keyed users of the selected view use this equivalent derived table.
 // Outer file predicates push into `versions` before package membership is read.
@@ -56,7 +173,7 @@ FROM temp.selected_workspace_revisions probe
 WHERE probe.lang='go' AND versions.workspace_id=probe.workspace_id AND versions.lang=probe.lang
   AND versions.generation=probe.generation
 "#,
-            GO_CONTEXT_SOURCE_FILE_BY_VERSION_JOIN
+            go_context_source_file_by_version_join!()
         )
     });
 
@@ -182,10 +299,8 @@ WHERE c.context_id = ?1 AND s.derivation_identity = ?2
 
 // Exact file placement and import mapping, then only the selected provider's
 // admitted Go files. No package-name or path-suffix lookup is authority here.
-pub(crate) static DOT_IMPORT_TARGET_MOUNTS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        r#"
-SELECT mounted.mount_ordinal
+pub(crate) const DOT_IMPORT_TARGET_MOUNTS: &str = r#"
+SELECT mounted.mount_ordinal, target_package.provider_provenance='source_inventory'
 FROM main.go_package_imports AS imports
 JOIN temp.selected_go_context_source_files AS provider
   ON provider.context_id = imports.context_id
@@ -198,7 +313,7 @@ JOIN temp.selected_resolution_mounts AS mounted
 WHERE imports.context_id = ?1 AND imports.importer_package_id = ?2
   AND imports.import_role = ?3 AND imports.source_spelling = ?4
 UNION ALL
-SELECT placed.mount_ordinal
+SELECT placed.mount_ordinal, target_package.provider_provenance='source_inventory'
 FROM main.go_package_imports AS imports
 JOIN temp.selected_go_context_source_files AS provider
   ON provider.context_id = imports.context_id
@@ -210,9 +325,7 @@ JOIN temp.selected_go_transient_placements AS placed
   ON placed.file_version_id = provider.file_version_id
 WHERE imports.context_id = ?1 AND imports.importer_package_id = ?2
   AND imports.import_role = ?3 AND imports.source_spelling = ?4
-"#
-        .to_owned()
-    });
+"#;
 
 pub use brokk_bifrost_resolution::operation::go::GoPackageInventoryState;
 
@@ -455,7 +568,10 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(GoDotImportContext::Cancelled);
         }
-        let Some(selection) = self.go_context_selection(context_id, source_role)? else {
+        let Some(selection) = go_read_or!(
+            self.go_context_selection(context_id, source_role, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let outcome = self.go_dot_import_context_for_selection(
@@ -475,7 +591,11 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         context_id: i64,
         source_role: &str,
-    ) -> Result<Option<GoContextSelection>> {
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<GoContextSelection>, super::go_world::GoReadError> {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         // The selection is a constant of this operation (its workspace
         // revision and the Go head are fixed for the request) but reading it
         // scans the publication's whole gap list, so a request that prepares
@@ -484,7 +604,7 @@ impl SelectedResolutionOperation<'_, '_> {
         if let Some(selection) = self.go_context_selections.borrow().get(&memo_key) {
             return Ok(selection.clone());
         }
-        let selection = self.read_go_context_selection(context_id, source_role)?;
+        let selection = self.read_go_context_selection(context_id, source_role, cancellation)?;
         self.go_context_selections
             .borrow_mut()
             .insert(memo_key, selection.clone());
@@ -493,21 +613,43 @@ impl SelectedResolutionOperation<'_, '_> {
 
     /// The context helper fixes the same generation and revision used by the
     /// selected source-file view; this adds no second context inventory read.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_hierarchy_selection_coverage(
         &self,
         context_id: i64,
         source_role: &str,
+        cancellation: &CancellationToken,
     ) -> Result<GoHierarchySelectionCoverage> {
-        let Some(_selection) = self.go_context_selection(context_id, source_role)? else {
+        Ok(go_read_or_error!(self.go_selection_coverage(
+            context_id,
+            source_role,
+            cancellation
+        )))
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(super) fn go_selection_coverage(
+        &self,
+        context_id: i64,
+        source_role: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<GoHierarchySelectionCoverage, super::go_world::GoReadError> {
+        let Some(_selection) = self.go_context_selection(context_id, source_role, cancellation)?
+        else {
             return Ok(GoHierarchySelectionCoverage::Partial);
         };
         let complete: bool = self
             .ready
             .inventory
             .connection()
-            .prepare_cached(GO_HIERARCHY_SELECTION_COVERAGE_SQL)?
-            .query_row(rusqlite::params![context_id], |row| row.get(0))?;
+            .prepare_cached(GO_HIERARCHY_SELECTION_COVERAGE_SQL)
+            .map_err(StoreError::from)?
+            .query_row(rusqlite::params![context_id], |row| row.get(0))
+            .map_err(StoreError::from)?;
+        #[cfg(test)]
+        super::go_world::cancel_at("coverage");
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         Ok(if complete {
             GoHierarchySelectionCoverage::Workspace
         } else {
@@ -520,10 +662,12 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         context_id: i64,
         source_role: &str,
-    ) -> Result<Option<GoContextSelection>> {
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<GoContextSelection>, super::go_world::GoReadError> {
         let connection = self.ready.inventory.connection();
         let selected = connection
-            .prepare_cached(CONTEXT_SELECTION)?
+            .prepare_cached(CONTEXT_SELECTION)
+            .map_err(StoreError::from)?
             .query_row(
                 rusqlite::params![
                     context_id,
@@ -540,7 +684,13 @@ impl SelectedResolutionOperation<'_, '_> {
                     ))
                 },
             )
-            .optional()?;
+            .optional()
+            .map_err(StoreError::from)?;
+        #[cfg(test)]
+        super::go_world::cancel_at("selection");
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         let Some((evidence, global_gap_count, selection_id, digest, revision)) = selected else {
             return Ok(None);
         };
@@ -573,7 +723,10 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(GoDotImportContext::Cancelled);
         }
         let connection = self.ready.inventory.connection();
-        let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+        let Some(source) = go_read_or!(
+            self.go_mount_for_path(caller_path, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let source_record = self
@@ -582,7 +735,11 @@ impl SelectedResolutionOperation<'_, '_> {
             .mount_record_by_ordinal(source.ordinal())?;
         // An unsaved replacement whose membership inputs changed has no
         // selected placement; its disk predecessor cannot authorize it.
-        let Some(file_version) = go_placement_file_version(connection, &source_record)? else {
+        let Some(file_version) = go_read_or!(
+            self.ready
+                .go_placement_version(&source_record, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let Some(package_id) = go_read_or!(
@@ -614,7 +771,28 @@ impl SelectedResolutionOperation<'_, '_> {
                     rusqlite::params![context_id, package_id, file_version],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
-        if source_inventory
+        if source_role == "ignored" {
+            // The selected configuration excludes this caller. Answering
+            // against the production package and the caller alone is a
+            // best-effort view of a build that does not compile it, so it
+            // cannot be complete (#20492).
+            const NAME: &str = "GoIgnoredCallerExcluded";
+            let evidence = format!(
+                "Go file {caller_rel_path:?} is excluded from its package by the selected build configuration"
+            );
+            let mut hash = CanonicalHasher::new(b"bifrost-go-ignored-caller-excluded:v1");
+            hash.field("context", &context_id.to_le_bytes());
+            hash.field("package", &package_id.to_le_bytes());
+            hash.field("evidence", evidence.as_bytes());
+            reasons.push(identities.named_semantic(
+                hash.finish(),
+                NAME,
+                crate::analyzer::resolution::ReasonDeterminism::RequestPinned {
+                    inputs: "selected Go context, caller package placement and caller source role",
+                },
+                &evidence,
+            ));
+        } else if source_inventory
             && brokk_bifrost_go::packages::source_path_has_build_constraints(
                 std::path::Path::new(&caller_rel_path),
                 has_build_directive,
@@ -725,6 +903,11 @@ impl SelectedResolutionOperation<'_, '_> {
             RootBridgeStep::Unavailable => return Ok(GoDotImportContext::Unavailable),
             RootBridgeStep::Cancelled => return Ok(GoDotImportContext::Cancelled),
         };
+        #[cfg(test)]
+        super::go_world::cancel_at("dot-targets");
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(GoDotImportContext::Cancelled);
+        }
         let mount = SelectedResolutionMountContext::new(
             source.ordinal(),
             source.fragment(),
@@ -787,16 +970,20 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(None);
         }
         let connection = self.ready.inventory.connection();
-        let (package_complete, package_evidence): (bool, String) = connection
+        let (package_complete, package_evidence, source_inventory): (bool, String, bool) = connection
             .prepare_cached(
-                "SELECT complete, json(gaps) FROM main.go_package_instances
+                "SELECT complete, json(gaps), provider_provenance='source_inventory' FROM main.go_package_instances
                  WHERE context_id=?1 AND package_id=?2",
             )?
             .query_row(rusqlite::params![context_id, package_id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?
             .ok_or_else(|| StoreError::corrupt("selected Go caller package disappeared"))?;
+        self.go_candidate_builds
+            .borrow_mut()
+            .source_inventory
+            .insert((context_id, package_id), source_inventory);
         let caller_directory =
             std::path::Path::new(source_record.persisted_relative_path()).parent();
         let mut unplaced_sources = connection.prepare_cached(UNPLACED_TRANSIENT_SOURCES)?;
@@ -827,6 +1014,11 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         drop(rows);
         drop(statement);
+        #[cfg(test)]
+        super::go_world::cancel_at("inventory");
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(None);
+        }
         package_fragments.sort_unstable();
         package_fragments.dedup();
         let inventory = GoPackageInventoryState {
@@ -1208,7 +1400,12 @@ impl super::super::resolution_typed::GoDefinitionContextBinder
         ordinal: SelectedResolutionMountOrdinal,
         path: &str,
         candidates: &[SemanticId],
-    ) -> Result<Option<super::super::GoContextIdentity>> {
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<super::super::GoContextIdentity>, super::go_world::GoReadError>
+    {
+        if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         // A file that the caller's context publishes, in any of its package
         // variants, takes the caller's publication: that build is the authority
         // for this caller. A file outside the caller's context still needs its
@@ -1227,10 +1424,15 @@ impl super::super::resolution_typed::GoDefinitionContextBinder
                     let publishes = self
                         .inventory
                         .connection()
-                        .prepare_cached(CALLER_CONTEXT_PUBLISHES_FILE)?
+                        .prepare_cached(CALLER_CONTEXT_PUBLISHES_FILE)
+                        .map_err(StoreError::from)?
                         .query_row(rusqlite::params![path, context_id], |row| {
                             row.get::<_, bool>(0)
-                        })?;
+                        })
+                        .map_err(StoreError::from)?;
+                    if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+                        return Err(super::go_world::GoReadError::Cancelled);
+                    }
                     self.go_definition_contexts
                         .borrow_mut()
                         .caller_context_files
@@ -1284,6 +1486,11 @@ impl super::super::resolution_typed::GoDefinitionContextBinder
                 &base,
                 path,
             )?;
+        #[cfg(test)]
+        super::go_world::cancel_at("bind");
+        if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         assert!(
             contexts.len() <= 1,
             "one workspace source belongs to one discovery domain: {contexts:?}"
@@ -1313,7 +1520,8 @@ struct GoDotImportRules<'a, 'store, 'input> {
 struct GoDotImportPreparation {
     recipes: Vec<ResolutionLookupSemanticRecipe>,
     demand_recipe: ResolutionLookupSemanticRecipe,
-    spelling: String,
+    targets: Vec<SelectedResolutionMountOrdinal>,
+    gaps: HashMap<SelectedResolutionMountOrdinal, ResolutionCompletion>,
     import_completion: ResolutionCompletion,
 }
 
@@ -1396,30 +1604,48 @@ impl<'store, 'input> RootImportRules for GoDotImportRules<'_, 'store, 'input> {
         else {
             return Ok(RootBridgeStep::Cancelled);
         };
+        // Preserve the unique mount order across ordinary and transient
+        // placements. Only inventory providers need to prove participation.
+        let rows = go_read_or!(
+            self.operation.ready.go_selection::<GoDotImportTargets>(
+                &(
+                    self.context_id,
+                    self.package_id,
+                    self.source_role.to_owned(),
+                    spelling
+                ),
+                cancellation,
+            ),
+            RootBridgeStep::Cancelled
+        );
+        let mut targets = Vec::new();
+        let mut inventory = Vec::new();
+        for (ordinal, source_inventory) in rows {
+            let mount = SelectedResolutionMountOrdinal::new(ordinal);
+            if targets.last() != Some(&mount) {
+                targets.push(mount);
+            }
+            if source_inventory {
+                inventory.push(mount);
+            }
+        }
+        let Some(gaps) =
+            self.operation
+                .go_candidate_gaps(self.context_id, &inventory, cancellation)?
+        else {
+            return Ok(RootBridgeStep::Cancelled);
+        };
         Ok(RootBridgeStep::Ready(GoDotImportPreparation {
             recipes,
             demand_recipe,
-            spelling,
+            targets,
+            gaps,
             import_completion,
         }))
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn targets(&self, prepared: &Self::Prepared) -> Result<impl Iterator<Item = Self::Target>> {
-        let connection = self.operation.ready.inventory.connection();
-        let mut statement = connection.prepare_cached(&DOT_IMPORT_TARGET_MOUNTS)?;
-        let rows = statement.query_map(
-            rusqlite::params![
-                self.context_id,
-                self.package_id,
-                self.source_role,
-                prepared.spelling
-            ],
-            |row| row.get::<_, u32>(0),
-        )?;
-        let targets = rows.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        // Source mounts only; preserve the SQL reader's BTreeSet order.
-        Ok(targets.into_iter().map(SelectedResolutionMountOrdinal::new))
+        Ok(prepared.targets.iter().copied())
     }
 
     fn target_rules<'a>(
@@ -1449,6 +1675,7 @@ struct GoDotRootBridgeRules<'a> {
     route: &'a [ResolutionLookupSemanticRecipe],
     demand: &'a ResolutionLookupSemanticRecipe,
     completion: &'a ResolutionCompletion,
+    target_gap: Option<&'a ResolutionCompletion>,
 }
 
 impl RootBridgeRules for GoDotRootBridgeRules<'_> {
@@ -1512,7 +1739,10 @@ impl RootBridgeRules for GoDotRootBridgeRules<'_> {
             self.route.to_vec(),
             self.demand.clone(),
             self.demand.clone(),
-            self.completion.clone(),
+            self.target_gap.map_or_else(
+                || self.completion.clone(),
+                |gap| self.completion.combine(gap),
+            ),
         )
         .with_selected_export(&self.names, pair.export_half)
     }
@@ -1543,6 +1773,7 @@ impl<'a> RootTargetRules for GoDotTargetRules<'a, '_, '_> {
             route: &self.prepared.recipes,
             demand: &self.prepared.demand_recipe,
             completion: &self.prepared.import_completion,
+            target_gap: self.prepared.gaps.get(&self.target),
         }
     }
 

@@ -1624,7 +1624,9 @@ fn csharp_nested_selected_reads_on_pooled_store() {
 fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, Option<&str>)]) {
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
     use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
-    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::{
+        BoundedResolution, ResolutionSession,
+    };
     use brokk_bifrost_store::analyzer::store::resolution_operation::{
         SelectedNativeDefinition, SelectedNativeDefinitions, SelectedResolutionOperationOutcome,
     };
@@ -1697,7 +1699,11 @@ fn check_normalized_csharp_roots(files: &[(&str, &str)], cases: &[(&str, &str, O
         let outcome = operation
             .selected_normalized_direct_parents(unit, &cancellation, &session)
             .unwrap();
-        let SelectedResolutionOperationOutcome::Native(answer) = outcome else {
+        let BoundedResolution::Complete {
+            value: SelectedResolutionOperationOutcome::Native(answer),
+            ..
+        } = outcome
+        else {
             panic!("{name}: {outcome:?}");
         };
         if let Some(expected) = expected {

@@ -65,13 +65,18 @@ pub(crate) const JAVA_ARENA_INSERT_SQL: &str =
 fn encode_type(fact: &JavaTypeSyntaxFact) -> Value {
     let occurrence = fact.occurrence.get();
     match &fact.shape {
-        JavaTypeSyntaxShape::Named { name, parameter } => json!([
+        JavaTypeSyntaxShape::Named {
+            name,
+            qualifier,
+            parameter,
+        } => json!([
             occurrence,
             0,
             parameter.map(|id| id.get()),
             name.is_absolute(),
             name.path(),
             name.lexical_scope(),
+            qualifier.map(|id| id.get()),
         ]),
         JavaTypeSyntaxShape::Generic { base, arguments } => json!([
             occurrence,
@@ -94,7 +99,8 @@ fn encode_type(fact: &JavaTypeSyntaxFact) -> Value {
 /// * types, in arena order (the array index is the type id); the second
 ///   element is the kind and selects the remaining elements:
 ///   named `[occurrence_id, 0, parameter_declaration_id_or_null, absolute,
-///   path, lexical_scope]`, generic `[occurrence_id, 1, base_type_id,
+///   path, lexical_scope, nearest_generic_qualifier_type_id_or_null]`,
+///   generic `[occurrence_id, 1, base_type_id,
 ///   argument_type_ids]`, array `[occurrence_id, 2, element_type_id,
 ///   dimensions]`, annotated `[occurrence_id, 3, inner_type_id]`,
 ///   non-nominal `[occurrence_id, 4]` and unknown `[occurrence_id, 5]`;

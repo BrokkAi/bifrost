@@ -353,6 +353,10 @@ pub enum RustImplementedTraits {
     /// The trait definitions, sorted and without duplicates. Empty is a
     /// decided answer: the crate rows bind no nameable trait to the owner.
     Traits(Vec<SemanticId>),
+    /// The traits decided to be nameable, where an import under a cfg this
+    /// configuration does not decide may bring in another trait that was asked
+    /// about.
+    Undecided(Vec<SemanticId>),
     /// The owner or the reference has no persisted crate placement: it is
     /// staged content, or its file is placed in no crate. The crate rows cannot
     /// answer, so an empty answer here would be a guess.

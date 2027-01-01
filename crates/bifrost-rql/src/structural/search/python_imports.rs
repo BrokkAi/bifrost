@@ -395,6 +395,10 @@ fn build_file_import_facts(
     PythonImportFileFacts::Available(sites)
 }
 
+fn is_import_statement(node: tree_sitter::Node<'_>) -> bool {
+    matches!(node.kind(), "import_statement" | "import_from_statement")
+}
+
 fn import_contexts(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
@@ -406,6 +410,30 @@ fn import_contexts(
     let tree = environment_cache
         .python_syntax_tree_for(analyzer, file, facts.source_identity(), source)
         .ok()?;
+    // Only an import reads the handler context, and resolving a clause's
+    // exception types is a definition lookup. A generated module can hold
+    // hundreds of clauses and no import inside any of them (#23259).
+    let mut import_starts = Vec::new();
+    let mut unvisited = vec![tree.root_node()];
+    while let Some(node) = unvisited.pop() {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
+        if is_import_statement(node) {
+            import_starts.push(node.start_byte());
+        }
+        brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+            node,
+            &mut unvisited,
+            |child| child,
+        );
+    }
+    debug_assert!(import_starts.is_sorted());
+    let holds_import = |node: tree_sitter::Node<'_>| {
+        import_starts
+            .get(import_starts.partition_point(|&start| start < node.start_byte()))
+            .is_some_and(|&start| start < node.end_byte())
+    };
     let mut contexts = HashMap::default();
     let mut pending = vec![(tree.root_node(), Some(false), false)];
     while let Some((node, inherited_handler, inherited_main_guard)) = pending.pop() {
@@ -414,7 +442,7 @@ fn import_contexts(
         }
         let handler_context = match node.kind() {
             "function_definition" | "lambda" => Some(false),
-            "except_clause" => {
+            "except_clause" if holds_import(node) => {
                 match super::python_rule_facts::python_except_clause_catches_builtin(
                     analyzer,
                     environment_cache,
@@ -433,7 +461,7 @@ fn import_contexts(
             _ => inherited_handler,
         };
         let main_guard_context = inherited_main_guard || python_if_is_name_eq_main(node, source);
-        if matches!(node.kind(), "import_statement" | "import_from_statement") {
+        if is_import_statement(node) {
             contexts.insert(
                 node.start_byte(),
                 ImportContexts {

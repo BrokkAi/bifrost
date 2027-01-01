@@ -999,7 +999,7 @@ pub(super) fn candidate_expansions(
                 analyzer,
                 diagnostics,
                 reuse,
-                "candidate trace unavailable",
+                pipeline::OccurrenceGap::TraceUnavailable,
                 Some(DerivationExecutionCause::Provider),
                 None,
             ) {
@@ -1021,7 +1021,7 @@ pub(super) fn candidate_expansions(
                 analyzer,
                 diagnostics,
                 reuse,
-                "candidate trace unavailable",
+                pipeline::OccurrenceGap::TraceUnavailable,
                 Some(DerivationExecutionCause::Provider),
                 None,
             ) {
@@ -1062,27 +1062,38 @@ pub(super) fn candidate_expansions(
                 analyzer,
                 diagnostics,
                 reuse,
-                "candidate selection incomplete",
+                pipeline::OccurrenceGap::Selection,
                 selection.execution_cause,
                 selection.label,
             )
         };
         if !recorded {
             *row_exhausted = true;
+            return Vec::new();
         }
     }
-    if report_trace_read_gap(trace, diagnostics)
-        && let Some(unknown) = producer_unknown.as_deref_mut()
-    {
-        *unknown = true;
+    if trace.read_incompleteness.is_some() {
+        if let Some(unknown) = producer_unknown.as_deref_mut() {
+            *unknown = true;
+        }
+        let reporter = TraceReadReporter {
+            groups,
+            memory_budget,
+            seed_cache,
+            diagnostics,
+            reuse,
+        };
+        if !reporter.record(analyzer, row, trace) {
+            *row_exhausted = true;
+            return Vec::new();
+        }
+    } else {
+        environment_cache.report_trace_completeness(&row.file, trace, filter, diagnostics);
     }
     if let Some(unknown) = producer_unknown.as_deref_mut()
         && !trace.completeness.covers_rejections()
     {
         *unknown = true;
-    }
-    if trace.read_incompleteness.is_none() {
-        environment_cache.report_trace_completeness(&row.file, trace, filter, diagnostics);
     }
     let occurrence = Arc::new(traced_row.clone());
     trace
@@ -1114,24 +1125,39 @@ pub(super) fn candidate_expansions(
         .collect()
 }
 
-pub(super) fn report_trace_read_gap(
-    trace: &crate::analyzer::usages::get_definition::ResolutionTraceResult,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> bool {
-    let Some(gap) = &trace.read_incompleteness else {
-        return false;
-    };
-    diagnostics.push(incomplete_diagnostic(
-        CodeQueryDiagnosticCode::ResolutionTraceIncomplete,
-        gap.execution_cause()
-            .map_or(Incompleteness::Content, Incompleteness::Operational),
-        "workspace",
-        brokk_bifrost_core::bounded_prose!(
-            "resolution candidates are incomplete because a required read failed: {gap:?}"
-        ),
-        Vec::new(),
-    ));
-    true
+pub(super) struct TraceReadReporter<'a> {
+    pub(super) groups: &'a mut pipeline::OccurrenceTargetGroups,
+    pub(super) memory_budget: &'a Arc<ExecutionMemoryBudget>,
+    pub(super) seed_cache: &'a mut SeedMemo,
+    pub(super) diagnostics: &'a mut Vec<CodeQueryDiagnostic>,
+    pub(super) reuse: &'a mut ReuseVerdict,
+}
+
+impl TraceReadReporter<'_> {
+    pub(super) fn record(
+        self,
+        analyzer: &dyn IAnalyzer,
+        row: &OccurrenceRow,
+        trace: &crate::analyzer::usages::get_definition::ResolutionTraceResult,
+    ) -> bool {
+        let Some(gap) = &trace.read_incompleteness else {
+            return true;
+        };
+        pipeline::record_occurrence_gap(
+            self.groups,
+            self.memory_budget,
+            self.seed_cache,
+            row,
+            analyzer,
+            self.diagnostics,
+            self.reuse,
+            pipeline::OccurrenceGap::TraceRead(brokk_bifrost_core::bounded_prose!(
+                "resolution candidates are incomplete because a required read failed: {gap:?}"
+            )),
+            gap.execution_cause(),
+            None,
+        )
+    }
 }
 
 /// The exact hierarchy hops each traced member candidate of one reference
@@ -1150,7 +1176,7 @@ pub(super) fn candidate_hierarchy_expansions(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    trace_gaps: TraceReadReporter<'_>,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = traced_occurrences_for_row(
         analyzer,
@@ -1167,7 +1193,10 @@ pub(super) fn candidate_hierarchy_expansions(
     let Some(trace) = &traced_row.candidates else {
         return Vec::new();
     };
-    report_trace_read_gap(trace, diagnostics);
+    if !trace_gaps.record(analyzer, row, trace) {
+        *row_exhausted = true;
+        return Vec::new();
+    }
     let occurrence = Arc::new(traced_row.clone());
     trace
         .candidates
@@ -1206,7 +1235,7 @@ pub(super) fn member_selection_expansions(
     row: &OccurrenceRow,
     cancellation: Option<&CancellationToken>,
     row_exhausted: &mut bool,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    trace_gaps: TraceReadReporter<'_>,
 ) -> Vec<PipelineExpansion> {
     let Some(traced) = environment_cache.traced_occurrences_for(analyzer, &row.file, cancellation)
     else {
@@ -1221,7 +1250,10 @@ pub(super) fn member_selection_expansions(
     let (selected, candidates, completeness) =
         match traced_row.and_then(|row| row.candidates.as_ref()) {
             Some(trace) => {
-                report_trace_read_gap(trace, diagnostics);
+                if !trace_gaps.record(analyzer, row, trace) {
+                    *row_exhausted = true;
+                    return Vec::new();
+                }
                 (
                     trace
                         .candidates

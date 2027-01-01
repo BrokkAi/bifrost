@@ -3858,6 +3858,8 @@ fn relational_run_with_owner_proof(
             "relational assertion evaluation has violations declared inconclusive by the policy"
         } else if declared {
             "relational assertion evaluation has declared inconclusive violations and other incomplete evidence"
+        } else if run_incomplete.contains(&PolicyIncompleteReason::MayProofIncomplete) {
+            "relational assertion evaluation could not establish or represent a may-dependent verdict"
         } else if only_withheld_may {
             "relational assertion evaluation withheld verdicts backed only by may evidence under the policy's on-unknown verdict"
         } else {
@@ -4535,6 +4537,7 @@ const fn policy_obligation_kind(
         RelationalObligationKind::DeclaredInconclusive => {
             PolicyObligationKind::DeclaredInconclusive
         }
+        RelationalObligationKind::MayProofIncomplete => PolicyObligationKind::MayProofIncomplete,
     }
 }
 
@@ -4615,7 +4618,12 @@ fn retain_relational_obligation_diagnostics(
         // The partition is what makes an analysis-backed obligation actionable:
         // the reasons say a solve did not finish, and this says which one.
         let partition = render_coverage_partition(&obligation.partition);
-        let message = if obligation.withheld_may_evidence {
+        let message = if let Some(cause) = obligation.may_cause_description() {
+            format!(
+                "relational assertion `{}` published no verdict for {scope}{partition}: {cause}",
+                obligation.assertion
+            )
+        } else if obligation.withheld_may_evidence {
             let verdict = unknown_verdict.label();
             brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
                 format_args!(

@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -2833,6 +2832,13 @@ fn has_content_transform(repo: &Repository, path: &Path) -> bool {
 const GIT_WORKTREE_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CHECK_ATTR_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHECK_ATTR_STDERR_BYTES: usize = 1024 * 1024;
+/// The bound on `git rev-list --objects --all` for GC reachability. It walks
+/// all history, which takes about a minute on a repository the size of the
+/// Linux kernel, so it gets more time than a worktree scan; its output streams
+/// into the Bloom filter and needs no byte limit.
+const GIT_REACHABLE_OBJECTS_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_BACKGROUND_GIT_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKGROUND_GIT_STDERR_BYTES: usize = 1024 * 1024;
 
 /// Attributes that can change the bytes Git writes to the worktree without
 /// changing their size; text and eol conversion is caught by the size check.
@@ -4130,38 +4136,87 @@ pub fn reachable_bloom(repo: &Repository) -> Result<GrowableBloom> {
         );
     }
     let workdir = workdir(repo)?;
-    let mut args = vec![
-        "rev-list".to_string(),
-        "--objects".to_string(),
-        "--all".to_string(),
-    ];
-    args.extend(worktree_heads(repo)?);
-    let mut child = background_git(workdir)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("git rev-list failed to spawn: {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "git rev-list produced no stdout".to_string())?;
+    let mut args = vec!["rev-list", "--objects", "--all"];
+    let heads = worktree_heads(repo)?;
+    args.extend(heads.iter().map(String::as_str));
+    let request = background_git_request(
+        workdir,
+        &args,
+        GIT_REACHABLE_OBJECTS_TIMEOUT,
+        format!("git rev-list --objects --all in {}", workdir.display()),
+    );
+    stream_reachable_bloom(&request)
+}
 
-    let mut bloom = GrowableBloom::new(GC_BLOOM_FP_RATE, GC_BLOOM_EST_OIDS);
-    for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|e| format!("reading git rev-list output: {e}"))?;
-        let oid = line.split(' ').next().unwrap_or("");
-        if oid.len() >= 40 {
+/// Fold the `<oid>[ <path>]` records of a `git rev-list --objects` request
+/// into a Bloom filter as they stream, so memory follows the filter rather
+/// than the listing (see [`insert_rev_list_oids`]).
+fn stream_reachable_bloom(
+    request: &crate::process::BoundedProcessRequest,
+) -> Result<GrowableBloom> {
+    let output = crate::process::run_bounded_process_with_stdout(
+        request,
+        || false,
+        |stdout| {
+            let mut bloom = GrowableBloom::new(GC_BLOOM_FP_RATE, GC_BLOOM_EST_OIDS);
+            insert_rev_list_oids(BufReader::new(stdout), &mut bloom)
+                .map_err(|e| format!("reading git rev-list output: {e}"))?;
+            Ok(bloom)
+        },
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-list --objects --all failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// Insert the OID that starts each `<oid>[ <path>]` record of `reader`.
+///
+/// The OID ends at a space, carriage return (CRLF output) or newline. Only its
+/// first bytes are kept and the rest of the record is skipped in place, so
+/// memory stays constant however long a path or a malformed line is. Paths
+/// are never decoded. A token longer than a SHA-256 OID is not an OID.
+fn insert_rev_list_oids(mut reader: impl BufRead, bloom: &mut GrowableBloom) -> io::Result<()> {
+    const MAX_OID_HEX: usize = 64;
+    let mut oid = [0u8; MAX_OID_HEX];
+    let mut len = 0;
+    let mut in_oid = true;
+    let mut overlong = false;
+    let mut finish = |oid: &[u8], overlong: bool| {
+        if !overlong
+            && oid.len() >= 40
+            && let Ok(oid) = std::str::from_utf8(oid)
+        {
             bloom.insert(oid);
         }
+    };
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            finish(&oid[..len], overlong);
+            return Ok(());
+        }
+        for &byte in buffer {
+            if byte == b'\n' {
+                finish(&oid[..len], overlong);
+                (len, in_oid, overlong) = (0, true, false);
+            } else if in_oid {
+                if byte == b' ' || byte == b'\r' {
+                    in_oid = false;
+                } else if len < MAX_OID_HEX {
+                    oid[len] = byte;
+                    len += 1;
+                } else {
+                    overlong = true;
+                }
+            }
+        }
+        let consumed = buffer.len();
+        reader.consume(consumed);
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("git rev-list wait failed: {e}"))?;
-    if !status.success() {
-        return Err("git rev-list --objects --all failed".to_string());
-    }
-    Ok(bloom)
 }
 
 /// Commit OIDs checked out by every linked worktree, including detached HEADs
@@ -4196,10 +4251,17 @@ pub fn worktree_roots(repo: &Repository) -> Result<Vec<PathBuf>> {
 
 fn worktree_porcelain(repo: &Repository) -> Result<String> {
     let workdir = workdir(repo)?;
-    let output = background_git(workdir)
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .map_err(|e| format!("git worktree list failed to spawn: {e}"))?;
+    let request = background_git_request(
+        workdir,
+        &["worktree", "list", "--porcelain"],
+        GIT_WORKTREE_SCAN_TIMEOUT,
+        format!("git worktree list in {}", workdir.display()),
+    );
+    run_worktree_porcelain(&request)
+}
+
+fn run_worktree_porcelain(request: &crate::process::BoundedProcessRequest) -> Result<String> {
+    let output = crate::process::run_bounded_process(request, || false)?;
     if !output.status.success() {
         return Err(format!(
             "git worktree list failed: {}",
@@ -4352,12 +4414,27 @@ fn workdir(repo: &Repository) -> Result<&Path> {
 /// back. `GIT_OPTIONAL_LOCKS=0` is git's documented contract for exactly
 /// this kind of tooling -- the command completes without performing any
 /// optional sub-operation that requires a lock. Every git spawn goes through
-/// this helper, or explicitly supplies that environment to the shared bounded
-/// process runner, so no call site can reintroduce the race.
-fn background_git(workdir: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(workdir).env("GIT_OPTIONAL_LOCKS", "0");
-    command
+/// this helper or [`hardened_git_process`], both of which set it for the
+/// shared bounded process runner, so no call site can reintroduce the race.
+/// The child inherits the rest of this process's environment.
+fn background_git_request(
+    workdir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    description: String,
+) -> crate::process::BoundedProcessRequest {
+    crate::process::BoundedProcessRequest {
+        program: "git".into(),
+        args: args.iter().map(Into::into).collect(),
+        env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        clear_env: false,
+        cwd: workdir.to_path_buf(),
+        stdin: None,
+        timeout,
+        stdout_limit: MAX_BACKGROUND_GIT_STDOUT_BYTES,
+        stderr_limit: MAX_BACKGROUND_GIT_STDERR_BYTES,
+        description,
+    }
 }
 
 /// A bounded git subprocess for reading a repository whose content may be
@@ -4479,7 +4556,9 @@ pub(crate) fn filter_drivers_from_keys<'a>(
 /// `GIT_INDEX_FILE`, no injected `GIT_CONFIG_PARAMETERS`), except the three
 /// that choose which configuration files Git reads -- `GIT_CONFIG_GLOBAL`,
 /// `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` -- which the ignore-input
-/// receipts model as inputs, so status must read the same files they certify.
+/// receipts model as inputs, so status must read the same files they certify,
+/// and `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
+/// pairs, which receipts cannot sample and so never certify a witness.
 /// Added: `GIT_OPTIONAL_LOCKS=0` (see [`background_git`]), `GIT_NO_LAZY_FETCH=1`
 /// (a partial clone must not reach the network) and `GIT_TERMINAL_PROMPT=0`.
 pub(crate) fn hardened_git_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -6844,6 +6923,45 @@ exec '{}' "$@"
             }
             other => panic!("expected the unsearchable ancestor, got {other:?}"),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[hardwon("#21040: macOS opened search-only skip-worktree ancestors to read; omitted them")]
+    fn skip_worktree_probe_traverses_search_only_root_and_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(Vec<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                        .expect("restore directory permissions");
+                }
+            }
+        }
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("work");
+        let directory = root.join("dir");
+        std::fs::create_dir_all(&directory).expect("create search-only ancestor");
+        std::fs::write(directory.join("file.rs"), "source").expect("write skipped file");
+        let _restore = Restore(vec![root.clone(), directory.clone()]);
+        for path in [&directory, &root] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o111))
+                .expect("make directory search-only");
+        }
+        let mut prober = SkipWorktreeProber::new(&root, true).expect("open search-only root");
+        assert!(matches!(
+            prober.probe_path(Path::new("dir/file.rs")),
+            SkipWorktreeProbe::Present
+        ));
+        assert!(matches!(
+            prober.probe_path(Path::new("dir/missing.rs")),
+            SkipWorktreeProbe::Absent
+        ));
+        let SkipWorktreeWitnessCapture::Ready(witness) = prober.finish() else {
+            panic!("expected witness")
+        };
+        assert!(witness.verify_current().expect("replay witness"));
     }
 
     #[test]
@@ -9388,6 +9506,107 @@ exec '{}' "$@"
             resolve_git_tree_symlink_unless(&repo, &root, "dangling", |_, name| name == "missing"),
             GitTreeSymlinkTarget::Unresolved
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#21365: GC rev-list and worktree list ran git with no timeout or output cap")]
+    fn gc_git_listings_time_out_and_cap_output() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_git = |name: &str, script: &str| {
+            let program = temp.path().join(name);
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            program
+        };
+        let request = |program: &Path, args: &[&str]| {
+            let mut request = background_git_request(
+                temp.path(),
+                args,
+                Duration::from_millis(200),
+                "fake git".to_string(),
+            );
+            request.program = program.into();
+            request
+        };
+
+        let hang = fake_git(
+            "hang",
+            "echo e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\nexec sleep 30",
+        );
+        let started = Instant::now();
+        let error = stream_reachable_bloom(&request(&hang, &["rev-list"])).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        let error = run_worktree_porcelain(&request(&hang, &["worktree"])).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // 64 KiB of stderr, or 64 KiB of porcelain stdout, overruns a 1 KiB cap.
+        let flood = fake_git(
+            "flood",
+            "head -c 65536 /dev/zero | tr '\\0' x >&\"${FD:-1}\"",
+        );
+        let mut capped = request(&flood, &["worktree"]);
+        capped.stdout_limit = 1024;
+        let error = run_worktree_porcelain(&capped).unwrap_err();
+        assert!(error.contains("exceeded"), "{error}");
+        let mut capped = request(&flood, &["rev-list"]);
+        capped.stderr_limit = 1024;
+        capped.env.push(("FD".into(), "2".into()));
+        let error = stream_reachable_bloom(&capped).unwrap_err();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[hardwon("#21365: a non-UTF-8 path in rev-list output failed GC reachability")]
+    fn reachable_bloom_keeps_oids_of_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = init_repo(temp.path());
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.rs");
+        std::fs::write(temp.path().join(name), "fn latin1() {}\n").unwrap();
+        std::fs::write(temp.path().join("z.rs"), "fn after() {}\n").unwrap();
+        commit_all(&repo, "non-UTF-8 path");
+
+        let bloom = reachable_bloom(&repo).unwrap();
+        for content in [&b"fn latin1() {}\n"[..], b"fn after() {}\n"] {
+            let oid = Oid::hash_object(ObjectType::Blob, content).unwrap();
+            assert!(bloom.contains(oid.to_string().as_str()), "{oid}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#21365: rev-list records kept a CRLF carriage return and buffered whole lines")]
+    fn rev_list_oids_end_at_space_or_crlf_and_skip_long_records() {
+        let commit = "1111111111111111111111111111111111111111";
+        let latin1 = "2222222222222222222222222222222222222222";
+        let after_long = "3333333333333333333333333333333333333333";
+        let last = "4444444444444444444444444444444444444444";
+        let mut listing = format!("{commit}\r\n{latin1} caf").into_bytes();
+        listing.extend_from_slice(b"\xe9.rs\r\n");
+        listing.extend_from_slice(format!("{after_long} ").as_bytes());
+        listing.extend(std::iter::repeat_n(b'p', 1 << 20));
+        listing.extend_from_slice(b"\n");
+        listing.extend(std::iter::repeat_n(b'f', 1 << 20));
+        listing.extend_from_slice(format!("\n{last}").as_bytes());
+        // A tiny buffer splits records across reads.
+        let reader = BufReader::with_capacity(7, listing.as_slice());
+        let mut bloom = GrowableBloom::new(GC_BLOOM_FP_RATE, 16);
+        insert_rev_list_oids(reader, &mut bloom).unwrap();
+        for oid in [commit, latin1, after_long, last] {
+            assert!(bloom.contains(oid), "{oid}");
+        }
+        assert!(!bloom.contains(format!("{commit}\r").as_str()));
+        assert!(!bloom.contains("f".repeat(64).as_str()));
     }
 
     /// GC keeps an analyzer row while its blob is in `live_bloom`, which joins

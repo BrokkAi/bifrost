@@ -656,6 +656,99 @@ fn get_symbol_sources_with_budget(
     )
 }
 
+/// The outcome of a dotted-file guess (`foo.kt.Bar` read as `Bar` in
+/// `foo.kt`), or `None` when the guessed file names nothing and the caller's
+/// symbol answer stands.
+///
+/// The guess is not an explicit path selector: when the guessed anchor names
+/// nothing, the input is a dotted symbol spelling (a namespace path whose first
+/// segment collides with a file's basename), so the caller keeps its symbol
+/// answer instead of reporting anchor not-found (#2409). A guess counts only on
+/// a usable hit, so a miss owes no coverage (#21856).
+///
+/// A hit renders like any unanchored symbol hit, preferring a definition over
+/// declarations that share its selector (a C++ prototype). Only a miss goes
+/// through the anchored path, where an authored model of the file can answer.
+fn dotted_guess_source_outcome(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    symbol: &str,
+    (anchor, lookup): (String, &str),
+    source_budget: &SourceByteBudget,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<SourceLookupOutcome> {
+    let guess = match anchor_scoped_codeunit_resolution_bounded(
+        analyzer,
+        &anchor,
+        lookup,
+        resolution_budget(keep_going),
+    ) {
+        Err(stop) => return Some(stopped_source_outcome(symbol, stop)),
+        Ok(guess) => guess,
+    };
+    // The definitions the guess names in the guessed file, kept beside the
+    // resolution a miss still needs.
+    let guess = guess.map(|resolution| {
+        let in_anchor: Vec<_> = match &resolution {
+            CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units
+                .iter()
+                .filter(|unit| rel_path_string(unit.source()) == anchor)
+                .cloned()
+                .collect(),
+            CodeUnitResolution::NotFound => Vec::new(),
+        };
+        let groups = distinct_definitions(analyzer, token, in_anchor);
+        (resolution, groups)
+    });
+    if guess.is(|(_, groups)| !groups.is_empty()) {
+        let (_, groups) = guess.answer(analyzer);
+        return Some(match groups.as_slice() {
+            [_] => {
+                let code_units: Vec<_> = groups.into_iter().flat_map(|(_, units)| units).collect();
+                match preferred_source_blocks_for_resolved_units_with_budget(
+                    analyzer,
+                    token,
+                    &code_units,
+                    source_budget,
+                ) {
+                    Err(_) => SourceLookupOutcome::BudgetExceeded,
+                    Ok(_) if !keep_going() => cancelled_source_outcome(symbol),
+                    Ok(sources) if sources.is_empty() => {
+                        SourceLookupOutcome::NotFound(renderable_not_found_input(symbol))
+                    }
+                    Ok(sources) => SourceLookupOutcome::Found(sources),
+                }
+            }
+            _ => SourceLookupOutcome::Ambiguous(capped_ambiguous_symbol(
+                symbol,
+                groups.into_iter().map(|(selector, _)| selector).collect(),
+            )),
+        });
+    }
+    // A miss is judged on the outcome it renders: an authored model hit
+    // answers for the anchor file (its coverage is owed), a miss falls through.
+    let outcome = guess
+        .map(|(resolution, _)| {
+            file_anchored_symbol_sources_outcome(
+                analyzer,
+                token,
+                symbol,
+                (anchor, lookup),
+                source_budget,
+                resolution_budget(keep_going),
+                resolution,
+            )
+        })
+        .answer_if(analyzer, |outcome| {
+            !matches!(outcome, SourceLookupOutcome::NotFound(_))
+        });
+    match outcome {
+        SourceLookupOutcome::NotFound(_) if keep_going() => None,
+        SourceLookupOutcome::NotFound(_) => Some(cancelled_source_outcome(symbol)),
+        outcome => Some(outcome),
+    }
+}
+
 fn get_symbol_sources_once(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -739,7 +832,7 @@ fn get_symbol_sources_once(
         // `fmt::formatter` are never stolen by path-selector parsing.
         let exact_scope =
             brokk_bifrost_core::profiling::scope(format!("get_symbol_sources.exact[{symbol}]"));
-        let exact = resolve_selectable_definitions_bounded(
+        let exact = resolve_scoped_selectable_definitions_bounded(
             lookup_analyzer,
             token,
             &symbol,
@@ -822,7 +915,9 @@ fn get_symbol_sources_once(
         let path_scope = brokk_bifrost_core::profiling::scope(format!(
             "get_symbol_sources.path_qualified[{symbol}]"
         ));
-        let path_selector = split_path_qualified_definition_selector(analyzer, &symbol);
+        // Slash-free dotted prefixes wait until the fuzzy stage misses (#22681).
+        let path_selector = split_explicit_path_qualified_definition_selector(analyzer, &symbol);
+        let explicit_path = path_selector.is_some();
         match path_selector {
             Some(PathQualifiedSelector::Resolved { anchor, lookup }) => {
                 let outcome = match anchor_scoped_codeunit_resolution_bounded(
@@ -849,48 +944,15 @@ fn get_symbol_sources_once(
                 };
             }
             Some(PathQualifiedSelector::DottedGuess { anchor, lookup }) => {
-                // The dotted-file fallback is a guess, not an explicit path
-                // selector: when the guessed anchor names nothing, the input
-                // is a dotted symbol spelling (a namespace path whose first
-                // segment collides with a file's basename), so fall through
-                // to the fuzzy symbol stage instead of reporting anchor
-                // not-found (#2409).
-                //
-                // A guess counts only on a usable hit, so a miss owes no
-                // coverage: the workspace lookup below is the answer (#21856).
-                let guess = match anchor_scoped_codeunit_resolution_bounded(
+                if let Some(outcome) = dotted_guess_source_outcome(
                     analyzer,
-                    &anchor,
-                    lookup,
-                    resolution_budget(&keep_going),
+                    token,
+                    &symbol,
+                    (anchor, lookup),
+                    source_budget,
+                    &keep_going,
                 ) {
-                    Err(stop) => return stopped_source_outcome(&symbol, stop),
-                    Ok(guess) => guess,
-                };
-                // The guess is judged on the outcome it renders, not on the
-                // intermediate resolution: an authored model hit answers for
-                // the anchor file (its coverage is owed), a miss falls through.
-                let outcome = guess
-                    .map(|resolution| {
-                        file_anchored_symbol_sources_outcome(
-                            analyzer,
-                            token,
-                            &symbol,
-                            (anchor, lookup),
-                            source_budget,
-                            resolution_budget(&keep_going),
-                            resolution,
-                        )
-                    })
-                    .answer_if(analyzer, |outcome| {
-                        !matches!(outcome, SourceLookupOutcome::NotFound(_))
-                    });
-                match outcome {
-                    SourceLookupOutcome::NotFound(_) if keep_going() => {}
-                    SourceLookupOutcome::NotFound(_) => {
-                        return cancelled_source_outcome(&symbol);
-                    }
-                    outcome => return outcome,
+                    return outcome;
                 }
             }
             Some(PathQualifiedSelector::AmbiguousPath(item)) => {
@@ -905,12 +967,14 @@ fn get_symbol_sources_once(
         let is_go_receiver_selector = analyzer.languages().contains(&Language::Go)
             && looks_like_go_receiver_selector(&symbol);
         if is_go_receiver_selector {
-            match resolve_selectable_definitions(
+            match resolve_scoped_selectable_definitions_bounded(
                 analyzer,
                 token,
                 &symbol,
-                exact_then_fuzzy_codeunit_resolution,
+                FuzzyResolveBudget::unbounded(),
+                |analyzer, lookup| Ok(exact_then_fuzzy_codeunit_resolution(analyzer, lookup)),
             )
+            .expect("an unbounded selectable resolution has no stop condition")
             .answer_if(analyzer, SelectableDefinitionResolution::is_found)
             {
                 SelectableDefinitionResolution::Resolved(code_units) => {
@@ -980,7 +1044,7 @@ fn get_symbol_sources_once(
 
         let _fuzzy_scope =
             brokk_bifrost_core::profiling::scope(format!("get_symbol_sources.fuzzy[{symbol}]"));
-        let fuzzy = resolve_selectable_definitions_bounded(
+        let fuzzy = resolve_scoped_selectable_definitions_bounded(
             analyzer,
             token,
             &symbol,
@@ -990,10 +1054,45 @@ fn get_symbol_sources_once(
             },
         );
         let fuzzy = match fuzzy {
-            Ok(resolution) => resolution.answer(analyzer),
+            Ok(resolution) => resolution,
             Err(stop) => return stopped_source_outcome(&symbol, stop),
         };
-        match fuzzy {
+        // Every symbol stage missed: only now may a slash-free dotted prefix
+        // name a file (#21197, #22681). The whole-input file patterns above
+        // keep their precedence: an input naming a real file or directory is
+        // that path, not a guess (#3505). A guess that answers replaces the
+        // miss, which then owes no coverage.
+        if !explicit_path
+            && fuzzy.is(|found| !found.is_found())
+            && let Some(path_selector) = dotted_slash_free_file_symbol_selector(analyzer, &symbol)
+        {
+            let outcome = match path_selector {
+                PathQualifiedSelector::DottedGuess { anchor, lookup } => {
+                    dotted_guess_source_outcome(
+                        analyzer,
+                        token,
+                        &symbol,
+                        (anchor, lookup),
+                        source_budget,
+                        &keep_going,
+                    )
+                }
+                PathQualifiedSelector::AmbiguousPath(item) => {
+                    Some(SourceLookupOutcome::AmbiguousPath(item))
+                }
+                PathQualifiedSelector::Blocked { input, kind } => Some(
+                    SourceLookupOutcome::NotFound(blocked_not_found_input(input, kind)),
+                ),
+                PathQualifiedSelector::Resolved { .. } => {
+                    unreachable!("a slash-free dotted prefix is only ever a guess")
+                }
+            };
+            if let Some(outcome) = outcome {
+                fuzzy.probe();
+                return outcome;
+            }
+        }
+        match fuzzy.answer(analyzer) {
             SelectableDefinitionResolution::Resolved(code_units) => {
                 let sources = match preferred_source_blocks_for_resolved_units_with_budget(
                     analyzer,
@@ -1516,27 +1615,14 @@ fn source_blocks_for_files_with_budget(
             continue;
         }
 
-        match include_fallback_source_block(analyzer, &file) {
-            Ok(Some(block)) => {
-                blocks.push(block);
-                continue;
-            }
+        match fallback_source_block(analyzer, &file) {
+            Ok(Some(block)) => blocks.push(block),
             Ok(None) => {}
-            Err(err) => {
-                // Keep the include-fallback read failure typed so the caller
-                // marks the answer incomplete rather than falling through to
-                // an excerpt or a false not-found verdict (#8711).
-                incomplete.push(SymbolSourcesIncomplete {
-                    target: rel_path_string(&file),
-                    reason: SymbolSourcesIncompleteReason::SourceUnavailable,
-                    detail: Some(err.to_string()),
-                });
-                continue;
-            }
-        }
-
-        if let Some(block) = excerpt_fallback_source_block(analyzer, &file) {
-            blocks.push(block);
+            Err(err) => incomplete.push(SymbolSourcesIncomplete {
+                target: rel_path_string(&file),
+                reason: SymbolSourcesIncompleteReason::SourceUnavailable,
+                detail: Some(err.to_string()),
+            }),
         }
     }
     reserve_source_blocks(source_budget, &blocks)?;
@@ -1582,13 +1668,14 @@ pub(crate) fn file_outline_source_note(file: &ProjectFile) -> String {
     }
 }
 
-pub(crate) fn include_fallback_source_block(
+fn fallback_source_block(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
 ) -> std::io::Result<Option<SourceBlock>> {
     let elements = include_fallback_elements(analyzer, file)?;
     if elements.is_empty() {
-        return Ok(None);
+        return Ok(excerpt_fallback_element(analyzer, file)?
+            .map(|(sampled, note)| excerpt_source_block(sampled, note)));
     }
     let start_line = elements
         .iter()
@@ -1625,13 +1712,8 @@ pub(crate) fn include_fallback_source_block(
     }))
 }
 
-pub(crate) fn excerpt_fallback_source_block(
-    analyzer: &dyn IAnalyzer,
-    file: &ProjectFile,
-) -> Option<SourceBlock> {
-    let (elements, note) = excerpt_fallback_elements(analyzer, file)?;
-    let sampled = elements.into_iter().next()?;
-    Some(SourceBlock {
+fn excerpt_source_block(sampled: SummaryElement, note: String) -> SourceBlock {
+    SourceBlock {
         origin: SourceOrigin::Workspace,
         label: sampled.path.clone(),
         path: sampled.path,
@@ -1644,7 +1726,7 @@ pub(crate) fn excerpt_fallback_source_block(
         note: Some(note),
         semantic_model: None,
         inside_unclosed_construct: None,
-    })
+    }
 }
 
 pub(crate) const MAX_MODULE_OUTLINE_FILES: usize = 10;
@@ -1826,6 +1908,68 @@ pub(crate) fn expanded_comment_start(language: Language, source: &str, start_byt
     // what counts as a declaration's attached comment block (and inherit fixes
     // like the blank-line terminator that excludes file-level license headers).
     brokk_bifrost_core::analyzer::tree_walk::expanded_comment_start(language, source, start_byte)
+}
+
+#[cfg(test)]
+mod excerpt_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+    use brokk_bifrost_core::CancellationToken;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#12608: both file lookups silently dropped unreadable excerpts")]
+    fn unreadable_excerpt_preserves_readable_sibling() {
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file("good.h", "// readable note\n")
+            .file("bad.h", "// unavailable note\n")
+            .build();
+        let path = project.root().join("bad.h");
+        // Retained decoded text cannot stand in for these raw bytes.
+        std::fs::write(&path, b"// unavailable note \xff\n").unwrap();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let pinned = workspace
+            .pin_current_view(&CancellationToken::new())
+            .unwrap();
+        let analyzer = pinned.analyzer().analyzer();
+        std::fs::write(&path, b"// \xff\x00").unwrap();
+        assert!(
+            analyzer
+                .project()
+                .read_source(&project.file("bad.h"))
+                .is_err()
+        );
+
+        let targets = vec!["bad.h".to_string(), "good.h".to_string()];
+        let sources = get_symbol_sources(
+            analyzer,
+            SymbolLookupParams {
+                symbols: targets.clone(),
+            },
+        );
+        let summaries = get_summaries(analyzer, SummariesParams { targets });
+        assert!(
+            !sources.complete && !summaries.complete,
+            "{sources:?} {summaries:?}"
+        );
+        assert!(sources.not_found.is_empty() && summaries.not_found.is_empty());
+        assert_eq!(sources.incomplete.len(), 1);
+        assert_eq!(sources.incomplete[0].target, "bad.h");
+        assert_eq!(
+            sources.incomplete[0].reason,
+            SymbolSourcesIncompleteReason::SourceUnavailable
+        );
+        assert_eq!(
+            summaries.incomplete_reason,
+            Some(SummaryIncompleteReason::SourceUnavailable)
+        );
+        assert_eq!(sources.sources.len(), 1);
+        assert_eq!(sources.sources[0].path, "good.h");
+        assert_eq!(summaries.summaries.len(), 1);
+        assert_eq!(summaries.summaries[0].path, "good.h");
+        assert_eq!(summaries.summaries[0].elements[0].kind, "excerpt");
+    }
 }
 
 #[cfg(test)]

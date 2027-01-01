@@ -351,35 +351,25 @@ impl PythonEnvironmentPublicationEngineExt for PythonEnvironmentPublication {
                 project.as_ref(),
                 file.rel_path(),
             );
-            let max_bytes = crate::analyzer::store::store_language_support(Language::Python)
-                .and_then(|s| s.configuration_input_max_bytes(file.rel_path()));
-            let snapshot = match max_bytes {
-                Some(max_bytes) => owner
-                    .read_file_snapshot_limited(&file, max_bytes)
-                    .map(|snapshot| snapshot.filter(|s| s.bytes().len() <= max_bytes)),
-                None => owner.read_file_snapshot(&file).map(Some),
-            };
-            match snapshot {
-                Ok(Some(snapshot)) => {
+            let support = crate::analyzer::store::store_language_support(Language::Python);
+            match ConfigurationInputRead::classify(support, &file, |max| {
+                read_configuration_snapshot(owner, &file, max)
+            }) {
+                ConfigurationInputRead::Present(snapshot) => {
                     unavailable_paths.remove(&file);
                     configuration.push(WorkspaceConfigurationInput::new(
                         portable(file.rel_path()),
                         snapshot.bytes().to_vec().into_boxed_slice(),
                     ));
                 }
-                Ok(None) => {
-                    unavailable_paths.insert(
-                        file,
-                        crate::analyzer::store::UnavailableConfigurationCause::Oversized,
-                    );
+                ConfigurationInputRead::Oversized(_) => {
+                    unavailable_paths.insert(file, UnavailableConfigurationCause::Oversized);
                 }
-                Err(error) => {
-                    unavailable_paths.insert(
-                        file,
-                        crate::analyzer::store::UnavailableConfigurationCause::from_io_error(
-                            &error,
-                        ),
-                    );
+                ConfigurationInputRead::Failed(cause, _) => {
+                    unavailable_paths.insert(file, cause);
+                }
+                ConfigurationInputRead::Absent => {
+                    unavailable_paths.insert(file, UnavailableConfigurationCause::ReadUnavailable);
                 }
             }
         }

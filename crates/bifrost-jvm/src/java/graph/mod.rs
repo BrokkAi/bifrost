@@ -14,6 +14,7 @@ pub mod hits;
 pub mod inverted;
 pub mod resolver;
 pub mod return_type;
+mod value_scope;
 
 use brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider;
 use brokk_bifrost_core::analyzer::fq_name::FqName;
@@ -49,6 +50,13 @@ impl JavaGraphSource<'_> {
     pub fn structural_members(&self, owner: &FqName, identifier: &str) -> Vec<CodeUnit> {
         self.relational_definitions
             .structural_members(owner, identifier)
+    }
+}
+
+pub(super) fn annotation_name(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    match node.kind() {
+        "annotation" | "marker_annotation" => node.child_by_field_name("name"),
+        _ => None,
     }
 }
 

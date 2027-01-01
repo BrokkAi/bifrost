@@ -3739,6 +3739,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             Member(Node<'tree>),
             ArrayElement,
             Binary(Node<'tree>),
+            Conditional(Node<'tree>),
             Invocation(
                 Node<'tree>,
                 &'callable CSharpStaticCallable,
@@ -3837,6 +3838,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         .insert(binary.id(), (identity, false));
                     values.push((identity, false));
                 }
+                Task::Conditional(conditional) => {
+                    let alternative = values.pop().expect("alternative was evaluated");
+                    let consequence = values.pop().expect("consequence was evaluated");
+                    let result = self.conditional_type(
+                        conditional.child_by_field_name("consequence")?,
+                        conditional.child_by_field_name("alternative")?,
+                        consequence,
+                        alternative,
+                    );
+                    self.expression_types
+                        .borrow_mut()
+                        .insert(conditional.id(), result);
+                    values.push(result);
+                }
                 Task::Evaluate(current) => match current.kind() {
                     "parenthesized_expression" | "checked_expression" => {
                         tasks.push(Task::Evaluate(first_runtime_named_child(current)?));
@@ -3880,6 +3895,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             tasks.push(Task::Binary(current));
                             tasks.push(Task::Evaluate(current.child_by_field_name("right")?));
                             tasks.push(Task::Evaluate(current.child_by_field_name("left")?));
+                        }
+                    }
+                    "conditional_expression" => {
+                        let cached = self.expression_types.borrow().get(&current.id()).copied();
+                        if let Some(result) = cached {
+                            values.push(result);
+                        } else {
+                            tasks.push(Task::Conditional(current));
+                            tasks.push(Task::Evaluate(current.child_by_field_name("alternative")?));
+                            tasks.push(Task::Evaluate(current.child_by_field_name("consequence")?));
                         }
                     }
                     _ => {
@@ -3961,6 +3986,38 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return CoalescingNullness::KnownNonNull;
         }
         CoalescingNullness::Unknown
+    }
+
+    /// The type of `c ? a : b` when neither arm needs a conversion to reach it,
+    /// and whether the result is known non-null: both arms have one type, or
+    /// one arm is `null` or a `throw` and the other has a type that admits it.
+    /// Any other pair converts an arm, or takes its type from the context.
+    fn conditional_type(
+        &self,
+        consequence: Node<'tree>,
+        alternative: Node<'tree>,
+        consequence_value: (Option<CSharpTypeIdentity>, bool),
+        alternative_value: (Option<CSharpTypeIdentity>, bool),
+    ) -> (Option<CSharpTypeIdentity>, bool) {
+        use CoalescingNullness::{KnownNonNull, UntypedNullLiteral};
+        let throws = |arm| unwrap_transparent_value(arm).kind() == "throw_expression";
+        let consequence_nullness = self.coalescing_nullness(consequence, consequence_value);
+        let alternative_nullness = self.coalescing_nullness(alternative, alternative_value);
+        let identity = match (consequence_value.0, alternative_value.0) {
+            (Some(left), Some(right)) if left == right => Some(left),
+            (Some(ty), None) if throws(alternative) => Some(ty),
+            (None, Some(ty)) if throws(consequence) => Some(ty),
+            (Some(ty), None) if alternative_nullness == UntypedNullLiteral => {
+                ty.is_reference_type().then_some(ty)
+            }
+            (None, Some(ty)) if consequence_nullness == UntypedNullLiteral => {
+                ty.is_reference_type().then_some(ty)
+            }
+            _ => None,
+        };
+        let non_null = (throws(consequence) || consequence_nullness == KnownNonNull)
+            && (throws(alternative) || alternative_nullness == KnownNonNull);
+        (identity, identity.is_some() && non_null)
     }
 
     fn coalescing_decision(
@@ -4600,7 +4657,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     return parent.parent()?.child_by_field_name("type");
                 }
                 "return_statement" | "arrow_expression_clause" => return self.return_type,
-                "assignment_expression" if field_matches(parent, "right", node) => {
+                // `y ??= default` takes the underlying type of a nullable `y`.
+                "assignment_expression"
+                    if is_simple_assignment(parent) && field_matches(parent, "right", node) =>
+                {
                     let target = parent.child_by_field_name("left")?;
                     if target.kind() != "identifier" {
                         return None;
@@ -5674,6 +5734,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(base_value) = base_value else {
             return Ok(None);
         };
+        // Both bare names and explicit this/base use the formal receiver.
+        // Other bases already have their own evaluated expression values.
+        let base_value = if Some(base_value) == self.receiver {
+            self.session
+                .add_receiver_read(builder, point, name_node, base_value)?
+        } else {
+            base_value
+        };
         let member = self.member_locator(name_node, declaration.as_ref())?;
         let location = self.session.add_memory_location(
             builder,
@@ -5702,6 +5770,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let Some(base_value) = self.access_base_value(builder, base)? else {
             return Ok(None);
+        };
+        let base_value = if Some(base_value) == self.receiver {
+            self.session
+                .add_receiver_read(builder, point, base, base_value)?
+        } else {
+            base_value
         };
         // One subscript is the element's own index. A multi-dimensional or
         // named subscript names no single index expression, so the location
@@ -5825,7 +5899,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// it: the enclosing type for `this`, a value's declared type spelling for
     /// an instance access, or the identifier itself for a static one.
     fn access_owner_type(&self, base: Node<'tree>) -> Option<Box<str>> {
-        if matches!(base.kind(), "this" | "base") {
+        if base.kind() == "this" {
             return enclosing_type_node(base)
                 .and_then(|owner| declaration_container_name(self.prepared.source(), owner));
         }
@@ -6023,6 +6097,57 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapKind::Unknown,
             detail,
         )
+    }
+
+    /// The value an expression yields when it reads `source` as an rvalue of the
+    /// same type `ty`. A reference keeps its identity. A value type is copied,
+    /// and a type this file cannot classify keeps its dependence without an
+    /// identity claim, so a change to the result leaves `source` alone.
+    fn rvalue_of_same_type(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        ty: CSharpTypeIdentity,
+        source: ValueId,
+    ) -> Result<ValueId, CSharpLoweringError> {
+        let carry = self
+            .language_carry(ty, ty)
+            .expect("a type carries into itself");
+        if matches!(carry, CSharpValueCarry::Alias) {
+            return Ok(source);
+        }
+        let copy = self.value(builder, point, SemanticValueKind::Temporary)?;
+        if matches!(carry, CSharpValueCarry::SameTypeUnknown) {
+            // An `Assignment` here would state that both name one object.
+            self.append_effect(
+                builder,
+                point,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::LanguageDefined,
+                    source,
+                    target: copy,
+                },
+            )?;
+            self.session.record_gap(
+                builder,
+                point,
+                SemanticGapSubject::Value(copy),
+                SemanticCapability::FieldMemory,
+                SemanticGapKind::Unknown,
+                "the type is not declared in this file, so whether its value is copied or shared is unknown",
+            )?;
+        } else {
+            self.emit_carried_value(
+                builder,
+                point,
+                carry,
+                ValueFlowKind::Local,
+                (ty, ty),
+                source,
+                copy,
+            )?;
+        }
+        Ok(copy)
     }
 
     /// Publish a proven carry: the assignment, the edge that says what the
@@ -6326,6 +6451,153 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .deconstructing_assignment(builder, node, left, right, entry, next, scope, stack);
         }
         let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+        let continuation =
+            self.assignment_write(builder, node, left, right, terminal, scope, stack)?;
+        let evaluations =
+            if left.kind() == "identifier" && !self.assigns_implicit_member(node, left) {
+                vec![right]
+            } else {
+                runtime_expression_children(node)
+            };
+        self.session.add_target_edge(builder, continuation, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &evaluations,
+            EdgeTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+
+    /// Whether a simple name in target position writes `this.name`, exactly as
+    /// a member access target does. An object initializer's names are
+    /// initializer members instead, which the assignment does not read.
+    fn assigns_implicit_member(&self, assignment: Node<'tree>, left: Node<'tree>) -> bool {
+        object_initializer_member_target(assignment).is_none()
+            && self.implicit_member(left).is_some()
+    }
+
+    /// `a ??= b` reads `a` and yields it when it is not null. Otherwise it
+    /// evaluates `b`, assigns it to `a` as `a = b` does, and yields the
+    /// assigned value.
+    fn coalescing_assignment(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), CSharpLoweringError> {
+        let left = required_field(node, "left")?;
+        let right = required_field(node, "right")?;
+        let old = self.expression_value(
+            builder,
+            left,
+            expression_value_kind(self.prepared.source(), left),
+        )?;
+        let result = self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )?;
+        let test = self.session.add_node_point(builder, left, Vec::new())?;
+        let kept = self.session.add_node_point(builder, left, Vec::new())?;
+        let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
+        let write = self.session.add_node_point(builder, node, Vec::new())?;
+        let when_kept = EdgeTarget::conditional_true(kept);
+        let when_null = EdgeTarget::conditional_false(right_entry);
+        self.session.add_target_edge(builder, test, when_kept)?;
+        self.session.add_target_edge(builder, test, when_null)?;
+        self.session.add_guard_for_targets(
+            builder,
+            test,
+            GuardPredicate::NullComparison {
+                null_on_true: false,
+            },
+            Some(old),
+            Some(when_kept),
+            Some(when_null),
+        )?;
+        if self
+            .expression_type_identity(left)
+            .is_some_and(CSharpTypeIdentity::is_reference_type)
+        {
+            self.append_effect(
+                builder,
+                kept,
+                SemanticEffect::Assignment {
+                    target: result,
+                    value: old,
+                },
+            )?;
+        } else {
+            // A nullable value type yields its unwrapped value.
+            const UNWRAPPING: &str =
+                "C# null-coalescing assignment target unwrapping is not yet modeled";
+            self.session.append_unproven_language_defined_value_flows(
+                builder,
+                kept,
+                [old],
+                result,
+                UNWRAPPING,
+            )?;
+            self.session.record_gap(
+                builder,
+                kept,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                UNWRAPPING,
+            )?;
+        }
+        self.session.add_target_edge(builder, kept, next)?;
+        let written = self.assignment_write(builder, node, left, right, write, scope, stack)?;
+        if left.kind() == "identifier"
+            && self.implicit_member(left).is_none()
+            && node_text(self.prepared.source(), left)
+                .is_none_or(|name| self.assignment_binding(name, left.start_byte()).is_none())
+        {
+            self.session.record_gap(
+                builder,
+                written,
+                SemanticGapSubject::Point,
+                SemanticCapability::Assignments,
+                SemanticGapKind::Unsupported,
+                "null-coalescing assignment target has no resolved binding or memory location",
+            )?;
+        }
+        self.session.add_target_edge(builder, written, next)?;
+        stack.push(Work::Expression {
+            node: right,
+            entry: right_entry,
+            next: EdgeTarget::normal(write),
+            scope,
+        });
+        stack.push(Work::Expression {
+            node: left,
+            entry,
+            next: EdgeTarget::normal(test),
+            scope,
+        });
+        Ok(())
+    }
+
+    /// Assign the evaluated `right` to `left` at `terminal`, and publish the
+    /// value the assignment expression yields. Returns the point where the
+    /// assignment, including any conversion call, has completed.
+    #[allow(clippy::too_many_arguments)]
+    fn assignment_write(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        left: Node<'tree>,
+        right: Node<'tree>,
+        terminal: ProgramPointId,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<ProgramPointId, CSharpLoweringError> {
         let value = self.expression_value(
             builder,
             right,
@@ -6338,12 +6610,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
 
         let mut continuation = terminal;
-        // A simple name that denotes a member writes `this.name`, exactly as
-        // a member access target does. An object initializer's names are
-        // handled as initializer members below.
-        let implicit_member = object_initializer_member_target(node).is_none()
-            && self.implicit_member(left).is_some();
-        let evaluations = if left.kind() == "identifier" && !implicit_member {
+        if left.kind() == "identifier" && !self.assigns_implicit_member(node, left) {
             let name = node_text(self.prepared.source(), left).ok_or_else(|| {
                 CSharpLoweringError::Invalid("assignment has invalid target range".into())
             })?;
@@ -6438,7 +6705,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     builder, terminal, value, converted, target, decision, alias,
                 )?;
                 continuation = normal;
-                if let Some((point, converted)) = converted {
+                if matches!(decision, ImplicitConversionDecision::UserDefined) {
+                    // The operator's result is in the target, and the
+                    // assignment yields that value, not the operand.
+                    let ty = destination.expect("a user-defined conversion has a resolved target");
+                    let yielded = self.rvalue_of_same_type(builder, normal, ty, target)?;
+                    self.append_effect(
+                        builder,
+                        normal,
+                        SemanticEffect::Assignment {
+                            target: result,
+                            value: yielded,
+                        },
+                    )?;
+                } else if let Some((point, converted)) = converted {
                     self.append_effect(
                         builder,
                         point,
@@ -6484,7 +6764,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 }
             }
-            vec![right]
         } else {
             continuation = self.emit_location_assignment(
                 builder,
@@ -6498,17 +6777,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 Some(result),
                 stack,
             )?;
-            runtime_expression_children(node)
-        };
-        self.session.add_target_edge(builder, continuation, next)?;
-        self.schedule_expressions(
-            builder,
-            entry,
-            &evaluations,
-            EdgeTarget::normal(terminal),
-            scope,
-            stack,
-        )
+        }
+        Ok(continuation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8215,22 +8485,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     alternative,
                     expression_value_kind(self.prepared.source(), alternative),
                 )?;
-                let identity_preserving =
-                    conditional_branches_have_identity_preserving_construction(
-                        consequence,
-                        alternative,
-                        self.prepared.source(),
-                    );
+                let result_type = self.expression_type_identity(node);
                 for (branch, terminal, value) in [
                     (consequence, consequence_terminal, consequence_value),
                     (alternative, alternative_terminal, alternative_value),
                 ] {
+                    let mut selected = value;
+                    if let Some(ty) = result_type {
+                        selected = self.rvalue_of_same_type(builder, terminal, ty, value)?;
+                    } else {
+                        self.session.append_unproven_language_defined_value_flows(
+                            builder,
+                            terminal,
+                            [value],
+                            result,
+                            "a C# conditional branch may run a user-defined conversion",
+                        )?;
+                    }
                     self.conditional_branch_result(
                         builder,
                         branch,
                         terminal,
                         result,
-                        identity_preserving.then_some(value),
+                        result_type.map(|_| selected),
                         next,
                         scope,
                         stack,
@@ -8501,35 +8778,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     .child_by_field_name("operator")
                     .is_some_and(|operator| operator.kind() == "??=") =>
             {
-                // ??= is not a binary update: it conditionally stores after
-                // nullable unwrapping/conversion and yields a value on both
-                // paths. Keep its structured short circuit and explicit gap
-                // until nullable target/result identity is modeled.
-                self.session.record_gap(
-                    builder,
-                    entry,
-                    SemanticGapSubject::Point,
-                    SemanticCapability::Assignments,
-                    SemanticGapKind::Unsupported,
-                    "null-coalescing assignment target flow is not yet lowered",
-                )?;
-                let left = required_field(node, "left")?;
-                let right = required_field(node, "right")?;
-                let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
-                stack.push(Work::Expression {
-                    node: right,
-                    entry: right_entry,
-                    next,
-                    scope,
-                });
-                stack.push(Work::Condition {
-                    node: left,
-                    entry,
-                    when_true: EdgeTarget::conditional_true(next.point),
-                    when_false: EdgeTarget::conditional_false(right_entry),
-                    scope,
-                });
-                Ok(())
+                self.coalescing_assignment(builder, node, entry, next, scope, stack)
             }
             "await_expression" => self.await_expression(builder, node, entry, next, scope, stack),
             "throw_expression" => {
@@ -9240,18 +9489,31 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         for (index, section) in sections.iter().enumerate() {
             has_default |= has_direct_token(*section, "default");
             let (control, statements) = switch_section_children(*section);
-            if control
+            let pattern = control
                 .iter()
-                .any(|child| matches!(child.kind(), "pattern" | "when_clause"))
-            {
+                .copied()
+                .find(|child| child.kind() != "when_clause" && is_pattern_syntax(child.kind()));
+            let guarded = control.iter().any(|child| child.kind() == "when_clause");
+            let has_non_constant_pattern = control.iter().any(|child| {
+                child.kind() != "when_clause"
+                    && is_pattern_syntax(child.kind())
+                    && (child.kind() != "constant_pattern" || is_untyped_positional_pattern(*child))
+            });
+            if guarded || has_non_constant_pattern {
                 self.session.record_gap(
                     builder,
                     entries[index],
                     SemanticGapSubject::Point,
                     SemanticCapability::NormalControlFlow,
                     SemanticGapKind::Unsupported,
-                    "switch pattern and when-clause matching require type refinement",
+                    if guarded {
+                        "switch pattern and when-clause matching require type refinement"
+                    } else {
+                        "switch pattern selection is not lowered"
+                    },
                 )?;
+            }
+            if guarded {
                 self.session.record_gap(
                     builder,
                     entries[index],
@@ -9268,11 +9530,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
             // The grammar gives each label its own section. Adjacent empty
             // sections fall through to the body without binding another label.
-            let selected = if let Some(pattern) = control
-                .iter()
-                .copied()
-                .find(|child| child.kind() != "when_clause" && is_pattern_syntax(child.kind()))
-            {
+            let selected = if let Some(pattern) = pattern {
                 self.pattern_operation_gaps(builder, dispatch, pattern)?;
                 self.establish_pattern_bindings(builder, pattern, value, input, entries[index])?
             } else {
@@ -10091,21 +10349,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             },
         )?;
 
-        // A call observes its arguments before its own effects. Materialize
-        // by-value copies at a preceding point so scalar payloads, as well
-        // as copied member contents, already exist at the call boundary.
-        let argument_copy = if exact.as_ref().is_some_and(|(_, identities)| {
-            identities
-                .iter()
-                .any(|identity| identity.same_type_copy().is_some())
-        }) {
-            let point = self.session.add_node_point(builder, node, Vec::new())?;
-            self.session
-                .add_target_edge(builder, point, EdgeTarget::normal(invoke))?;
-            point
-        } else {
-            invoke
-        };
+        let mut copies = Vec::new();
         let arguments = call_arguments(node);
         let mut argument_nodes = Vec::with_capacity(arguments.len());
         let mut argument_values = Vec::with_capacity(arguments.len());
@@ -10142,6 +10386,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if let Some((_, identities)) = &exact {
                 let identity = identities[ordinal];
                 if let Some(kind) = identity.same_type_copy() {
+                    let argument_copy = self.session.add_node_point(builder, node, Vec::new())?;
+                    copies.push((argument_nodes.len(), argument_copy));
                     let copied =
                         self.value(builder, argument_copy, SemanticValueKind::Temporary)?;
                     self.emit_carried_value(
@@ -10279,6 +10525,23 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
 
+        // Each by-value argument is copied as soon as its expression finishes,
+        // before later arguments can mutate its storage. Schedule the suffixes
+        // backwards on the work stack, keeping named arguments in source order.
+        let mut continuation = EdgeTarget::normal(invoke);
+        for (end, copy) in copies.into_iter().rev() {
+            self.schedule_expressions(
+                builder,
+                copy,
+                &argument_nodes[end..],
+                continuation,
+                scope,
+                stack,
+            )?;
+            argument_nodes.truncate(end);
+            continuation = EdgeTarget::normal(copy);
+        }
+
         if function.is_some_and(|function| function.kind() == "conditional_access_expression") {
             let function = function.expect("guarded conditional function");
             let condition = required_field(function, "condition")?;
@@ -10302,7 +10565,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 builder,
                 conditional_entry,
                 &evaluations,
-                EdgeTarget::normal(argument_copy),
+                continuation,
                 scope,
                 stack,
             )?;
@@ -10325,14 +10588,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             evaluations.push(function);
         }
         evaluations.extend(argument_nodes);
-        self.schedule_expressions(
-            builder,
-            entry,
-            &evaluations,
-            EdgeTarget::normal(argument_copy),
-            scope,
-            stack,
-        )
+        self.schedule_expressions(builder, entry, &evaluations, continuation, scope, stack)
     }
 
     fn await_expression(
@@ -10552,11 +10808,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if captured.is_empty() {
             return Ok(false);
         }
-        let environment = self.session.add_allocation(
+        // Local functions all allocate at the enclosing body's entry point, so
+        // the point's mapping is not injective. Identify each environment by
+        // its callable's own source mapping.
+        let (source, evidence) = builder.value_provenance(result);
+        let environment = self.session.add_allocation_at_mapping(
             builder,
             point,
             result,
             AllocationKind::ClosureEnvironment,
+            PointMetadata { source, evidence },
         )?;
         let metadata = self.metadata(point)?;
         self.append_effect(
@@ -12252,29 +12513,6 @@ fn is_intrinsic_object_construction(node: Node<'_>, source: &str) -> bool {
         })
 }
 
-fn conditional_branches_have_identity_preserving_construction(
-    consequence: Node<'_>,
-    alternative: Node<'_>,
-    source: &str,
-) -> bool {
-    if consequence.kind() != "object_creation_expression"
-        || alternative.kind() != "object_creation_expression"
-    {
-        return false;
-    }
-    let Some(consequence_type) = consequence.child_by_field_name("type") else {
-        return false;
-    };
-    let Some(alternative_type) = alternative.child_by_field_name("type") else {
-        return false;
-    };
-    let consequence_type =
-        brokk_bifrost_csharp::syntax::csharp_type_node_identity(consequence_type, source);
-    !consequence_type.is_empty()
-        && consequence_type
-            == brokk_bifrost_csharp::syntax::csharp_type_node_identity(alternative_type, source)
-}
-
 fn switch_section_children(section: Node<'_>) -> (Vec<Node<'_>>, Vec<Node<'_>>) {
     let mut control = Vec::new();
     let mut statements = Vec::new();
@@ -12301,11 +12539,15 @@ fn pattern_runs_user_operations(pattern: Node<'_>) -> bool {
         matches!(
             node.kind(),
             "recursive_pattern" | "list_pattern" | "parenthesized_variable_designation"
-        ) || (node.kind() == "constant_pattern"
-            && named_children(node)
-                .iter()
-                .any(|child| child.kind() == "tuple_expression"))
+        ) || is_untyped_positional_pattern(node)
     })
+}
+
+fn is_untyped_positional_pattern(node: Node<'_>) -> bool {
+    node.kind() == "constant_pattern"
+        && named_children(node)
+            .iter()
+            .any(|child| child.kind() == "tuple_expression")
 }
 
 fn switch_expression_arm_pattern(arm: Node<'_>) -> Node<'_> {
@@ -13171,6 +13413,50 @@ mod tests {
                     }),
                     "{form}: the guard arm names its edge: {arm:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#13158: switch sections without when silently skipped pattern selection gaps")]
+    fn switch_section_pattern_gaps_distinguish_matching_from_guard_evaluation() {
+        let selection = Some("switch pattern selection is not lowered");
+        let operations = Some(PATTERN_OPERATIONS_GAP);
+        for (label, normal, exceptional) in [
+            ("case 1:", None, None),
+            (r#"case "a":"#, None, None),
+            ("case MyEnum.A:", None, None),
+            ("case int n:", selection, None),
+            ("case Point { X: var x }:", selection, operations),
+            ("case (1, 2):", selection, operations),
+            (
+                "case string s when s.Length > 0:",
+                Some("switch pattern and when-clause matching require type refinement"),
+                Some("switch when-clause evaluation failures are not lowered"),
+            ),
+            ("default:", None, None),
+        ] {
+            let source = format!(
+                "class C {{ static void F(object o) {{ switch (o) {{ {label} break; }} }} }}"
+            );
+            let procedures = lower(&source);
+            let [procedure] = procedures.as_slice() else {
+                panic!("one procedure for {label}");
+            };
+            for (capability, expected) in [
+                (SemanticCapability::NormalControlFlow, normal),
+                (SemanticCapability::ExceptionalControlFlow, exceptional),
+            ] {
+                let actual = procedure
+                    .gaps
+                    .iter()
+                    .filter(|gap| gap.capability == capability)
+                    .map(|gap| {
+                        assert_eq!(gap.kind, SemanticGapKind::Unsupported, "{label}");
+                        &*gap.detail
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected.as_slice(), "{label} {capability:?}");
             }
         }
     }
@@ -14082,6 +14368,37 @@ mod tests {
                     }
                 )),
             "an object initializer must publish the field store"
+        );
+    }
+
+    #[test]
+    fn by_reference_struct_arguments_keep_their_storage() {
+        let procedures = lower(
+            "struct S { public int Value; }
+             class C {
+                 static void Read(in S x) {}
+                 static void Update(ref S x) {}
+                 static void Write(out S x) { x = default; }
+                 static void Run(S x) { Read(in x); Update(ref x); Write(out x); }
+             }",
+        );
+        let run = procedures.iter().find(|p| p.call_sites.len() == 3).unwrap();
+        for call in &run.call_sites {
+            let argument = &call.arguments[0];
+            assert_eq!(
+                *argument,
+                SemanticCallArgument::unclassified(argument.value)
+            );
+        }
+        assert!(
+            !run.points
+                .iter()
+                .flat_map(|p| &p.events)
+                .any(|event| matches!(
+                    event.effect,
+                    SemanticEffect::ValueFlow { kind: ValueFlowKind::Transfer(transfer), .. }
+                        if transfer.kind == TransferKind::AggregateCopy
+                ))
         );
     }
 

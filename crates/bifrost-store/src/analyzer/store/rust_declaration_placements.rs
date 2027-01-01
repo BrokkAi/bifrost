@@ -14,6 +14,7 @@ use rusqlite::{Connection, params};
 use super::super::declaration_placements::{
     DeclarationPlacementOverlay, DeclarationPlacementProvider, FileDeclarationPlacementRead,
     FileDeclarationPlacements, NamedDeclarationMounts, OverlayPlacementSource,
+    SourceDeclarationPlacements, SourceFileTestScope,
 };
 use super::super::{
     AnalyzerStore, HydratedMountedCandidateRow, Result, StoreError, StoreLanguageAdapter,
@@ -23,6 +24,7 @@ use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::semantic::read_ledger::{LookupKind, LookupQuestion, ReadKey};
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
+use super::source_placements::RustSourcePlacementIndex;
 use super::{crate_key_from_row, derivation_identity, stable_path};
 
 #[path = "rust_declaration_placements_overlay.rs"]
@@ -218,6 +220,37 @@ pub struct RustDeclarationPlacementProvider;
 pub static RUST_DECLARATION_PLACEMENT_PROVIDER: RustDeclarationPlacementProvider =
     RustDeclarationPlacementProvider;
 
+fn file_declaration_placement_read(read: RustFilePlacementRead) -> FileDeclarationPlacementRead {
+    match read {
+        RustFilePlacementRead::Complete(placements) => FileDeclarationPlacementRead::Complete(
+            Arc::new(RustFileDeclarationPlacements(placements)),
+        ),
+        RustFilePlacementRead::Gap => FileDeclarationPlacementRead::Gap {
+            reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap,
+        },
+    }
+}
+
+impl SourceDeclarationPlacements for RustSourcePlacementIndex {
+    fn placements_for_file(&self, rel_path: &Path) -> FileDeclarationPlacementRead {
+        file_declaration_placement_read(RustSourcePlacementIndex::placements_for_file(
+            self, rel_path,
+        ))
+    }
+
+    fn file_test_scope(&self, rel_path: &Path) -> SourceFileTestScope {
+        use super::source_placements::RustSourceFileTestScope as Scope;
+        match RustSourcePlacementIndex::file_test_scope(self, rel_path) {
+            Scope::Production => SourceFileTestScope::Production,
+            Scope::TestOnly => SourceFileTestScope::TestOnly,
+            Scope::Inactive => SourceFileTestScope::Inactive,
+            Scope::Undecided => SourceFileTestScope::Undecided,
+            Scope::Unmounted => SourceFileTestScope::Unmounted,
+            Scope::Unknown => SourceFileTestScope::Unknown,
+        }
+    }
+}
+
 fn downcast_rust_overlay(
     overlay: Option<&dyn DeclarationPlacementOverlay>,
 ) -> Option<&RustOverlayPlacementDelta> {
@@ -258,16 +291,19 @@ impl DeclarationPlacementProvider for RustDeclarationPlacementProvider {
         let overlay = downcast_rust_overlay(overlay);
         Ok(store
             .rust_declaration_placements_with_overlay(snapshots, rel_path, overlay)?
-            .map(|read| match read {
-                RustFilePlacementRead::Complete(placements) => {
-                    FileDeclarationPlacementRead::Complete(Arc::new(RustFileDeclarationPlacements(
-                        placements,
-                    )))
-                }
-                RustFilePlacementRead::Gap => FileDeclarationPlacementRead::Gap {
-                    reason: brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustPlacementGap,
-                },
-            }))
+            .map(file_declaration_placement_read))
+    }
+
+    fn source_placements(
+        &self,
+        store: &dyn brokk_bifrost_resolution::store_api::AnalyzerStoreApi,
+        snapshots: &WorkspaceSnapshots,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<Option<Arc<dyn SourceDeclarationPlacements>>> {
+        let store = concrete_placement_store(store.as_store_any())?;
+        Ok(Some(
+            store.rust_source_placement_index(snapshots, cancellation)?,
+        ))
     }
 
     fn mounts_for_name_with_overlay(
@@ -544,6 +580,48 @@ fn parse_naming_components(raw: &str) -> Result<Vec<String>> {
         .map_err(|error| StoreError::corrupt(format!("invalid Rust file naming JSON: {error}")))
 }
 
+/// The module and crate-root package components of one placement: the file
+/// mounted at `crate::<tail>` by the target whose root file is `root_rel_path`.
+/// `root_package` and `root_crate_root` are the root file's naming components.
+///
+/// An ordinary `mod` mount is a physically shared submodule. A `#[path]` or
+/// `include!` mount below the root is one only when the target's submodules
+/// live under a shared kind-level root and the mounted file's own naming
+/// (`source_naming`: its package and crate-root components) already places it
+/// at that root plus `tail`. `source_naming` is asked only in that case, and a
+/// file without naming is not shared. Published placements and the source walk
+/// index both name their placements through this one rule.
+pub(super) fn placement_name_components<S: AsRef<[String]>, E>(
+    root_rel_path: &Path,
+    root_package: &[String],
+    root_crate_root: &[String],
+    tail: &[String],
+    mount_kind: u8,
+    source_naming: impl FnOnce() -> std::result::Result<Option<(S, S)>, E>,
+) -> std::result::Result<(Vec<String>, Vec<String>), E> {
+    let mut shared_target_submodule = mount_kind == 0;
+    if !shared_target_submodule && !tail.is_empty() {
+        let shared_root =
+            rust_submodule_root_components(root_rel_path, root_package, root_crate_root);
+        if shared_root != root_crate_root
+            && let Some((source_package, source_crate_root)) = source_naming()?
+        {
+            let source_package = source_package.as_ref();
+            shared_target_submodule = source_crate_root.as_ref() == shared_root
+                && source_package.len() == shared_root.len() + tail.len()
+                && source_package[..shared_root.len()] == *shared_root
+                && source_package[shared_root.len()..] == *tail;
+        }
+    }
+    Ok(rust_container_placement_prefixes(
+        root_rel_path,
+        root_package,
+        root_crate_root,
+        tail,
+        shared_target_submodule,
+    ))
+}
+
 /// A complete reconciliation can still leave a file's placement open.
 #[doc(hidden)]
 pub enum RustFilePlacementRead {
@@ -608,34 +686,24 @@ pub(in crate::analyzer::store) fn placements_for_file_with_overlay(
                 (Some(root_rel_path), Some(root_package_json), Some(root_crate_root_json)) => {
                     let root_package = parse_naming_components(&root_package_json)?;
                     let root_crate_root = parse_naming_components(&root_crate_root_json)?;
-                    let mut shared_target_submodule = mount_kind == 0;
-                    if !shared_target_submodule
-                        && !tail.is_empty()
-                        && let (Some(source_package_json), Some(source_crate_root_json)) =
-                            (source_package_json, source_crate_root_json)
-                    {
-                        let shared_root = rust_submodule_root_components(
-                            Path::new(&root_rel_path),
-                            &root_package,
-                            &root_crate_root,
-                        );
-                        if shared_root != root_crate_root.as_slice() {
-                            let source_package = parse_naming_components(&source_package_json)?;
-                            let source_crate_root =
-                                parse_naming_components(&source_crate_root_json)?;
-                            shared_target_submodule = source_crate_root.as_slice() == shared_root
-                                && source_package.len() == shared_root.len() + tail.len()
-                                && source_package[..shared_root.len()] == *shared_root
-                                && source_package[shared_root.len()..] == *tail;
-                        }
-                    }
-                    rust_container_placement_prefixes(
+                    placement_name_components(
                         Path::new(&root_rel_path),
                         &root_package,
                         &root_crate_root,
                         tail,
-                        shared_target_submodule,
-                    )
+                        mount_kind,
+                        || -> Result<Option<(Vec<String>, Vec<String>)>> {
+                            let (Some(source_package_json), Some(source_crate_root_json)) =
+                                (source_package_json, source_crate_root_json)
+                            else {
+                                return Ok(None);
+                            };
+                            Ok(Some((
+                                parse_naming_components(&source_package_json)?,
+                                parse_naming_components(&source_crate_root_json)?,
+                            )))
+                        },
+                    )?
                 }
                 _ if row.get::<_, String>(11)? == "detached" => {
                     let fallback = std::slice::from_ref(&crate_name);

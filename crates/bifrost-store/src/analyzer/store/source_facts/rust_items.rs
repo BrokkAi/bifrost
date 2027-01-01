@@ -282,6 +282,86 @@ pub fn insert_rust_item_source_facts_tx(
         return Ok(());
     }
     let item_facts = &facts.rust_items;
+    // Type headers go before the items that name them. SQLite skips the child
+    // probe of an insert into a referenced table (`FkIfZero`) only while no
+    // deferred foreign key violation is pending. For the self-referencing
+    // macro input tokens, that probe scans the invocation's earlier tokens
+    // before the store's first ANALYZE, quadratic in its size (#21518).
+    let mut type_headers = Vec::new();
+    for row in facts.rust_types.iter() {
+        check_cancelled(cancellation)?;
+        let (leading_absolute, unsupported_occurrence, unsupported, compound, parameters) =
+            match &row.shape {
+                RustTypeSourceShape::Path {
+                    leading_absolute, ..
+                } => (Some(i64::from(*leading_absolute)), None, None, None, None),
+                RustTypeSourceShape::Unsupported {
+                    occurrence,
+                    syntax_kind,
+                } => (None, Some(*occurrence), Some(syntax_kind), None, None),
+                RustTypeSourceShape::Compound {
+                    occurrence,
+                    type_parameters,
+                    ..
+                } => (None, None, None, Some(*occurrence), *type_parameters),
+            };
+        let inline_occurrence = facts.occurrences.occurrence(row.occurrence);
+        let inline_unsupported_occurrence =
+            (unsupported_occurrence).map(|id| facts.occurrences.occurrence(id));
+        let inline_compound_occurrence = (compound).map(|id| facts.occurrences.occurrence(id));
+        let inline_type_parameters_occurrence =
+            (parameters).map(|id| facts.occurrences.occurrence(id));
+        type_headers.push((
+            blob_id,
+            i64::from(row.occurrence.get()),
+            path_kind(&row.shape),
+            leading_absolute,
+            unsupported_occurrence.map(|id| i64::from(id.get())),
+            unsupported,
+            compound.map(|id| i64::from(id.get())),
+            parameters.map(|id| i64::from(id.get())),
+            usize_to_i64(inline_occurrence.range.start_byte)?,
+            usize_to_i64(inline_occurrence.range.end_byte)?,
+            crate::analyzer::store::source_facts::provenance_code(inline_occurrence.provenance),
+            inline_unsupported_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
+                .transpose()?,
+            inline_unsupported_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
+                .transpose()?,
+            inline_unsupported_occurrence.map(|occurrence| {
+                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
+            }),
+            inline_compound_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
+                .transpose()?,
+            inline_compound_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
+                .transpose()?,
+            inline_compound_occurrence.map(|occurrence| {
+                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
+            }),
+            inline_type_parameters_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
+                .transpose()?,
+            inline_type_parameters_occurrence
+                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
+                .transpose()?,
+            inline_type_parameters_occurrence.map(|occurrence| {
+                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
+            }),
+        ));
+    }
+    super::insert_rows(
+        tx,
+        "INSERT INTO source_rust_types(
+           blob_id, occurrence_id, path_kind, leading_absolute, unsupported_occurrence_id, unsupported_syntax_kind, compound_occurrence_id, type_parameters_occurrence_id, start_byte, end_byte, provenance, unsupported_start_byte, unsupported_end_byte, unsupported_provenance, compound_start_byte, compound_end_byte, compound_provenance, type_parameters_start_byte, type_parameters_end_byte, type_parameters_provenance
+         ) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &type_headers,
+        cancellation,
+    )?;
+
     let mut syntax = Vec::new();
     // Most occurrence ids below are either looked up in the arena for their
     // inline span or are foreign keys to rows whose ids were. The rest are
@@ -979,81 +1059,6 @@ pub fn insert_rust_item_source_facts_tx(
         cancellation,
     )?;
 
-    let mut type_headers = Vec::new();
-    for row in facts.rust_types.iter() {
-        check_cancelled(cancellation)?;
-        let (leading_absolute, unsupported_occurrence, unsupported, compound, parameters) =
-            match &row.shape {
-                RustTypeSourceShape::Path {
-                    leading_absolute, ..
-                } => (Some(i64::from(*leading_absolute)), None, None, None, None),
-                RustTypeSourceShape::Unsupported {
-                    occurrence,
-                    syntax_kind,
-                } => (None, Some(*occurrence), Some(syntax_kind), None, None),
-                RustTypeSourceShape::Compound {
-                    occurrence,
-                    type_parameters,
-                    ..
-                } => (None, None, None, Some(*occurrence), *type_parameters),
-            };
-        let inline_occurrence = facts.occurrences.occurrence(row.occurrence);
-        let inline_unsupported_occurrence =
-            (unsupported_occurrence).map(|id| facts.occurrences.occurrence(id));
-        let inline_compound_occurrence = (compound).map(|id| facts.occurrences.occurrence(id));
-        let inline_type_parameters_occurrence =
-            (parameters).map(|id| facts.occurrences.occurrence(id));
-        type_headers.push((
-            blob_id,
-            i64::from(row.occurrence.get()),
-            path_kind(&row.shape),
-            leading_absolute,
-            unsupported_occurrence.map(|id| i64::from(id.get())),
-            unsupported,
-            compound.map(|id| i64::from(id.get())),
-            parameters.map(|id| i64::from(id.get())),
-            usize_to_i64(inline_occurrence.range.start_byte)?,
-            usize_to_i64(inline_occurrence.range.end_byte)?,
-            crate::analyzer::store::source_facts::provenance_code(inline_occurrence.provenance),
-            inline_unsupported_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
-                .transpose()?,
-            inline_unsupported_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
-                .transpose()?,
-            inline_unsupported_occurrence.map(|occurrence| {
-                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
-            }),
-            inline_compound_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
-                .transpose()?,
-            inline_compound_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
-                .transpose()?,
-            inline_compound_occurrence.map(|occurrence| {
-                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
-            }),
-            inline_type_parameters_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.start_byte))
-                .transpose()?,
-            inline_type_parameters_occurrence
-                .map(|occurrence| usize_to_i64(occurrence.range.end_byte))
-                .transpose()?,
-            inline_type_parameters_occurrence.map(|occurrence| {
-                crate::analyzer::store::source_facts::provenance_code(occurrence.provenance)
-            }),
-        ));
-    }
-    super::insert_rows(
-        tx,
-        "INSERT INTO source_rust_types(
-           blob_id, occurrence_id, path_kind, leading_absolute, unsupported_occurrence_id, unsupported_syntax_kind, compound_occurrence_id, type_parameters_occurrence_id, start_byte, end_byte, provenance, unsupported_start_byte, unsupported_end_byte, unsupported_provenance, compound_start_byte, compound_end_byte, compound_provenance, type_parameters_start_byte, type_parameters_end_byte, type_parameters_provenance
-         ) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        &type_headers,
-        cancellation,
-    )?;
-
     let mut type_children = Vec::new();
     for row in &facts.rust_types {
         check_cancelled(cancellation)?;
@@ -1260,4 +1265,113 @@ pub fn read_rust_macro_argument_attributes(
         return Ok(None);
     }
     Ok(Some(attributes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::source_facts::{SourceDeclarationLinks, insert_source_facts_tx};
+    use super::super::super::{AnalyzerStore, SourceFactWriterKind};
+    use crate::CancellationToken;
+    use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// VM steps of the macro input token inserts and the token rows stored
+    /// when a cold store takes the source facts of one Rust file.
+    fn token_insert_vm_steps(source: String) -> (u64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(dir.path().canonicalize().unwrap(), "src/lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let parsed = brokk_bifrost_rust::declarations::parse_rust_file(&file, &source, &tree);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(move |conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1,printf('%040x',1),'rust',0)", []).unwrap();
+            tx.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete,source_facts_version,publication_witness,declaration_visibility_version) VALUES(1,'rust',0,'',0,0,0,0,0,0,0,0,1,?1,1,?2)", rusqlite::params![brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(Language::Rust).facts_version, brokk_bifrost_core::analyzer::source_facts::SOURCE_DECLARATION_VISIBILITY_VERSION]).unwrap();
+            // Cumulative VM steps last seen per prepared token insert.
+            let seen = Arc::new(Mutex::new(HashMap::<usize, u64>::new()));
+            let observed = Arc::clone(&seen);
+            let listener = attach_listener(
+                &tx,
+                Arc::new(move |event| {
+                    if let ListenerEvent::Profile { statement, sql: Some(sql), .. } = event
+                        && sql.starts_with("INSERT INTO source_rust_macro_input_tokens")
+                    {
+                        // SAFETY: SQLite passes the live statement that just finished.
+                        let steps = unsafe {
+                            rusqlite::ffi::sqlite3_stmt_status(
+                                statement as *mut rusqlite::ffi::sqlite3_stmt,
+                                rusqlite::ffi::SQLITE_STMTSTATUS_VM_STEP,
+                                0,
+                            )
+                        };
+                        observed
+                            .lock()
+                            .unwrap()
+                            .insert(statement, u64::try_from(steps).unwrap());
+                    }
+                }),
+            );
+            insert_source_facts_tx(
+                Some(SourceFactWriterKind::Rust),
+                &tx,
+                1,
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    Language::Rust,
+                ),
+                parsed.source_facts.as_ref().unwrap(),
+                SourceDeclarationLinks::default(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            drop(listener);
+            let rows: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM source_rust_macro_input_tokens WHERE blob_id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let steps = seen.lock().unwrap().values().sum();
+            (steps, rows)
+        })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21518: pending items->types deferred FK made each macro input token insert scan its invocation's earlier tokens"
+    )]
+    fn cold_macro_input_token_inserts_stay_linear_in_invocation_size() {
+        // Items name the types in their signatures; one invocation holds the
+        // tokens. Any deferred violation pending at the token insert turns the
+        // self-referencing token foreign key into a scan of the invocation.
+        let source = |arguments: usize| {
+            format!(
+                "pub struct Input;\npub struct Output;\npub fn convert(value: Input) -> Output {{\n    let _ = items!({});\n    Output\n}}\n",
+                vec!["value"; arguments].join(", ")
+            )
+        };
+        let (small_steps, small_rows) = token_insert_vm_steps(source(1_000));
+        let (large_steps, large_rows) = token_insert_vm_steps(source(2_000));
+        assert!(small_rows > 1_900, "{small_rows} token rows");
+        assert!(
+            large_rows > 2 * small_rows - 10,
+            "{small_rows} then {large_rows} token rows"
+        );
+        assert!(
+            small_steps > 0,
+            "the token inserts ran under the listener: {small_steps} VM steps"
+        );
+        // Twice the tokens cost about twice the steps; the quadratic scan cost
+        // about four times as many.
+        assert!(
+            large_steps * 2 < small_steps * 5,
+            "token insert VM steps grew from {small_steps} for {small_rows} rows to {large_steps} for {large_rows} rows"
+        );
+    }
 }

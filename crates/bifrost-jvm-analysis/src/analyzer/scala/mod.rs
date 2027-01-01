@@ -935,6 +935,10 @@ fn build_scala_project_types_from_frontier(
 
 #[derive(Clone)]
 pub struct ScalaAnalyzer {
+    scalar_shadows: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache<
+        [u8; 32],
+        scalar::ScalaScalarShadows,
+    >,
     inner: TreeSitterAnalyzer<ScalaAdapter>,
     java_config: JvmAnalyzerConfig,
     selection_authority: Arc<crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority>,
@@ -1291,6 +1295,17 @@ fn new_scala_dead_code_authority(
 }
 
 impl ScalaAnalyzer {
+    fn scalar_shadows_for(
+        &self,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<scalar::ScalaScalarShadows>> {
+        // Pure syntax, with no workspace reads or incompleteness to replay.
+        self.scalar_shadows
+            .get_or_insert_with(prepared.source_sha256(), || {
+                scalar::ScalaScalarShadows::collect(prepared)
+            })
+    }
+
     /// The slot of a new generation: it holds this generation's external index
     /// as a candidate until the first read there finds its inputs unchanged
     /// (#12745). Called for every generation, including one in which no file of
@@ -1615,6 +1630,14 @@ impl ScalaAnalyzer {
             dead_code_usage_edges: new_scala_dead_code_authority(&budget, memo_budget),
             project_types_build_count: Arc::new(AtomicUsize::new(0)),
             scala_query_file_facts_touched: Arc::new(AtomicUsize::new(0)),
+            scalar_shadows:
+                brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_byte_cap(
+                    &budget,
+                    "scala.scalar_shadows",
+                    memo_budget / 32,
+                    |_| 0,
+                    scalar::ScalaScalarShadows::heap_bytes,
+                ),
             scala_source_facts_by_file: new_scala_source_facts_cache_budgeted(
                 &budget,
                 memo_budget / 8,
@@ -2837,7 +2860,8 @@ impl IAnalyzer for ScalaAnalyzer {
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
         prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
     ) -> Option<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarBindings> {
-        Some(scala_declared_scalar_types(procedure, prepared))
+        let shadows = self.scalar_shadows_for(prepared);
+        Some(scalar::declared_with_shadows(procedure, prepared, &shadows))
     }
 
     delegate_inner_procedure_fact_methods!();
@@ -4278,6 +4302,215 @@ mod changed_content_usage_tests {
                 .expect("unchanged disk publication")
                 .facts
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23465: a warm Scala scalar index must follow edited source"
+    )]
+    fn scala_scalar_shadows_follow_prepared_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "Sample.scala");
+        let mut source = String::from("object Sample { def f(x: Int) = x }");
+        file.write(&source).unwrap();
+        let analyzer =
+            ScalaAnalyzer::new(Arc::new(TestProject::new(root.clone(), Language::Scala)));
+        let prepare = || {
+            let snapshot =
+                ScalaAnalyzer::new(Arc::new(TestProject::new(root.clone(), Language::Scala)));
+            let scope = AnalyzerQueryScope::new(&snapshot);
+            snapshot
+                .inner
+                .prepared_syntax(scope.token(), &file)
+                .unwrap()
+        };
+        let before = prepare();
+        let warm = analyzer.scalar_shadows_for(&before);
+        assert!(Arc::ptr_eq(&warm, &analyzer.scalar_shadows_for(&before)));
+        let scalar =
+            |syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+             name: &str| {
+                let byte = syntax.source().rfind(name).unwrap();
+                let ty = syntax
+                    .tree()
+                    .root_node()
+                    .named_descendant_for_byte_range(byte, byte + name.len())
+                    .unwrap();
+                crate::analyzer::scala::scalar::scala_scalar_type_for_type(
+                    &analyzer.scalar_shadows_for(syntax),
+                    syntax.source(),
+                    ty,
+                )
+            };
+        assert!(scalar(&before, "Int").is_some());
+        source.insert_str(0, "class Int\n");
+        file.write(&source).unwrap();
+        assert!(scalar(&prepare(), "Int").is_none());
+
+        // #23632: a member only shadows a bare scalar where it can be visible.
+        let member_cases = [
+            ("trait Base { type Int; def f(x: Int) = x }", false),
+            (
+                "trait Base { type Int }; class Use extends Base { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "trait Base { type Int }; class Use extends Base { def f(x: Int) = x }; object Unrelated { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "class Base { class Int }; class Use extends Base { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; trait Mid extends Base; object Use extends Mid { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; class Use extends Unknown { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; trait Use { self: Base => def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; object Use { val u = new Base { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; class Mix; class Use extends Mix with Base { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "class Outer { class Int; object Use { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "object Outer { type Int = Long; class Use { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "object Use { def g = { class Int; def f(x: Int) = x; () } }",
+                false,
+            ),
+            (
+                "package object p { class Int }; package p { object Use { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "trait Base { class Int }; package object p extends Base {}; package p { object Use { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "object Names { class Int }; import Names.Int; object Use { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "object Names { class Int }; import Names._; object Use { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "object Names { class Int }; import Names.*; object Use { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "object Names { class Int }; import Names.{_}; object Use { def f(x: Int) = x }",
+                false,
+            ),
+            (
+                "object Names { class Int }; package object p { export Names.* }; package p { object Use { def f(x: Int) = x } }",
+                false,
+            ),
+            (
+                "object Use { def g = { class Int; () }; def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "object Names { class Int }; class Use { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "class Names { class Int }; object Use { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "trait Names { type Int = Long }; object Use { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "class Use { class Int }; object Use { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "object Use { class Int }; class Use { def f(x: Int) = x }",
+                true,
+            ),
+            (
+                "trait Base { class Int }; class Child extends Base; object Use { def f(x: Int) = x }",
+                true,
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (source, builtin) in member_cases {
+            file.write(source).unwrap();
+            let syntax = prepare();
+            assert!(!syntax.tree().root_node().has_error(), "{source}");
+            if scalar(&syntax, "Int").is_some() != builtin {
+                mismatches.push((source, builtin));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+
+        // Qualified parameters can leave the whole procedure partial in policy.
+        // Check the written type directly across edits to the same file.
+        let cases = [
+            (
+                "object V { def h(xs: List[Int]) = xs.foreach: scala =>\n    ()\n}",
+                "scala.Int",
+                false,
+            ),
+            ("", "scala.`Int`", true),
+            ("object scala", "scala.`Int`", false),
+            (
+                "package scala.collection\nobject V { private[scala] def g = 1 }",
+                "scala.Int",
+                true,
+            ),
+            ("object V { val m = scala.Int.MaxValue }", "scala.Int", true),
+            (
+                "object V { @scala.annotation.tailrec def g(n: Int): Int = if (n == 0) 0 else g(n - 1) }",
+                "scala.Int",
+                true,
+            ),
+            ("import scala.Int", "scala.Int", true),
+            ("package scala.collection", "scala.Int", true),
+            ("object V { val t = scala.util.Try(1) }", "scala.Int", true),
+            (
+                "package p { package scala { class Int } }",
+                "scala.Int",
+                false,
+            ),
+            ("package p\npackage scala", "scala.Int", false),
+            ("object V { val scala = 1 }", "scala.Int", false),
+            ("object scala", "_root_.scala.Int", true),
+            ("object Int", "_root_.scala.Int.type", false),
+        ];
+        let samples = cases.into_iter().map(|(prefix, ty, builtin)| {
+            (
+                format!("{prefix}\nobject Sample {{ def f(x: {ty}) = x }}"),
+                ty,
+                builtin,
+            )
+        });
+        let self_alias = "object O { scala => class Int { def <(n: _root_.scala.Int) = false }; def f(x: scala.Int) = x }";
+        for (source, ty, builtin) in samples.chain([(self_alias.to_owned(), "scala.Int", false)]) {
+            file.write(&source).unwrap();
+            let syntax = prepare();
+            assert!(!syntax.tree().root_node().has_error(), "{source}");
+            assert_eq!(scalar(&syntax, ty).is_some(), builtin, "{source}");
+        }
     }
 
     #[test]

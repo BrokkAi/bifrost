@@ -1842,8 +1842,19 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
         ),
         tool_descriptor(
             "file_graph",
-            "Return the indexed workspace's fast file-to-file dependency graph in one call: every indexed source file (`files`, including files with no edges) and each structured direct dependency (`edges`, from the dependent or importing file to the file it imports). This is the coarse file graph (imports and structured direct file dependencies), not the exact symbol-level `usage_graph`. Rust edges cover `use` imports and explicit external `mod` declarations such as `mod child;`, not path-only qualified references without `use`. A Go import links the importing file to every file of the imported package, and files in the same Go package have no edges between them. Check `complete` and `incomplete` before treating a missing edge as proof of absence.",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            "Return the indexed workspace's fast file-to-file dependency graph in one call: by default, every indexed source file (`files`, including files with no edges) and each structured direct dependency (`edges`, from the dependent or importing file to the file it imports). Optional `paths` selects exact workspace-relative keys from `files` or directory prefixes at slash boundaries. Absolute paths are rejected. A trailing slash is directory-only and `.` selects all. Only selected files appear in `files`, with all outgoing edges even to unselected targets. Unmatched selectors make the result incomplete. This is the coarse file graph (imports and structured direct file dependencies), not the exact symbol-level `usage_graph`. Rust edges cover `use` imports and explicit external `mod` declarations such as `mod child;`, not path-only qualified references without `use`. A Go import links the importing file to every file of the imported package, and files in the same Go package have no edges between them. Check `complete` and `incomplete` before treating a missing edge as proof of absence.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Use exact workspace-relative keys from `files` or directory names. Absolute paths are rejected. A trailing slash selects only files under that directory and `.` selects all. Returns the selected files and their outgoing edges; an unmatched selector makes the result incomplete."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
     ]
 }
@@ -2008,7 +2019,24 @@ mod tests {
         let schema = &descriptor["inputSchema"];
         assert_eq!(schema["additionalProperties"], false, "{descriptor:#}");
         assert!(schema.get("required").is_none(), "{descriptor:#}");
-        assert_eq!(schema["properties"], json!({}), "{descriptor:#}");
+        let mut paths = schema["properties"]["paths"].clone();
+        let paths_description = paths
+            .as_object_mut()
+            .and_then(|paths| paths.remove("description"));
+        assert!(
+            paths_description.is_some_and(|text| text.as_str().is_some_and(|t| !t.is_empty())),
+            "{descriptor:#}"
+        );
+        assert_eq!(
+            schema["properties"].as_object().map(|p| p.len()),
+            Some(1),
+            "{descriptor:#}"
+        );
+        assert_eq!(
+            paths,
+            json!({"type":"array","minItems":1,"items":{"type":"string","minLength":1}}),
+            "{descriptor:#}"
+        );
         let description = descriptor["description"].as_str().expect("description");
         for needle in [
             "mod child;",

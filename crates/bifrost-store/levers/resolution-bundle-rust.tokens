@@ -83,5 +83,8 @@
 # #22832: a result declared as an impl or trait parameter is open until the call binds that parameter.
 22832-rust-owner-type-param-result-gap
 
+# #22607: a nearer lexical binding wins over a prelude fall-through, so the
+# stored resolution paths of a prelude-named reference gain lexical candidates.
+22607-prelude-fall-through-yields-to-lexical
 # #22924: a Rust field expression publishes its receiver origin.
 22924-rust-field-access-receiver-origin

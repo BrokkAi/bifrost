@@ -196,3 +196,33 @@ fn rust_structural_query_refuses_unprepared_read_only_view() {
         result.diagnostics
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21548: direct Rust analyzer reported complete npm evidence without a publisher"
+)]
+fn dependency_evidence_requires_a_publisher_on_direct_analyzers() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("Cargo.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\ntauri=\"1\"\n")
+        .file("Cargo.lock", "version = 3\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"tauri\"]\n[[package]]\nname = \"tauri\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let analyzer = RustAnalyzer::from_project(project.project().clone());
+    let query = |source| execute(&analyzer, &CodeQuery::from_source(source).unwrap());
+    let cargo = query("(dependency-evidence :ecosystem cargo :package tauri :kind locked)");
+    assert!(
+        !cargo.truncated && cargo.diagnostics.is_empty(),
+        "{cargo:#?}"
+    );
+    assert!(!cargo.results.is_empty(), "{cargo:#?}");
+
+    let npm = query("(dependency-evidence :ecosystem npm)");
+    assert!(npm.truncated, "{npm:#?}");
+    assert!(
+        npm.diagnostics
+            .iter()
+            .any(|d| d.message().contains("dependency evidence Missing")
+                && d.message().contains("no workspace delegate for npm")),
+        "{npm:#?}"
+    );
+}

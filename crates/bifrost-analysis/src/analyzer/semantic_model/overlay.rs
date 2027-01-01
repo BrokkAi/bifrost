@@ -854,6 +854,71 @@ fn select_owner_declaration(
         .map(|record| record.into_record())
 }
 
+/// #20838: E0592 forbids duplicate inherent names only within one cfg
+/// configuration, so a Rust inherent-uniqueness rescue reads an owner only
+/// when every record its pack publishes under the owner's ID holds in every
+/// activation. A guard the activation does not prove applicable may stand for
+/// one cfg variant of several, so such an owner answers `None`, as an
+/// ambiguous owner or an open read does. Otherwise this is the declaration
+/// [`owner_declaration`] selects.
+pub fn rust_unconditional_owner_declaration(
+    active: &ResolvedActiveSemanticModels,
+    owner: &SemanticModelSymbol,
+) -> Option<Arc<TypeFact>> {
+    if owner.composed_identity().ambiguous {
+        return None;
+    }
+    let records = active.all_type_records_with_id(&owner.id);
+    if let Some(open) = records.open_for_language(&owner.language) {
+        let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelOwnerDeclaration);
+        return None;
+    }
+    let mut first = None;
+    for row in records
+        .rows
+        .filter(|row| row.shard.manifest.semantic_sha256 == owner.provenance.pack_digest)
+    {
+        if !row.shard.guard_proves_applicable(row.record.guard.as_ref()) {
+            return None;
+        }
+        if first.is_none() {
+            first = Some(row.into_record());
+        }
+    }
+    first
+}
+
+/// Whether the member's pack publishes a record under its ID that `matches`,
+/// under the rule of [`rust_unconditional_owner_declaration`]: `false` when
+/// any record that pack publishes under the ID has a guard the activation
+/// does not prove applicable, when the member is ambiguous, or when the read
+/// is open.
+pub fn rust_has_unconditional_member_record(
+    active: &ResolvedActiveSemanticModels,
+    member: &SemanticModelSymbol,
+    matches: impl Fn(&MemberFact) -> bool,
+) -> bool {
+    if member.composed_identity().ambiguous {
+        return false;
+    }
+    let records = active.all_member_records_with_id(&member.id);
+    if let Some(open) = records.open_for_language("rust") {
+        let _cause = SemanticModelOverlay::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableFamilyDeclaration);
+        return false;
+    }
+    let mut found = false;
+    for row in records
+        .rows
+        .filter(|row| row.shard.manifest.semantic_sha256 == member.provenance.pack_digest)
+    {
+        if !row.shard.guard_proves_applicable(row.record.guard.as_ref()) {
+            return false;
+        }
+        found |= matches(&row.record);
+    }
+    found
+}
+
 /// Request identity includes both the activation and the compilation selection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ModelDeclarationRequest {
@@ -4116,12 +4181,26 @@ impl SemanticModelOverlay {
         Vec<Arc<SemanticModelSymbol>>,
         brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::FamilyOpen,
     > {
-        if self.row_source.is_some() {
-            return Self::trait_owners_from_rows(
-                name,
-                self.symbols_named_in_family(name, "rust", SemanticModelNamespace::Unknown),
-                |owner| self.symbols_with_id_in_family(owner, "rust"),
+        if let Some(rows) = &self.row_source {
+            let decoded = self.symbol_match(self.symbols_by_name.get(name));
+            let candidates = rows.rust_trait_candidates(name, |id| {
+                self.symbols_by_id.get(id).is_some_and(|indices| {
+                    indices.iter().any(|&index| {
+                        let owner = &self.symbols[index];
+                        owner.id == id
+                            && owner.language == "rust"
+                            && owner.kind == SemanticModelSymbolKind::Trait
+                    })
+                })
+            });
+            let members = Self::reported(
+                Self::merge_symbol_answers(decoded, candidates)
+                    .for_family("rust")
+                    .in_namespace(SemanticModelNamespace::Unknown),
             );
+            return Self::trait_owners_from_rows(name, members, |owner| {
+                self.symbols_with_id_in_family(owner, "rust")
+            });
         }
         let mut owners = Vec::new();
         for member in self.symbol_candidates_named(name) {
@@ -6173,7 +6252,7 @@ impl SemanticModelOverlay {
             let Some(active) = self.active_models.as_ref() else {
                 return false;
             };
-            let Some(declaration) = owner_declaration(active, owner) else {
+            let Some(declaration) = rust_unconditional_owner_declaration(active, owner) else {
                 return false;
             };
             // rustdoc's generic_names includes type and const parameters but
@@ -6181,16 +6260,10 @@ impl SemanticModelOverlay {
             if !declaration.type_parameters.is_empty() {
                 return false;
             }
-            let mut records = active.all_member_records_with_id(&member.id);
-            if let Some(open) = records.open_for_language("rust") {
-                let _cause = Self::record_open_proof(open, brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::ModelCallableFamilyDeclaration);
-                return false;
-            }
-            records.rows.any(|record| {
-                record.shard.manifest.semantic_sha256 == member.provenance.pack_digest
-                    && record.record.owner == owner.id
-                    && record.record.member_kind == MemberKind::Method
-                    && record.record.implemented_trait.is_none()
+            rust_has_unconditional_member_record(active, member, |record| {
+                record.owner == owner.id
+                    && record.member_kind == MemberKind::Method
+                    && record.implemented_trait.is_none()
             })
         };
         !inherent_is_unique()

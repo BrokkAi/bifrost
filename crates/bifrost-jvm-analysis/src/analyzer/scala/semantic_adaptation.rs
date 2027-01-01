@@ -22,7 +22,7 @@ use brokk_bifrost_analysis::analyzer::semantic::ProcedureId;
 
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 
-use brokk_bifrost_core::analyzer::tree_walk::named_children;
+use brokk_bifrost_core::analyzer::tree_walk::{named_children, non_comment_named_children};
 
 use brokk_bifrost_core::analyzer::Range;
 use brokk_bifrost_core::analyzer::model::{ImportInfo, ScalaExportSelector};
@@ -219,6 +219,25 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         root: Node<'tree>,
         procedure_targets: &HashMap<usize, ProcedureId>,
     ) -> Self {
+        let Ok(catalog) = Self::collect_charged(source, root, procedure_targets, &mut || {
+            Ok::<_, std::convert::Infallible>(())
+        });
+        catalog
+    }
+
+    /// Collect with `charge` called once per item: before each examined node,
+    /// and after the walk before each import's owner-shadowing check, each
+    /// given and each class in both class passes. Lowering can stop between
+    /// items on its work budget or cancellation. Lookups inside one item
+    /// (`resolve_stable_owner`, `type_declaration`, `bind_nominal_type`, which
+    /// lowering-time `select` shares) are not charged per candidate (#23671).
+    /// The fixed node cap still marks the catalog incomplete on its own.
+    pub(crate) fn collect_charged<Stop>(
+        source: &str,
+        root: Node<'tree>,
+        procedure_targets: &HashMap<usize, ProcedureId>,
+        charge: &mut impl FnMut() -> Result<(), Stop>,
+    ) -> Result<Self, Stop> {
         let mut conversions = Vec::new();
         let mut class_nodes = Vec::new();
         let mut opaque_aliases = Vec::new();
@@ -232,6 +251,7 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         let mut examined = 0_usize;
         let mut complete = true;
         while let Some(node) = stack.pop() {
+            charge()?;
             examined += 1;
             if examined > ADAPTATION_COLLECT_NODE_BUDGET {
                 complete = false;
@@ -337,19 +357,20 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         }
         // Resolve roots at the import declaration, before a later use can
         // introduce a different lexical binder with the same spelling.
-        let shadowed_owners = imports
-            .iter()
-            .map(|import| {
+        let mut shadowed_owners = Vec::with_capacity(imports.len());
+        for import in &imports {
+            charge()?;
+            let shadowed = 'shadowed: {
                 let Some(path) = import_owner_path(import) else {
-                    return false;
+                    break 'shadowed false;
                 };
                 let Some(root_name) = path.first() else {
-                    return false;
+                    break 'shadowed false;
                 };
                 let declaration = import_declaration(import, root);
                 let Ok(owner) = resolve_stable_owner(&type_declarations, source, path, declaration)
                 else {
-                    return false;
+                    break 'shadowed false;
                 };
                 let root_owner = std::iter::successors(Some(owner.node), |node| node.parent())
                     .find(|node| {
@@ -371,8 +392,9 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
                             && other.info.local_name() == Some(root_name)
                             && shadows_owner(scala_scope_for(import_declaration(other, root), root))
                     })
-            })
-            .collect::<Vec<_>>();
+            };
+            shadowed_owners.push(shadowed);
+        }
         for (import, shadowed) in imports.iter_mut().zip(shadowed_owners) {
             import.owner_shadowed = shadowed;
         }
@@ -401,11 +423,13 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         // until the walk has collected this file's type declarations, imports,
         // and lexical bindings.
         for node in given_nodes {
+            charge()?;
             if let Some(conversion) = given_conversion(node, source, procedure_targets, &catalog) {
                 catalog.conversions.push(conversion);
             }
         }
         for class in &class_nodes {
+            charge()?;
             if scala_has_modifier(*class, "implicit")
                 && let Some(conversion) =
                     implicit_class_conversion(*class, source, root, procedure_targets, &catalog)
@@ -413,13 +437,19 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
                 catalog.conversions.push(conversion);
             }
         }
-        catalog.value_classes = class_nodes
-            .into_iter()
-            .filter_map(|class| {
-                value_class_declaration(class, source, root, procedure_targets, &catalog)
-            })
-            .collect();
-        catalog
+        let mut value_classes = Vec::new();
+        for class in class_nodes {
+            charge()?;
+            value_classes.extend(value_class_declaration(
+                class,
+                source,
+                root,
+                procedure_targets,
+                &catalog,
+            ));
+        }
+        catalog.value_classes = value_classes;
+        Ok(catalog)
     }
 
     pub(crate) fn select(
@@ -1074,7 +1104,7 @@ fn conversion_type_pair<'tree>(
 ) -> Option<NominalTypePair> {
     let generic = find_conversion_generic(node, source, catalog)?;
     let arguments = generic.child_by_field_name("type_arguments")?;
-    let types = named_children(arguments);
+    let types = non_comment_named_children(arguments).collect::<Vec<_>>();
     let [source_type, target_type] = types.as_slice() else {
         return None;
     };

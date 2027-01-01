@@ -5093,10 +5093,19 @@ pub(super) fn workspace_impls_may_apply(
                     }
                 }
                 // Model identities (prelude and extern-crate traits) keep the
-                // canonicalization ladder of `resolve_trait`: the header reader
-                // classifies a modeled trait only as external and cannot name
-                // the model identity applicability needs (#20575).
+                // canonicalization ladder of `resolve_trait`. It and the
+                // receiver reads below are path-level, so in a file mounted
+                // more than once none of them can stand in for one mount: the
+                // impl may apply, as a header gap does in the Workspace arm
+                // (#20575).
                 TraitIdentity::Model(_) => {
+                    if model
+                        .header_mounts
+                        .borrow_mut()
+                        .is_multi_mounted(rust, file)
+                    {
+                        return Some(true);
+                    }
                     match resolve_trait(analyzer, file, source, prepared.tree(), trait_head, model)
                     {
                         Some(identity) if &identity != trait_identity => continue,
@@ -6229,5 +6238,216 @@ mod issue_19634_tests {
         let (_fixture, rust) = certified_project(&[("src/lib.rs", src)]);
         let result = workspace_trait_spellings(&rust, &rust, "Trait").expect("inventory available");
         assert!(result.contains("Trait"));
+    }
+}
+
+#[cfg(test)]
+mod issue_20575_tests {
+    use super::*;
+    use crate::analyzer::rust::std_types::RustTypeProof;
+    use crate::analyzer::rust::test_support::{
+        prepare_rust_workspace_for_test, ready_analyzer_fixture,
+    };
+    use brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_read_digest;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::{
+        ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadKey, ReadLedger,
+        ReadVerdict, verify_read_set,
+    };
+    use brokk_bifrost_analysis::test_support::{
+        AnalyzerFixture, activate_rust_declaration_pack, read_ledger_test_inputs,
+    };
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_test_macros::hardwon;
+    use serde_json::json;
+
+    const A: &str = r#"pub use std::fixture::Marker; #[path = "../shared.rs"] pub mod s;"#;
+    const B: &str = r#"pub trait Marker {} #[path = "../shared.rs"] pub mod s;"#;
+    const BOTH_PARENTS: &str = "pub mod a;\npub mod b;";
+    const BOTH_PARENTS_REVERSED: &str = "pub mod b;\npub mod a;";
+
+    const TARGET: &str =
+        "use super::Marker; pub struct Anchor; impl Marker for std::fixture::Target {}";
+    const OTHER: &str =
+        "use super::Marker; pub struct Anchor; impl Marker for std::fixture::Other {}";
+
+    fn activate(analyzer: &dyn IAnalyzer) {
+        const ID: &str = "fixture.rust-mounted-trait";
+        let types = [
+            ("std", "module"),
+            ("std.fixture", "module"),
+            ("std.fixture.Marker", "trait"),
+            ("std.fixture.Second", "trait"),
+            ("std.fixture.Target", "struct"),
+            ("std.fixture.Other", "struct"),
+        ]
+        .map(|(name, kind)| {
+            json!({
+                "id": name.to_ascii_lowercase(), "name": name, "type_kind": kind, "visibility": "public",
+                "locator": {"kind": "artifact", "path": "std.rs", "symbol": name}
+            })
+        });
+        activate_rust_declaration_pack(
+            analyzer,
+            ID,
+            &json!({
+                "schema_version": 45, "pack_id": ID, "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust", "ecosystem": "cargo", "compatibility": {"toolchains": []},
+                "provenance": {"source": "mounted trait test"}, "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{"id": "types", "activation": [{}],
+                    "payload": {"kind": "declaration_facts", "types": types}}]
+            }),
+        );
+    }
+
+    fn fixture(lib: &str, a: Option<&str>, b: Option<&str>, shared: &str) -> AnalyzerFixture {
+        let mut files = vec![
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=['app','other']\nresolver='2'\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            (
+                "other/Cargo.toml",
+                "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+            ),
+            ("other/src/lib.rs", "pub struct Before;"),
+            ("app/src/lib.rs", lib),
+            // Anchor gives the shared file a declaration at each placement.
+            ("app/src/shared.rs", shared),
+        ];
+        // A real file-module directory makes each `../shared.rs` mount a
+        // proven leading-`..` edge (#16938).
+        if let Some(a) = a {
+            files.push(("app/src/a/mod.rs", a));
+        }
+        if let Some(b) = b {
+            files.push(("app/src/b/mod.rs", b));
+        }
+        let fixture = ready_analyzer_fixture(&files);
+        activate(fixture.analyzer.analyzer());
+        fixture
+    }
+
+    fn scan(fixture: &AnalyzerFixture, expected: bool) -> [Vec<ReadKey>; 2] {
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let overlay = analyzer.semantic_model_overlay().unwrap();
+        let active = analyzer.active_semantic_models().unwrap();
+        let marker = overlay
+            .symbols_named_for("std.fixture.Marker", "rust")
+            .unique()
+            .unwrap();
+        let target = overlay
+            .symbols_named_for("std.fixture.Target", "rust")
+            .unique()
+            .unwrap();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let identity = TraitIdentity::Model(marker.id.clone());
+        let files = [ProjectFile::new(
+            fixture.project_root(),
+            "app/src/shared.rs",
+        )];
+        std::array::from_fn(|_| {
+            let ledger = Arc::new(ReadLedger::new());
+            let _reads = AnalyzerQueryScope::with_read_ledger(analyzer, ledger.clone());
+            // A MountMemo hit would omit the placement read from this receipt.
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let model =
+                ModelApplicability::new(analyzer, rust, &overlay, &active, proof.resolver());
+            assert_eq!(
+                workspace_impls_may_apply(analyzer, rust, &files, &identity, &target, &model),
+                Some(expected)
+            );
+            assert_eq!(
+                external_workspace_impl_may_apply(analyzer, rust, &marker, &target, &model),
+                Some(expected)
+            );
+            let keys = ledger.keys();
+            assert!(!keys.is_empty());
+            assert!(!keys.contains(&rust.workspace_scope_read_key(&[Language::Rust])));
+            keys
+        })
+    }
+
+    #[test]
+    #[hardwon(
+        "#20575: Model trait scan excluded an impl in a file mounted under parents that bind the trait name differently"
+    )]
+    fn model_impl_scan_keeps_both_parent_bindings_in_either_mount_order() {
+        for lib in [BOTH_PARENTS, BOTH_PARENTS_REVERSED] {
+            scan(&fixture(lib, Some(A), Some(B), TARGET), true);
+            scan(&fixture(lib, Some(A), Some(B), OTHER), true);
+        }
+        scan(&fixture("pub mod a;", Some(A), None, OTHER), false);
+        scan(&fixture("pub mod b;", None, Some(B), TARGET), false);
+    }
+
+    #[test]
+    fn model_impl_scan_keeps_parent_dependent_receivers_in_either_mount_order() {
+        let a = r#"pub use std::fixture::{Marker, Target as Receiver}; #[path = "../shared.rs"] pub mod s;"#;
+        let b = r#"pub trait Marker {} pub use std::fixture::Other as Receiver; #[path = "../shared.rs"] pub mod s;"#;
+        let shared =
+            "use super::{Marker, Receiver}; pub struct Anchor; impl Marker for Receiver {}";
+        for lib in [BOTH_PARENTS, BOTH_PARENTS_REVERSED] {
+            scan(&fixture(lib, Some(a), Some(b), shared), true);
+        }
+    }
+
+    fn replay_after_edit(
+        fixture: &AnalyzerFixture,
+        receipts: [Vec<ReadKey>; 2],
+        path: &str,
+        source: &str,
+    ) -> [ReadVerdict; 2] {
+        let file = ProjectFile::new(fixture.project_root(), path);
+        file.write(source).unwrap();
+        let head = fixture
+            .analyzer
+            .update(&std::collections::BTreeSet::from([file]));
+        prepare_rust_workspace_for_test(&head);
+        activate(head.analyzer());
+        let facts = ChangedFacts::between(&fixture.analyzer, &head);
+        assert!(facts.is_complete(), "{:?}", facts.incompleteness());
+        let mut inputs = read_ledger_test_inputs();
+        inputs.models = current_model_set_read_digest(head.analyzer()).unwrap();
+        receipts.map(|keys| {
+            verify_read_set(
+                &head,
+                &facts,
+                &inputs,
+                &keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            )
+        })
+    }
+
+    #[test]
+    fn mounted_model_impl_scan_replays_after_an_unrelated_crate_edit() {
+        let fixture = fixture(BOTH_PARENTS, Some(A), Some(B), TARGET);
+        let receipts = scan(&fixture, true);
+        for verdict in
+            replay_after_edit(&fixture, receipts, "other/src/lib.rs", "pub struct After;")
+        {
+            assert_eq!(verdict, ReadVerdict::Unchanged);
+        }
+    }
+
+    #[test]
+    fn model_impl_scan_invalidates_when_another_parent_mounts_the_same_file() {
+        let a_without_mount = r#"pub use std::fixture::Marker;"#;
+        let fixture = fixture(BOTH_PARENTS, Some(a_without_mount), Some(B), TARGET);
+        let receipts = scan(&fixture, false);
+        for verdict in replay_after_edit(&fixture, receipts, "app/src/a/mod.rs", A) {
+            assert_ne!(verdict, ReadVerdict::Unchanged);
+        }
     }
 }

@@ -28,7 +28,86 @@ use crate::searchtools::summaries::{ReadCompleted, SummaryIncompleteReason};
 /// Inputs to [`file_graph_with_cancellation`].
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileGraphParams {}
+pub struct FileGraphParams {
+    #[serde(default, deserialize_with = "decode_paths")]
+    pub paths: Option<Vec<String>>,
+}
+
+fn decode_paths<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let paths = Vec::<String>::deserialize(decoder)?;
+    if paths.is_empty() || paths.iter().any(String::is_empty) {
+        return Err(serde::de::Error::custom(
+            "paths must contain one or more non-empty strings",
+        ));
+    }
+    Ok(Some(paths))
+}
+
+fn selected_ranges<'a, K: AsRef<str>>(
+    keys: &[K],
+    selectors: &'a [String],
+) -> (Vec<std::ops::Range<usize>>, Vec<&'a str>) {
+    let mut ranges = Vec::new();
+    let mut missing = Vec::new();
+    for selector in selectors {
+        let before = ranges.len();
+        if selector == "." {
+            // The workspace root always exists: an empty graph is not a miss.
+            if !keys.is_empty() {
+                ranges.push(0..keys.len());
+            }
+            continue;
+        }
+        let mut prefix = selector.clone();
+        if !selector.ends_with('/') {
+            if let Ok(i) = keys.binary_search_by(|key| key.as_ref().cmp(selector)) {
+                ranges.push(i..i + 1);
+            }
+            prefix.push('/');
+        }
+        let start = keys.partition_point(|key| key.as_ref() < prefix.as_str());
+        let count = keys[start..].partition_point(|key| key.as_ref().starts_with(&prefix));
+        if count > 0 {
+            ranges.push(start..start + count);
+        }
+        if ranges.len() == before {
+            missing.push(selector.as_str());
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, prev| {
+        if next.start > prev.end {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+    (ranges, missing)
+}
+
+fn matches_scope(selectors: &[String], path: &str) -> bool {
+    let contains = |s: &str| {
+        selectors
+            .binary_search_by(|item| item.as_str().cmp(s))
+            .is_ok()
+    };
+    // A gap at `path` covers the selection when a selector names `path`, one
+    // of its ancestors, or one of its descendants (an omitted directory hides
+    // every selected file under it). The workspace root `""` covers everything.
+    let prefix = format!("{path}/");
+    let first_descendant = selectors.partition_point(|s| s.as_str() < prefix.as_str());
+    path.is_empty()
+        || contains(".")
+        || contains(path)
+        || path
+            .match_indices('/')
+            .any(|(i, _)| contains(&path[..i]) || contains(&path[..=i]))
+        || selectors
+            .get(first_descendant)
+            .is_some_and(|s| s.starts_with(&prefix))
+}
 
 /// One direct file-to-file dependency: `from` is the dependent or importing
 /// file, `to` is the imported or dependency target file.
@@ -152,7 +231,7 @@ pub fn file_graph_with_cancellation(
 /// Serve the graph using the caller's workspace build cancellation token.
 pub fn file_graph_with_build_cancellation(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
-    _params: FileGraphParams,
+    params: FileGraphParams,
     build: &CancellationToken,
     cancellation: &CancellationToken,
 ) -> Result<FileGraphResult, FileGraphError> {
@@ -215,6 +294,7 @@ pub fn file_graph_with_build_cancellation(
         &scope,
         cancellation,
         session_subset,
+        params.paths,
         acquire,
     )?;
     if let Some(reason) = preparation_incomplete {
@@ -260,12 +340,81 @@ fn apply_inventory_completion(
     }
 }
 
+fn select_files(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    files: &mut Vec<&str>,
+    mut selectors: Vec<String>,
+    incomplete: &mut Vec<ToolResultIncomplete>,
+    cancellation: &CancellationToken,
+) -> Result<(), FileGraphError> {
+    selectors.sort_unstable();
+    selectors.dedup();
+    let (ranges, missing) = selected_ranges(files, &selectors);
+    let mut indices = ranges.into_iter().flatten().peekable();
+    let mut index = 0;
+    files.retain(|_| {
+        let keep = indices.next_if_eq(&index).is_some();
+        index += 1;
+        keep
+    });
+    // The same filter as `scoped_source_gaps`, but the inventory read honors
+    // this request's token instead of falling back to an uncancellable pass.
+    use brokk_bifrost_analysis::analyzer::selected_source_gaps::{
+        refused_source_covers_scope, reverse_source_inventory_with_cancellation,
+    };
+    let sources = reverse_source_inventory_with_cancellation(analyzer, Some(cancellation))
+        .map_err(|_| FileGraphError::Cancelled)?;
+    if cancellation.is_cancelled() {
+        return Err(FileGraphError::Cancelled);
+    }
+    let present_languages = analyzer.languages();
+    let gaps = sources
+        .into_iter()
+        .filter(|source| {
+            refused_source_covers_scope(
+                source,
+                source
+                    .owner
+                    .unwrap_or(brokk_bifrost_analysis::analyzer::Language::None),
+                &[],
+                &present_languages,
+                |path| matches_scope(&selectors, path),
+            )
+        })
+        .map(|source| source.message())
+        .collect::<BTreeSet<_>>();
+    // Missing selectors and source messages are individually unique and have
+    // distinct prefixes. Only earlier semantic evidence can overlap.
+    let existing = incomplete
+        .iter()
+        .filter(|entry| entry.reason == ToolResultIncompleteReason::SemanticEvidenceIncomplete)
+        .filter_map(|entry| entry.detail.clone())
+        .collect::<brokk_bifrost_core::hash::HashSet<_>>();
+    for detail in missing
+        .into_iter()
+        .map(|s| format!("paths selector matched no indexed file: {s}"))
+        .chain(gaps)
+    {
+        if cancellation.is_cancelled() {
+            return Err(FileGraphError::Cancelled);
+        }
+        if !existing.contains(&detail) {
+            incomplete.push(ToolResultIncomplete {
+                reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+                detail: Some(detail),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn file_graph_for_ecosystems(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
     selected_ecosystems: BTreeSet<UsageEcosystem>,
     scope: &brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope<'_>,
     cancellation: &CancellationToken,
     session_subset: Option<SubsetCoverage>,
+    paths: Option<Vec<String>>,
     acquire: fn(
         &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
         QueryToken<'_>,
@@ -286,6 +435,16 @@ fn file_graph_for_ecosystems(
         let mut complete = true;
         let mut incomplete: Vec<ToolResultIncomplete> = Vec::new();
         apply_inventory_completion(&mut complete, &mut incomplete, inventory_complete);
+        if let Some(selectors) = paths {
+            select_files(
+                analyzer,
+                &mut Vec::new(),
+                selectors,
+                &mut incomplete,
+                cancellation,
+            )?;
+            complete = incomplete.is_empty();
+        }
         let mut result = FileGraphResult {
             files: Vec::new(),
             edges: Vec::new(),
@@ -300,11 +459,10 @@ fn file_graph_for_ecosystems(
         return Ok(result);
     }
     let acquired = acquire(analyzer, scope.token(), &selected_ecosystems, cancellation);
-    let (graph, complete, incomplete) = match acquired {
-        AcquiredFileUsageGraph::Complete(graph) => (graph, true, Vec::new()),
+    let (graph, mut incomplete) = match acquired {
+        AcquiredFileUsageGraph::Complete(graph) => (graph, Vec::new()),
         AcquiredFileUsageGraph::Incomplete(graph, cause_counts) => (
             graph,
-            false,
             vec![ToolResultIncomplete {
                 reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
                 detail: Some(incomplete_detail(&cause_counts)),
@@ -313,24 +471,48 @@ fn file_graph_for_ecosystems(
         AcquiredFileUsageGraph::Cancelled => return Err(FileGraphError::Cancelled),
     };
 
-    let rel_of =
-        |index: usize| workspace_relative_slash_path(graph.nodes[index].primary_file.rel_path());
-    let mut files = Vec::with_capacity(graph.nodes.len());
+    let mut keys = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         if cancellation.is_cancelled() {
             return Err(FileGraphError::Cancelled);
         }
-        files.push(workspace_relative_slash_path(node.primary_file.rel_path()));
+        keys.push(workspace_relative_slash_path(node.primary_file.rel_path()));
     }
-    files.sort();
+    let mut files: Vec<_> = keys.iter().map(String::as_str).collect();
+    files.sort_unstable();
     files.dedup();
+    let mut node_selected = Vec::new();
+    if let Some(selectors) = paths {
+        select_files(
+            analyzer,
+            &mut files,
+            selectors,
+            &mut incomplete,
+            cancellation,
+        )?;
+        // Multiple graph nodes can share a rendered file key.
+        let selected = files
+            .iter()
+            .copied()
+            .collect::<brokk_bifrost_core::hash::HashSet<_>>();
+        node_selected.reserve(keys.len());
+        for key in &keys {
+            if cancellation.is_cancelled() {
+                return Err(FileGraphError::Cancelled);
+            }
+            node_selected.push(selected.contains(key.as_str()));
+        }
+    }
     let mut edge_set = BTreeSet::new();
     for edge in &graph.edges {
         if cancellation.is_cancelled() {
             return Err(FileGraphError::Cancelled);
         }
+        if !node_selected.is_empty() && !node_selected[edge.from] {
+            continue;
+        }
         if edge.from != edge.to {
-            edge_set.insert((rel_of(edge.from), rel_of(edge.to)));
+            edge_set.insert((&keys[edge.from], &keys[edge.to]));
         }
     }
     let mut edges = Vec::with_capacity(edge_set.len());
@@ -338,8 +520,13 @@ fn file_graph_for_ecosystems(
         if cancellation.is_cancelled() {
             return Err(FileGraphError::Cancelled);
         }
-        edges.push(FileGraphEdge { from, to });
+        edges.push(FileGraphEdge {
+            from: from.clone(),
+            to: to.clone(),
+        });
     }
+    let files = files.into_iter().map(str::to_owned).collect();
+    let complete = incomplete.is_empty();
     if cancellation.is_cancelled() {
         return Err(FileGraphError::Cancelled);
     }
@@ -376,6 +563,226 @@ mod tests {
             &CancellationToken::new(),
         )
         .expect("whole-workspace file graph must succeed")
+    }
+
+    #[test]
+    fn file_graph_empty_workspace_root_is_not_missing() {
+        let built =
+            InlineTestProject::with_language(brokk_bifrost_core::analyzer::Language::Python)
+                .build();
+        let workspace = built.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let whole = whole_workspace(analyzer);
+        assert!(whole.complete && whole.files.is_empty(), "{whole:?}");
+        assert_eq!(scoped(analyzer, &["."]), whole);
+        let missing = scoped(analyzer, &["missing.py"]);
+        assert!(!missing.complete);
+        assert_eq!(
+            missing.incomplete[0].detail.as_deref(),
+            Some("paths selector matched no indexed file: missing.py")
+        );
+        assert!(
+            selected_ranges::<String>(&[], &[".".to_owned()])
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn file_graph_gap_scope_respects_directory_boundaries() {
+        let selectors = ["lib/file.rs", "src/", "tests"].map(String::from);
+        for path in ["", "lib/file.rs", "lib", "src", "src/main.rs", "tests/a.rs"] {
+            assert!(matches_scope(&selectors, path), "{path}");
+        }
+        for path in ["lib/file", "lib2", "src2/x", "tests2/a.rs"] {
+            assert!(!matches_scope(&selectors, path), "{path}");
+        }
+        assert!(!matches_scope(&["src2/x".to_owned()], "src"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_graph_refused_directory_child_only_marks_related_scopes() {
+        let built = InlineTestProject::new()
+            .file("ok.py", "def healthy(): pass\n")
+            .file(r"denied/a\b.py", "def refused(): pass\n")
+            .build();
+        let workspace = built.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let denied = scoped(analyzer, &["denied/"]);
+        let gap = denied
+            .incomplete
+            .iter()
+            .find(|entry| {
+                entry
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("source admission refused denied/"))
+            })
+            .unwrap_or_else(|| panic!("{denied:?}"));
+        assert_eq!(
+            gap.reason,
+            ToolResultIncompleteReason::SemanticEvidenceIncomplete
+        );
+        let healthy = scoped(analyzer, &["ok.py"]);
+        assert_eq!(healthy.files, ["ok.py"]);
+        assert!(!healthy.incomplete.contains(gap));
+        // The scoped gap pass only adds detail: the whole graph is already
+        // incomplete, and selecting everything agrees with it.
+        let whole = whole_workspace(analyzer);
+        assert!(!whole.complete, "{whole:?}");
+        assert_eq!(scoped(analyzer, &["."]).complete, whole.complete);
+    }
+
+    fn scoped(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        paths: &[&str],
+    ) -> FileGraphResult {
+        file_graph_with_cancellation(
+            analyzer,
+            FileGraphParams {
+                paths: Some(paths.iter().map(|s| s.to_string()).collect()),
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn verify_partition(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        whole: &FileGraphResult,
+    ) {
+        let mut files = Vec::new();
+        let mut edges = Vec::new();
+        for file in &whole.files {
+            let part = scoped(analyzer, &[file]);
+            assert_eq!(part.files, [file.as_str()]);
+            assert_eq!(
+                part.edges,
+                whole
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.from == *file)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            files.extend(part.files);
+            edges.extend(part.edges);
+        }
+        assert_eq!(files, whole.files);
+        assert_eq!(edges, whole.edges);
+        assert_eq!(&whole_workspace(analyzer), whole);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_graph_exact_scopes_partition_live_inventory() {
+        let built = InlineTestProject::new()
+            .file("C:main.py", "import middle\n")
+            .file("middle.py", "import target\n")
+            .file("target.py", "def value(): pass\n")
+            .file("src/draft[1].py", "def draft(): pass\n")
+            .file("src/draft1.py", "def isolate(): pass\n")
+            .build();
+
+        let workspace = built.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let whole = whole_workspace(analyzer);
+        assert_eq!(
+            whole.files,
+            [
+                "C:main.py",
+                "middle.py",
+                "src/draft1.py",
+                "src/draft[1].py",
+                "target.py"
+            ],
+            "{whole:?}"
+        );
+        assert_eq!(
+            edge_pairs(&whole),
+            [("C:main.py", "middle.py"), ("middle.py", "target.py")]
+        );
+        verify_partition(analyzer, &whole);
+        assert_eq!(scoped(analyzer, &["."]), whole);
+        let src = scoped(analyzer, &["src"]);
+        assert_eq!(src.files, ["src/draft1.py", "src/draft[1].py"]);
+        assert_eq!(src, scoped(analyzer, &["src/"]));
+        let partial = scoped(
+            analyzer,
+            &["missing", "middle.py", "missing", "src/draft1.py/"],
+        );
+        assert_eq!(partial.files, ["middle.py"]);
+        assert_eq!(edge_pairs(&partial), [("middle.py", "target.py")]);
+        assert!(!partial.complete);
+        assert_eq!(
+            partial.incomplete,
+            ["missing", "src/draft1.py/"].map(|s| ToolResultIncomplete {
+                reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+                detail: Some(format!("paths selector matched no indexed file: {s}"))
+            })
+        );
+
+        drop(workspace);
+        // The live inventory omits the link even though its target is inside the workspace.
+        std::os::unix::fs::symlink("target.py", built.root().join("alias.py")).unwrap();
+        let linked = built.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = linked.analyzer();
+        let inventory = whole_workspace(analyzer);
+        assert_eq!(inventory.files, whole.files);
+        assert!(!inventory.complete);
+        verify_partition(analyzer, &inventory);
+        let alias = scoped(analyzer, &["alias.py/"]);
+        assert!(!alias.complete && alias.files.is_empty());
+        assert!(alias.incomplete.iter().any(|entry| entry.detail.as_deref()
+            == Some("paths selector matched no indexed file: alias.py/")));
+    }
+
+    #[test]
+    fn file_graph_range_selection_bounds_inventory_probes() {
+        use std::cell::Cell;
+        struct Key<'a>(String, &'a Cell<usize>);
+        impl AsRef<str> for Key<'_> {
+            fn as_ref(&self) -> &str {
+                self.1.set(self.1.get() + 1);
+                &self.0
+            }
+        }
+        let probes = Cell::new(0);
+        let keys: Vec<_> = (0..20000)
+            .map(|i| Key(format!("{:04}/{}.py", i / 10, i % 10), &probes))
+            .collect();
+        let selectors: Vec<_> = (0..2000).step_by(2).map(|i| format!("{i:04}/")).collect();
+        let (ranges, missing) = selected_ranges(&keys, &selectors);
+        assert!(missing.is_empty());
+        let matched = ranges.into_iter().flatten().count();
+        assert_eq!(matched, 10000);
+        assert!(
+            probes.get()
+                <= selectors.len() * (2 * keys.len().next_power_of_two().ilog2() as usize + 4)
+                    + matched
+        );
+        let keys = ["a", "a.py", "a/b", "a/b/c", "a1", "b", "c/d"];
+        let selectors = ["a", "a/b", "c/"].map(String::from);
+        let expected: Vec<_> = keys
+            .iter()
+            .filter(|key| {
+                selectors.iter().any(|s| {
+                    **key == s || key.starts_with(&format!("{}/", s.trim_end_matches('/')))
+                })
+            })
+            .copied()
+            .collect();
+        assert_eq!(
+            selected_ranges(&keys, &selectors)
+                .0
+                .into_iter()
+                .flatten()
+                .map(|i| keys[i])
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     fn edge_pairs(result: &FileGraphResult) -> Vec<(&str, &str)> {
@@ -556,6 +963,7 @@ mod tests {
             ecosystems,
             &scope,
             &token,
+            None,
             None,
             acquire_file_usage_graph_with_cause_counts,
         );
@@ -793,6 +1201,12 @@ mod tests {
         // `mod child;` and `pub use child::value;` are one file edge, and no
         // file edges itself.
         assert_eq!(vec![("src/lib.rs", "src/child.rs")], edge_pairs(&result));
+        let directory_only = scoped(workspace.analyzer(), &["src/lib.rs/"]);
+        assert!(!directory_only.complete && directory_only.files.is_empty());
+        assert_eq!(
+            directory_only.incomplete[0].detail.as_deref(),
+            Some("paths selector matched no indexed file: src/lib.rs/")
+        );
         // A repeat call answers identically from the shared in-memory graph
         // cache.
         let repeated = whole_workspace(workspace.analyzer());
@@ -876,6 +1290,10 @@ mod tests {
         };
         let analyzer = &analyzer;
         let whole = whole_workspace(analyzer);
+        verify_partition(analyzer, &whole);
+        for path in [r"\\server\share.py", r"C:\foo.py"] {
+            assert!(whole.files.iter().any(|file| file == path));
+        }
         assert!(whole.files.contains(&"a\\b.py".to_string()), "{whole:?}");
         assert!(whole.files.contains(&"a/b.py".to_string()), "{whole:?}");
         assert!(
@@ -946,30 +1364,162 @@ mod tests {
         );
     }
 
+    #[brokk_bifrost_test_macros::hardwon("#20732: bulk JavaScript facts dropped PHP imports")]
     #[test]
-    fn incomplete_graph_without_gap_causes_uses_the_fallback_detail() {
-        // The PHP minimal include fixture is incomplete with zero counted
-        // import gaps in both cold and ensured modes (see the cold/ensured
-        // probe), which exercises the empty-cause fallback at the tool level.
-        let built = InlineTestProject::new()
-            .file("target.php", "<?php\nfunction target() {}\n")
-            .file(
-                "plain.php",
-                "<?php\nfunction load_plain() { require 'target.php'; }\n",
-            )
+    fn php_import_survives_bulk_javascript_facts() {
+        for mixed in [false, true] {
+            let project = InlineTestProject::new()
+                .file("helper.php", "<?php function helper() {}")
+                .file("app.php", "<?php require __DIR__ . '/helper.php';");
+            let built = if mixed {
+                project.file("lib.js", "export const x = 1;")
+            } else {
+                project
+            }
             .build();
-        let workspace: WorkspaceAnalyzer = built.workspace_analyzer(AnalyzerConfig::default());
-        let result = whole_workspace(workspace.analyzer());
+            let result = if mixed {
+                let workspace = built.workspace_analyzer(AnalyzerConfig::default());
+                whole_workspace(workspace.analyzer())
+            } else {
+                whole_workspace(&brokk_bifrost_php_analysis::PhpAnalyzer::new(
+                    built.project_dyn(),
+                ))
+            };
+            assert!(
+                edge_pairs(&result).contains(&("app.php", "helper.php")),
+                "{result:?}"
+            );
+            assert!(result.complete, "{result:?}");
+        }
+    }
+
+    /// A delegate with neither bulk nor checked import facts: the per-file
+    /// fallback must leave its files out instead of publishing empty imports.
+    #[test]
+    fn unavailable_per_file_imports_stay_incomplete() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::{AnalyzerDelegate, MultiAnalyzer};
+        use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+        let built = InlineTestProject::new()
+            .file("helper.php", "<?php function helper() {}")
+            .file("app.php", "<?php require __DIR__ . '/helper.php';")
+            .build();
+        let (app, helper) = (built.file("app.php"), built.file("helper.php"));
+        let delegate = CrossEcosystemAnalyzer {
+            inner: brokk_bifrost_analysis::analyzer::EmptyAnalyzer::new(built.project_dyn()),
+            files: vec![app.clone(), helper.clone()],
+            app,
+            helper,
+            extra_edge: None,
+            rust_build_observed: None,
+        };
+        let files = delegate.files.clone();
+        let analyzer = MultiAnalyzer::new(std::collections::BTreeMap::from([(
+            brokk_bifrost_core::analyzer::Language::Php,
+            AnalyzerDelegate::new(delegate),
+        )]));
+        let facts = analyzer.file_dependency_facts_for_files(&files);
+        assert_eq!(Some(HashMap::default()), facts);
+        let result = whole_workspace(&analyzer);
         assert!(!result.complete, "{result:?}");
-        assert_eq!(result.complete, result.incomplete.is_empty());
-        assert_eq!(
-            vec![ToolResultIncomplete {
-                reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
-                detail: Some("workspace file dependency graph was incomplete".to_string()),
-            }],
-            result.incomplete
-        );
-        assert_eq!(vec!["plain.php", "target.php"], result.files);
+    }
+
+    impl brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider
+        for CrossEcosystemAnalyzer
+    {
+        fn current_artifact_source(
+            &self,
+            _: &ProjectFile,
+            _: usize,
+        ) -> Result<
+            brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactSourceOutcome<
+                brokk_bifrost_analysis::analyzer::semantic::SemanticArtifactSourceSnapshot,
+            >,
+            brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError,
+        > {
+            unimplemented!()
+        }
+        fn materialize(
+            &self,
+            _: &ProjectFile,
+            _: &mut brokk_bifrost_analysis::analyzer::semantic::SemanticRequest<'_>,
+        ) -> Result<
+            brokk_bifrost_analysis::analyzer::semantic::SemanticOutcome<
+                std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic::SemanticArtifact>,
+            >,
+            brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError,
+        > {
+            unimplemented!()
+        }
+    }
+
+    impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for CrossEcosystemAnalyzer {
+        fn analyzer(&self) -> &dyn brokk_bifrost_analysis::analyzer::IAnalyzer {
+            self
+        }
+        fn program_semantics_provider(
+            &self,
+        ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
+            self
+        }
+        fn import_analysis_provider(
+            &self,
+        ) -> Option<&dyn brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider>
+        {
+            Some(self)
+        }
+        fn type_hierarchy_provider(
+            &self,
+        ) -> Option<&dyn brokk_bifrost_analysis::analyzer::TypeHierarchyProvider> {
+            None
+        }
+        fn type_alias_provider(
+            &self,
+        ) -> Option<&dyn brokk_bifrost_analysis::analyzer::TypeAliasProvider> {
+            None
+        }
+        fn test_detection_provider(
+            &self,
+        ) -> Option<&dyn brokk_bifrost_analysis::analyzer::TestDetectionProvider> {
+            None
+        }
+        fn update(
+            &self,
+            _: &BTreeSet<ProjectFile>,
+            _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+            unimplemented!()
+        }
+        fn update_all_with_progress(
+            &self,
+            _: Option<brokk_bifrost_analysis::analyzer::BuildProgress>,
+        ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+            unimplemented!()
+        }
+        fn update_all_with_membership(
+            &self,
+            _: Option<brokk_bifrost_analysis::analyzer::BuildProgress>,
+            _: std::sync::Arc<
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+            >,
+        ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+            unimplemented!()
+        }
+        fn with_generation_membership(
+            &self,
+            _: std::sync::Arc<
+                brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership,
+            >,
+        ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+            unimplemented!()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn clone_box(
+            &self,
+        ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
+            unimplemented!()
+        }
     }
 
     struct CrossEcosystemAnalyzer {
@@ -1323,7 +1873,45 @@ mod tests {
         let _outside = hide_directory_behind_symlink(built.root(), analyzer);
         let result = whole_workspace(analyzer);
         assert!(!result.complete, "{result:?}");
-        assert!(!result.incomplete.is_empty(), "{result:?}");
+        let selected = scoped(analyzer, &["linked/"]);
+        assert!(!selected.complete);
+        assert!(
+            selected
+                .incomplete
+                .iter()
+                .any(|entry| result.incomplete.contains(entry)),
+            "{selected:?}"
+        );
+        // A cancelled scoped request reads the inventory once, through the
+        // request token, and fails closed instead of reporting partial gaps.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mut incomplete = Vec::new();
+        brokk_bifrost_analysis::analyzer::selected_source_gaps::take_reverse_source_inventory_reads_for_test();
+        assert_eq!(
+            select_files(
+                analyzer,
+                &mut vec!["src/lib.rs"],
+                vec!["linked/".to_owned()],
+                &mut incomplete,
+                &cancelled,
+            ),
+            Err(FileGraphError::Cancelled)
+        );
+        assert!(incomplete.is_empty(), "{incomplete:?}");
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::selected_source_gaps::take_reverse_source_inventory_reads_for_test(),
+            1
+        );
+
+        // An incomplete inventory has no import gaps to describe.
+        assert!(
+            result.incomplete.contains(&ToolResultIncomplete {
+                reason: ToolResultIncompleteReason::SemanticEvidenceIncomplete,
+                detail: Some("workspace file dependency graph was incomplete".to_string()),
+            }),
+            "{result:?}"
+        );
         assert!(!result.files.is_empty(), "{result:?}");
     }
 
@@ -1378,7 +1966,7 @@ mod tests {
 
     /// The 11 language fixtures produce the same file graph cold and after
     /// resolution preparation, so `file_graph` does not force workspace-wide
-    /// resolution. PHP remains incomplete with no edges in both modes. If a
+    /// resolution. If a
     /// language later needs backfill for file edges, its readiness boundary
     /// must request that preparation instead of relying on a global gate.
     #[test]
@@ -1491,17 +2079,9 @@ mod tests {
                 ));
             }
             if name == "php" {
-                // Pin PHP's current incomplete-in-both-modes behavior so a
-                // provider change prompts a review of the cold comparison.
-                assert!(
-                    !cold.complete && !warm.complete,
-                    "php: expected the documented incomplete-in-both-modes outcome: cold={cold:?} warm={warm:?}"
-                );
+                assert!(cold.complete && warm.complete, "{cold:?} {warm:?}");
             }
-            // PHP is the documented exception above: incomplete in both
-            // modes, so it has no ensured edges either. Every other fixture
-            // must produce edges in both modes.
-            if name != "php" && edge_pairs(&warm).is_empty() {
+            if edge_pairs(&warm).is_empty() {
                 problems.push(format!(
                     "{name}: fixture yields no edges even after resolution preparation (invalid fixture): {warm:?}"
                 ));

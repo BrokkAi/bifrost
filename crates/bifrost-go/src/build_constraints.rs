@@ -36,37 +36,79 @@ const MAX_EXPRESSION_DEPTH: usize = 64;
 /// enumerating every assignment.
 const MAX_FREE_TAGS: usize = 10;
 
-/// The build-constraint directive comments of one file: the leading top-level
-/// line comments before the package clause that start `//go:build` or
-/// `// +build`. A matching comment inside a block comment or after the package
-/// clause cannot constrain the file.
+/// The build-constraint directive comments of one file, as `go/build` reads
+/// its header: top-level line comments before the package clause, each
+/// starting its line, that are `//go:build` or `// +build` directives. A
+/// matching comment inside a block comment, after a block comment on its line
+/// or after the package clause cannot constrain the file. A `// +build` line
+/// counts only when a blank line follows it before the first line that is not
+/// a `//` comment.
 pub fn go_build_constraint_comments<'s>(root: Node<'_>, source: &'s str) -> Vec<&'s str> {
     let mut comments = Vec::new();
+    let mut pending_plus_build = Vec::new();
+    let mut plus_build_open = true;
+    let mut previous_end = 0;
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
+        // Only white space separates top-level header nodes, so a second line
+        // break in the gap ends a blank line.
+        if source[previous_end..child.start_byte()]
+            .matches('\n')
+            .count()
+            >= 2
+        {
+            comments.append(&mut pending_plus_build);
+        }
         if child.kind() == "package_clause" {
             break;
         }
-        if child.kind() != "comment" {
+        let comment = &source[child.start_byte()..child.end_byte()];
+        if comment.chars().all(char::is_whitespace) {
+            // The grammar reports non-ASCII white space such as U+00A0 as an
+            // error node; `go/build` trims it from a blank line.
             continue;
         }
-        let comment = &source[child.start_byte()..child.end_byte()];
-        if directive_tail(comment, GO_BUILD).is_some()
-            || directive_tail(comment, PLUS_BUILD).is_some()
+        previous_end = child.end_byte();
+        if child.kind() != "comment" || comment.starts_with("/*") {
+            // This line does not start with `//`, so later `// +build` lines
+            // fall outside the header `go/build` keeps.
+            plus_build_open = false;
+            pending_plus_build.clear();
+            continue;
+        }
+        // go/build drops a leading UTF-8 byte order mark before reading the
+        // header; the grammar skips it but counts it in the column.
+        let line_start = child.start_byte() - child.start_position().column;
+        if !source[line_start..child.start_byte()]
+            .chars()
+            .enumerate()
+            .all(|(index, ch)| {
+                ch.is_whitespace() || (line_start == 0 && index == 0 && ch == '\u{feff}')
+            })
         {
+            continue;
+        }
+        if directive_tail(comment, GO_BUILD).is_some() {
             comments.push(comment);
+        } else if plus_build_open && plus_build_tail(comment).is_some() {
+            pending_plus_build.push(comment);
         }
     }
     comments
 }
 
 const GO_BUILD: &str = "//go:build";
-const PLUS_BUILD: &str = "// +build";
 
 fn directive_tail<'s>(comment: &'s str, directive: &str) -> Option<&'s str> {
     comment
         .strip_prefix(directive)
         .filter(|tail| tail.chars().next().is_none_or(char::is_whitespace))
+}
+
+/// The expression of a `// +build` line. White space between `//` and
+/// `+build` is optional, as in `go/build/constraint`.
+fn plus_build_tail(comment: &str) -> Option<&str> {
+    directive_tail(comment.strip_prefix("//")?.trim_start(), "+build")
 }
 
 /// The build constraint of one file: its filename suffix conjoined with its
@@ -85,8 +127,15 @@ pub fn go_file_build_constraint(
             let mut lines = None;
             for tail in directives
                 .iter()
-                .filter_map(|comment| directive_tail(comment, PLUS_BUILD))
+                .filter_map(|comment| plus_build_tail(comment))
             {
+                // Without a //go:build line every directive is a // +build
+                // line. Go reads any number of them; refusing more than
+                // MAX_PLUS_BUILD_LINES bounds the conjunction's depth and
+                // leaves the file's constraint unknown.
+                if lines.is_none() && directives.len() > MAX_PLUS_BUILD_LINES {
+                    return Err(tail.trim().to_owned());
+                }
                 let line = parse_plus_build_line(tail).ok_or_else(|| tail.trim().to_owned())?;
                 lines = Some(and_option(lines, line));
             }
@@ -116,16 +165,34 @@ fn and_option(left: Option<GoBuildExpr>, right: GoBuildExpr) -> GoBuildExpr {
     }
 }
 
-fn valid_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+/// A build tag character as `go/build/constraint` lexes one: a Unicode letter
+/// or decimal digit, `_` or `.`.
+fn is_tag_char(ch: char) -> bool {
+    use brokk_bifrost_core::text_utils::{is_unicode_decimal_digit, is_unicode_letter};
+    ch == '_' || ch == '.' || is_unicode_letter(ch) || is_unicode_decimal_digit(ch)
 }
 
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.chars().all(is_tag_char)
+}
+
+/// `go/build/constraint` refuses a `// +build` line with more `,` and space
+/// operators than this, and `go/build` then skips that line.
+const MAX_PLUS_BUILD_OPERATORS: usize = 100;
+
+/// Bifrost refuses a header with more `// +build` lines than this; Go has no
+/// such limit.
+const MAX_PLUS_BUILD_LINES: usize = 1000;
+
 /// One legacy `// +build` line: space-separated alternatives of
-/// comma-separated terms, each an optionally negated tag.
+/// comma-separated terms, each an optionally negated tag. `None` is a line
+/// `go/build/constraint` reads with the tag `ignore` for a malformed term or
+/// an empty line, or skips as too complex. Which header lines `go/build` reads
+/// also depends on spellings and blank lines that
+/// [`go_build_constraint_comments`] does not model, so such a line leaves the
+/// file's constraint unknown instead of letting the other lines decide it.
 fn parse_plus_build_line(line: &str) -> Option<GoBuildExpr> {
+    let mut operators = 0;
     let mut alternatives = None;
     for field in line.split_whitespace() {
         let mut terms = None;
@@ -143,9 +210,23 @@ fn parse_plus_build_line(line: &str) -> Option<GoBuildExpr> {
             } else {
                 tag
             };
+            if terms.is_some() {
+                operators += 1;
+                // Stop before the expression grows past the limit, so a long
+                // line is refused with bounded work and recursion depth.
+                if operators > MAX_PLUS_BUILD_OPERATORS {
+                    return None;
+                }
+            }
             terms = Some(and_option(terms, term));
         }
-        let term = terms?;
+        let term = terms.expect("str::split yields at least one term");
+        if alternatives.is_some() {
+            operators += 1;
+            if operators > MAX_PLUS_BUILD_OPERATORS {
+                return None;
+            }
+        }
         alternatives = Some(match alternatives {
             Some(left) => GoBuildExpr::Or(Box::new(left), Box::new(term)),
             None => term,
@@ -154,7 +235,13 @@ fn parse_plus_build_line(line: &str) -> Option<GoBuildExpr> {
     alternatives
 }
 
+/// `go/build/constraint` refuses a `//go:build` expression with more
+/// operands than this.
+const MAX_GO_BUILD_OPERANDS: usize = 1000;
+
 /// One `//go:build` expression: `||` binds loosest, then `&&`, then `!`.
+/// Only spaces and tabs separate tokens, as in `go/build/constraint`; the
+/// caller has already trimmed surrounding Unicode white space as it does.
 fn parse_go_build(text: &str) -> Option<GoBuildExpr> {
     let mut tokens = Vec::new();
     let mut rest = text.trim();
@@ -164,16 +251,19 @@ fn parse_go_build(text: &str) -> Option<GoBuildExpr> {
         } else if rest.starts_with(['!', '(', ')']) {
             1
         } else {
-            rest.find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '.'))
-                .unwrap_or(rest.len())
+            rest.find(|ch: char| !is_tag_char(ch)).unwrap_or(rest.len())
         };
         if token_len == 0 {
             return None;
         }
         tokens.push(&rest[..token_len]);
-        rest = rest[token_len..].trim_start();
+        rest = rest[token_len..].trim_start_matches([' ', '\t']);
     }
-    let mut parser = GoBuildParser { tokens, next: 0 };
+    let mut parser = GoBuildParser {
+        tokens,
+        next: 0,
+        operands: 0,
+    };
     let expr = parser.or(0)?;
     (parser.next == parser.tokens.len()).then_some(expr)
 }
@@ -181,6 +271,8 @@ fn parse_go_build(text: &str) -> Option<GoBuildExpr> {
 struct GoBuildParser<'s> {
     tokens: Vec<&'s str>,
     next: usize,
+    /// Operands parsed so far, counted as `go/build/constraint` counts them.
+    operands: usize,
 }
 
 impl<'s> GoBuildParser<'s> {
@@ -207,6 +299,10 @@ impl<'s> GoBuildParser<'s> {
     }
 
     fn not(&mut self, depth: usize) -> Option<GoBuildExpr> {
+        self.operands += 1;
+        if self.operands > MAX_GO_BUILD_OPERANDS {
+            return None;
+        }
         if self.peek() == Some("!") {
             self.next += 1;
             // Go rejects a double negation.
@@ -409,4 +505,201 @@ pub fn go_target_scopes(
         scope(KNOWN_GOOS, &os_admitted),
         scope(KNOWN_GOARCH, &arch_admitted),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// How `go list` (Go 1.26.11, GOOS=linux GOARCH=amd64) classifies one file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(clippy::enum_variant_names, reason = "named after go list's fields")]
+    enum Listed {
+        GoFiles,
+        IgnoredGoFiles,
+        InvalidGoFiles,
+    }
+
+    fn listed(source: &str) -> Listed {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_go::LANGUAGE.into())
+            .expect("Go grammar");
+        let tree = parser.parse(source, None).expect("Go tree");
+        let directives = go_build_constraint_comments(tree.root_node(), source);
+        match go_file_build_constraint(Path::new("a.go"), &directives) {
+            Ok(None) => Listed::GoFiles,
+            Ok(Some(expr)) => {
+                match expr.eval(&mut |tag| Some(matches!(tag, "linux" | "amd64" | "unix" | "gc"))) {
+                    Some(true) => Listed::GoFiles,
+                    Some(false) => Listed::IgnoredGoFiles,
+                    None => unreachable!("every tag is known"),
+                }
+            }
+            Err(_) => Listed::InvalidGoFiles,
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#23547: //go:build lexing accepted Unicode white space between tokens and non-letter tags, and an overlong // +build line built an unbounded expression"
+    )]
+    fn build_constraint_expressions_classify_files_like_go_list() {
+        use Listed::*;
+        let wide = |count: usize| vec!["windows"; count].join(" || ");
+        let plus = |words: &[&str]| words.join(" ");
+        let cases: Vec<(String, Listed)> = vec![
+            ("//go:build windows\n\npackage p\n".into(), IgnoredGoFiles),
+            (
+                "//go:build linux\u{a0}&&\u{a0}windows\n\npackage p\n".into(),
+                InvalidGoFiles,
+            ),
+            (
+                "//go:build\u{a0}windows\u{a0}\n\npackage p\n".into(),
+                IgnoredGoFiles,
+            ),
+            (
+                "//go:build windows\r\n\r\npackage p\r\n".into(),
+                IgnoredGoFiles,
+            ),
+            (
+                "//go:build linux\r&&\rwindows\n\npackage p\n".into(),
+                InvalidGoFiles,
+            ),
+            (
+                "//go:build linux\u{b}&&\u{c}windows\n\npackage p\n".into(),
+                InvalidGoFiles,
+            ),
+            ("//go:build \u{b2}\n\npackage p\n".into(), InvalidGoFiles),
+            ("//go:build \u{216b}\n\npackage p\n".into(), InvalidGoFiles),
+            ("//go:build a\u{345}\n\npackage p\n".into(), InvalidGoFiles),
+            (
+                "//go:build \u{e9}t\u{e9}\n\npackage p\n".into(),
+                IgnoredGoFiles,
+            ),
+            (
+                format!("//go:build {}\n\npackage p\n", wide(1000)),
+                IgnoredGoFiles,
+            ),
+            (
+                format!("//go:build {}\n\npackage p\n", wide(1001)),
+                InvalidGoFiles,
+            ),
+            (
+                "//go:build linux\n//go:build windows\n\npackage p\n".into(),
+                InvalidGoFiles,
+            ),
+            (
+                "//go:build linux\n// +build windows\n\npackage p\n".into(),
+                GoFiles,
+            ),
+            (
+                format!(
+                    "//go:build linux\n{}\npackage p\n",
+                    "// +build windows\n".repeat(1001)
+                ),
+                GoFiles,
+            ),
+            ("// +build windows\n\npackage p\n".into(), IgnoredGoFiles),
+            (
+                "// +build\u{a0}windows\n\npackage p\n".into(),
+                IgnoredGoFiles,
+            ),
+            (
+                "// +build linux\n// +build windows\n\npackage p\n".into(),
+                IgnoredGoFiles,
+            ),
+            (
+                format!("// +build {}\n\npackage p\n", plus(&["windows"; 101])),
+                IgnoredGoFiles,
+            ),
+            (
+                format!("{}\npackage p\n", "// +build linux\n".repeat(1000)),
+                GoFiles,
+            ),
+        ];
+        let mismatches: Vec<_> = cases
+            .iter()
+            .filter(|(source, expected)| listed(source) != *expected)
+            .map(|(source, expected)| (source, expected, listed(source)))
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+
+        // go/build reads these // +build lines with the tag `ignore`, or skips
+        // them as too complex. Bifrost leaves their constraint unknown.
+        let unknown: Vec<String> = vec![
+            "// +build\n\npackage p\n".into(),
+            "// +build !\n\npackage p\n".into(),
+            "// +build !!linux\n\npackage p\n".into(),
+            "// +build !windows-x\n\npackage p\n".into(),
+            "// +build windows,,linux\n\npackage p\n".into(),
+            "// +build \u{b2}\n\npackage p\n".into(),
+            format!("// +build {}\n\npackage p\n", plus(&["windows"; 102])),
+            format!(
+                "// +build {}\n//+build windows\n\npackage p\n",
+                plus(&["linux"; 102])
+            ),
+            // Parsing stops at the operator limit instead of building (and
+            // recursively dropping) a 200,000-deep expression.
+            format!(
+                "// +build {}\n\npackage p\n",
+                vec!["linux"; 200_000].join(",")
+            ),
+            format!("{}\npackage p\n", "// +build linux\n".repeat(1001)),
+        ];
+        let known: Vec<_> = unknown
+            .iter()
+            .filter(|source| listed(source) != InvalidGoFiles)
+            .collect();
+        assert!(known.is_empty(), "{known:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#23547: only `// +build` with one space was read, and every leading line comment counted, ignoring the header placement go/build requires"
+    )]
+    fn build_constraint_header_placement_matches_go_list() {
+        use Listed::*;
+        let cases: &[(&str, Listed)] = &[
+            ("//+build windows\n\npackage p\n", IgnoredGoFiles),
+            ("//\t+build windows\n\npackage p\n", IgnoredGoFiles),
+            ("//\u{a0}+build windows\n\npackage p\n", IgnoredGoFiles),
+            ("//   +build windows\n\npackage p\n", IgnoredGoFiles),
+            ("// +buildx windows\n\npackage p\n", GoFiles),
+            ("// +build windows\npackage p\n", GoFiles),
+            ("// +build windows\r\n\r\npackage p\r\n", IgnoredGoFiles),
+            ("// +build windows\r\npackage p\r\n", GoFiles),
+            ("// +build windows\n \t \npackage p\n", IgnoredGoFiles),
+            ("// +build windows\n\u{a0}\npackage p\n", IgnoredGoFiles),
+            (
+                "// +build windows\n\n// Package p.\npackage p\n",
+                IgnoredGoFiles,
+            ),
+            ("// Package p.\n// +build windows\npackage p\n", GoFiles),
+            (
+                "// +build windows\n\n// +build linux\npackage p\n",
+                IgnoredGoFiles,
+            ),
+            ("/* c */\n// +build windows\n\npackage p\n", GoFiles),
+            ("// +build windows\n/* c */\n\npackage p\n", GoFiles),
+            ("/* c */\n//go:build windows\n\npackage p\n", IgnoredGoFiles),
+            ("/* c */ //go:build windows\n\npackage p\n", GoFiles),
+            ("//go:build windows\npackage p\n", IgnoredGoFiles),
+            ("\t//go:build windows\n\npackage p\n", IgnoredGoFiles),
+            ("package p\n\n//go:build windows\n", GoFiles),
+            ("\u{feff}//go:build windows\n\npackage p\n", IgnoredGoFiles),
+            ("\u{feff}// +build windows\n\npackage p\n", IgnoredGoFiles),
+            // Outside the header these lines are not read, so their malformed
+            // terms do not matter.
+            ("// +build\npackage p\n", GoFiles),
+            ("// +build windows-x\npackage p\n", GoFiles),
+        ];
+        let mismatches: Vec<_> = cases
+            .iter()
+            .filter(|(source, expected)| listed(source) != *expected)
+            .map(|(source, expected)| (source, expected, listed(source)))
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }

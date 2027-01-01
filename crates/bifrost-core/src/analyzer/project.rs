@@ -2303,6 +2303,12 @@ pub trait Project: AsProject + Send + Sync {
         false
     }
 
+    /// Prove that this exact normalized path is a Git submodule entry of an
+    /// immutable revision tree, so nothing at or below it is readable.
+    fn proves_opaque_gitlink(&self, _rel_path: &Path) -> bool {
+        false
+    }
+
     fn build_authority(&self) -> ProjectBuildAuthority<'_> {
         ProjectBuildAuthority::Current
     }
@@ -3148,12 +3154,30 @@ pub trait Project: AsProject + Send + Sync {
     /// Capture raw bytes only when they fit in `max_bytes`. `None` means the
     /// file exceeded the limit.
     ///
-    /// The default probes [`Project::source_len`] and refuses an oversized
-    /// file unread, then falls back to [`Project::read_file_snapshot`] and a
-    /// post-read length check. A custom provider with neither a size probe
-    /// nor an override therefore reads the whole file before refusing it;
-    /// disk-backed projects override this to open once and read at most
-    /// `max_bytes + 1` bytes.
+    /// Production builds have no default, because no default can be both
+    /// bounded and faithful to a custom [`Project::read_file_snapshot`]
+    /// (#22538). An implementation decides the bound before it copies the
+    /// body, for example by opening one handle and reading at most
+    /// `max_bytes + 1` bytes, or by checking a stored length, and returns the
+    /// exact bytes its unbounded read would return. `Ok(None)` means only a
+    /// proven oversize; a provider that cannot decide returns an operational
+    /// error.
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn read_file_snapshot_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<ProjectFileSnapshot>>;
+
+    /// Capture raw bytes only when they fit in `max_bytes`. `None` means the
+    /// file exceeded the limit.
+    ///
+    /// Production builds require every provider to implement this with a
+    /// bounded read (#22538). Test builds keep this default for hand-written
+    /// fakes: it probes [`Project::source_len`] and refuses an oversized file
+    /// unread, then falls back to [`Project::read_file_snapshot`] and a
+    /// post-read length check, so it reads the whole file before refusing it.
+    #[cfg(any(test, feature = "test-support"))]
     fn read_file_snapshot_limited(
         &self,
         file: &ProjectFile,
@@ -3353,14 +3377,8 @@ fn add_symlink_omission_entries(
     omissions: &[WorkspaceFileOmission],
     parent: &Path,
 ) {
-    use WorkspaceFileOmissionReason::{
-        DanglingSymlink, Symlink, SymlinkToDirectory, UnreadableSymlink,
-    };
     for omission in omissions {
-        if !matches!(
-            omission.reason,
-            Symlink | SymlinkToDirectory | DanglingSymlink | UnreadableSymlink
-        ) {
+        if !omission.reason.is_symlink_entry() {
             continue;
         }
         let mut path = omission.path.as_path();
@@ -4591,6 +4609,55 @@ fn is_ignore_control_file(rel_path: &Path) -> bool {
         .is_some_and(|name| name == BIFROST_IGNORE_FILE_NAME || name == ".gitignore")
 }
 
+/// Whether an omission row lies at `rel`, below it, or above it. Omissions
+/// have no point patch: a changed path that has one needs enumeration.
+///
+/// `omissions` must be sorted by path, as a cached listing's are; unsorted
+/// listings, such as merged multi-root ones, need a scan instead. `Path` orders
+/// by component, so the rows at or below `rel` follow it contiguously. A row at
+/// the workspace root records whole-walk evidence, not a path, so it covers no
+/// file. Rows are decided by their own path: a change to a link's target is
+/// [`WorkspaceFileListingCache::revalidate_symlink_omissions`]'s job.
+fn omission_affects_path(omissions: &[WorkspaceFileOmission], rel: &Path) -> bool {
+    if rel.as_os_str().is_empty() {
+        return omissions
+            .last()
+            .is_some_and(|omission| !omission.path.as_os_str().is_empty());
+    }
+    let first = omissions.partition_point(|omission| omission.path.as_path() < rel);
+    if omissions
+        .get(first)
+        .is_some_and(|omission| omission.path.starts_with(rel))
+    {
+        return true;
+    }
+    rel.ancestors()
+        .skip(1)
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+        .any(|ancestor| {
+            omissions
+                .binary_search_by(|omission| omission.path.as_path().cmp(ancestor))
+                .is_ok()
+        })
+}
+
+/// [`omission_affects_path`] for each of `files`, over a cached listing's
+/// sorted omissions.
+fn omissions_affected<'a>(
+    omissions: &[WorkspaceFileOmission],
+    files: impl IntoIterator<Item = &'a ProjectFile>,
+) -> bool {
+    debug_assert!(
+        omissions
+            .windows(2)
+            .all(|pair| pair[0].path <= pair[1].path),
+        "cached listing omissions must be sorted by path"
+    );
+    files
+        .into_iter()
+        .any(|file| omission_affects_path(omissions, file.rel_path()))
+}
+
 fn has_certified_directory_link(omissions: &[WorkspaceFileOmission]) -> bool {
     omissions.iter().any(|o| {
         o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory && o.directory_entries.is_some()
@@ -5432,13 +5499,19 @@ impl WorkspaceFileListingCache {
         }) || self.symlink_records_changed(symlinks, candidates.into_iter())
     }
 
-    fn certified_point_path_affected(&self, file: &ProjectFile) -> bool {
+    /// Whether a path that stays unlisted still invalidates: an omission row
+    /// it affects, or a certificate that depends on it, may be stale.
+    fn unlisted_point_path_requires_relisting<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a ProjectFile> + Clone,
+    ) -> bool {
         let slot = self
             .cached
             .lock()
             .expect("workspace file listing cache poisoned");
         slot.as_ref().is_some_and(|cached| {
-            certified_directory_links_affected(cached.listing.omissions(), std::iter::once(file))
+            omissions_affected(cached.listing.omissions(), files.clone())
+                || certified_directory_links_affected(cached.listing.omissions(), files)
         })
     }
 
@@ -5466,7 +5539,7 @@ impl WorkspaceFileListingCache {
                 .snapshot()
                 .admits_live_path(file.rel_path())
         {
-            return !self.certified_point_path_affected(file);
+            return !self.unlisted_point_path_requires_relisting(std::iter::once(file));
         }
         if listed {
             let files = {
@@ -5487,7 +5560,9 @@ impl WorkspaceFileListingCache {
                     return false;
                 }
                 if !paths.contains(file) {
-                    return !self.certified_point_path_affected(file);
+                    return !self.unlisted_point_path_requires_relisting(
+                        std::iter::once(file).chain(&paths),
+                    );
                 }
             }
         }
@@ -5554,7 +5629,9 @@ impl WorkspaceFileListingCache {
         else {
             return true;
         };
-        if certified_directory_links_affected(cached.listing.omissions(), removed.iter()) {
+        if omissions_affected(cached.listing.omissions(), removed)
+            || certified_directory_links_affected(cached.listing.omissions(), removed.iter())
+        {
             return false;
         }
         if has_certified_directory_link(cached.listing.omissions()) {
@@ -5632,7 +5709,7 @@ impl WorkspaceFileListingCache {
                 .snapshot()
                 .admits_live_path(file.rel_path())
         {
-            return !self.certified_point_path_affected(file);
+            return !self.unlisted_point_path_requires_relisting(std::iter::once(file));
         }
         // A point update cannot certify an omission's cause. Re-list when a
         // watcher sees a path whose metadata may be skipped by enumeration.
@@ -5663,6 +5740,11 @@ impl WorkspaceFileListingCache {
         else {
             return true;
         };
+        // A removed or replaced omitted entry leaves its row stale, whatever
+        // its reason, certification or listed alias.
+        if omissions_affected(cached.listing.omissions(), std::iter::once(file)) {
+            return false;
+        }
         let was_listed = cached.listing.files().contains(file);
         if listed && was_listed {
             let affects_certified = certified_directory_links_affected(
@@ -8224,6 +8306,23 @@ impl Project for FileSetProject {
                     .is_some_and(|delegate| delegate.proves_closed_refused_prefix(&normalized)))
     }
 
+    fn proves_opaque_gitlink(&self, rel_path: &Path) -> bool {
+        let Some(normalized) = crate::analyzer_owned_paths::normalize_relative(rel_path) else {
+            return false;
+        };
+        if normalized.as_os_str().is_empty() || normalized != rel_path {
+            return false;
+        }
+        let first = ProjectFile::new(self.root(), &normalized);
+        self.live_inventory.is_none()
+            && !self.files.contains(&first)
+            && !self.has_listed_descendant(&normalized)
+            && self
+                .live_delegate
+                .as_deref()
+                .is_some_and(|delegate| delegate.proves_opaque_gitlink(&normalized))
+    }
+
     fn configuration_listing_omissions_complete(&self) -> bool {
         record_omission_certification(self.as_project(), self.configuration_omissions_complete);
         self.configuration_omissions_complete
@@ -10277,6 +10376,11 @@ impl Project for MultiRootProject {
             .has_exact_directory_entry(&ProjectFile::new(owned.checkout.root(), owned.checkout_rel))
     }
 
+    fn proves_opaque_gitlink(&self, rel_path: &Path) -> bool {
+        self.owning_file(&ProjectFile::new(self.root(), rel_path))
+            .is_ok_and(|owned| owned.checkout.proves_opaque_gitlink(&owned.checkout_rel))
+    }
+
     fn directory_entries(
         &self,
         parent: &Path,
@@ -10771,7 +10875,9 @@ pub struct ListingOmissionMatcher<'a> {
 
 impl<'a> ListingOmissionMatcher<'a> {
     pub fn new(all_omissions: &'a [WorkspaceFileOmission]) -> Self {
-        use WorkspaceFileOmissionReason::{DanglingSymlink, NonRegular, SymlinkToDirectory};
+        use WorkspaceFileOmissionReason::{
+            DanglingSymlink, NonRegular, SymlinkToDirectory, SymlinkToNonRegular,
+        };
         if !all_omissions.iter().any(|o| o.reason == SymlinkToDirectory) {
             return Self {
                 special_entries: Vec::new(),
@@ -10784,7 +10890,7 @@ impl<'a> ListingOmissionMatcher<'a> {
         let mut normalized = true;
         for omission in all_omissions {
             match omission.reason {
-                DanglingSymlink | NonRegular => {
+                DanglingSymlink | NonRegular | SymlinkToNonRegular => {
                     normalized &= is_normal_rel_path(&omission.path);
                     special_entries.push(omission.path.as_path());
                 }
@@ -10842,9 +10948,8 @@ impl<'a> ListingOmissionMatcher<'a> {
             }
             WalkError | NonUtf8GitPath | NonUtf8Directory | Unknown | UnreadableSymlink
             | BoundedTree => file_matches(&omission.path) || dir_may_contain(&omission.path),
-            DanglingSymlink | NonRegular | NotSupplied | Symlink | NonUtf8Name => {
-                file_matches(&omission.path)
-            }
+            DanglingSymlink | NonRegular | SymlinkToNonRegular | NotSupplied | Symlink
+            | NonUtf8Name => file_matches(&omission.path),
         }
     }
 
@@ -11960,6 +12065,35 @@ pub enum WorkspaceFileOmissionReason {
     /// the selected domain is the caller's declared frame of reference; every
     /// real omission inside that selection still fails closed.
     NotSelected,
+    /// A symbolic link to a FIFO, socket, device or other special entry.
+    /// The link is visible but its target supplies no analyzable content.
+    SymlinkToNonRegular,
+}
+
+impl WorkspaceFileOmissionReason {
+    /// Whether the omitted entry itself is a symbolic link, regardless of target.
+    pub fn is_symlink_entry(self) -> bool {
+        matches!(
+            self,
+            Self::Symlink
+                | Self::SymlinkToDirectory
+                | Self::DanglingSymlink
+                | Self::UnreadableSymlink
+                | Self::SymlinkToNonRegular
+        )
+    }
+
+    fn held_symlink(kind: WorkspacePathKind) -> Self {
+        match kind {
+            WorkspacePathKind::File => Self::Symlink,
+            WorkspacePathKind::Directory => Self::SymlinkToDirectory,
+            WorkspacePathKind::Other => Self::SymlinkToNonRegular,
+            WorkspacePathKind::Absent => Self::DanglingSymlink,
+            WorkspacePathKind::Refused | WorkspacePathKind::Indeterminate => {
+                Self::UnreadableSymlink
+            }
+        }
+    }
 }
 
 /// Whether an omission can hide a workspace source for any language. A walk
@@ -11990,6 +12124,7 @@ pub fn omission_may_hide_source(reason: WorkspaceFileOmissionReason) -> bool {
         | WorkspaceFileOmissionReason::Symlink
         | WorkspaceFileOmissionReason::DanglingSymlink
         | WorkspaceFileOmissionReason::NonRegular
+        | WorkspaceFileOmissionReason::SymlinkToNonRegular
         | WorkspaceFileOmissionReason::NonUtf8Name => false,
     }
 }
@@ -12040,7 +12175,7 @@ fn classify_symlink_with_owned(
         Ok(target) if target.is_dir() => WorkspaceFileOmissionReason::SymlinkToDirectory,
         // A FIFO, socket or device: reading it can block, and nothing can
         // hide behind it.
-        Ok(_) => WorkspaceFileOmissionReason::NonRegular,
+        Ok(_) => WorkspaceFileOmissionReason::SymlinkToNonRegular,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             WorkspaceFileOmissionReason::DanglingSymlink
         }
@@ -12780,6 +12915,11 @@ fn reconcile_live_directory_certificates(
     }
 }
 
+/// `GIT_CONFIG_PARAMETERS` is not a redirection here: every certificate
+/// query runs under the hardened environment, which strips it, as do the
+/// listing's `git status` and its ignore-input receipt. `GIT_CONFIG_COUNT`
+/// pairs survive hardening and the receipt cannot sample them, so they still
+/// refuse a certificate.
 fn git_certificate_authority(root: &Path) -> Option<bool> {
     let redirected = [
         "GIT_DIR",
@@ -12788,7 +12928,6 @@ fn git_certificate_authority(root: &Path) -> Option<bool> {
         "GIT_COMMON_DIR",
         "GIT_NAMESPACE",
         "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some());
@@ -12822,8 +12961,11 @@ fn run_bounded_git(
         &crate::process::BoundedProcessRequest {
             program: program.to_owned(),
             args: argv,
-            env: Vec::new(),
-            clear_env: false,
+            // The environment of the listing's `git status` and its ignore
+            // receipt, so a certificate answers for the configuration they
+            // read and never for an injected `GIT_CONFIG_PARAMETERS`.
+            env: crate::gitblob::hardened_git_environment(),
+            clear_env: true,
             cwd: caller_cwd,
             stdin,
             timeout,
@@ -13600,12 +13742,7 @@ fn collect_held_listing(
             } else if ty.is_file() {
                 WorkspaceFileOmissionReason::NonUtf8Name
             } else if ty.is_symlink() {
-                match workspace_path_kind_for_root(root, &rel) {
-                    WorkspacePathKind::File => WorkspaceFileOmissionReason::Symlink,
-                    WorkspacePathKind::Directory => WorkspaceFileOmissionReason::SymlinkToDirectory,
-                    WorkspacePathKind::Absent => WorkspaceFileOmissionReason::DanglingSymlink,
-                    _ => WorkspaceFileOmissionReason::UnreadableSymlink,
-                }
+                WorkspaceFileOmissionReason::held_symlink(workspace_path_kind_for_root(root, &rel))
             } else {
                 WorkspaceFileOmissionReason::NonRegular
             };
@@ -13657,10 +13794,7 @@ fn collect_held_listing(
                         files.insert(ProjectFile::new(root.root(), rel));
                         continue;
                     }
-                    WorkspacePathKind::File => WorkspaceFileOmissionReason::Symlink,
-                    WorkspacePathKind::Directory => WorkspaceFileOmissionReason::SymlinkToDirectory,
-                    WorkspacePathKind::Absent => WorkspaceFileOmissionReason::DanglingSymlink,
-                    _ => WorkspaceFileOmissionReason::UnreadableSymlink,
+                    kind => WorkspaceFileOmissionReason::held_symlink(kind),
                 }
             } else {
                 WorkspaceFileOmissionReason::NonRegular
@@ -14226,7 +14360,7 @@ pub fn is_rust_target_layout_main(path: &Path) -> bool {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub struct IgnoreTestEnvironment {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    saved: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -14251,9 +14385,31 @@ impl IgnoreTestEnvironment {
             environment.push(("USERPROFILE", home.to_path_buf()));
         }
         for (name, value) in environment {
-            saved.push((name, std::env::var_os(name)));
+            saved.push((name.into(), std::env::var_os(name)));
             unsafe {
                 std::env::set_var(name, value);
+            }
+        }
+        // Configuration a parent injects through the environment (a session
+        // credential helper's `GIT_CONFIG_PARAMETERS` include, or
+        // `GIT_CONFIG_COUNT` pairs) is not part of a test's fixture.
+        for (name, value) in std::env::vars_os() {
+            let upper = name.to_ascii_uppercase();
+            let upper = upper.as_encoded_bytes();
+            let indexed = |prefix: &[u8]| {
+                upper.strip_prefix(prefix).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit)
+                })
+            };
+            if upper == b"GIT_CONFIG_PARAMETERS"
+                || upper == b"GIT_CONFIG_COUNT"
+                || indexed(b"GIT_CONFIG_KEY_")
+                || indexed(b"GIT_CONFIG_VALUE_")
+            {
+                unsafe {
+                    std::env::remove_var(&name);
+                }
+                saved.push((name, Some(value)));
             }
         }
         Self { saved, _lock: lock }
@@ -14996,6 +15152,7 @@ mod tests {
             R::NotSupplied,
             R::DanglingSymlink,
             R::NonRegular,
+            R::SymlinkToNonRegular,
             R::Symlink,
             R::NonUtf8Name,
         ] {
@@ -15041,7 +15198,7 @@ mod tests {
                 && p.file_name().is_some_and(|n| n == "package-lock.json")
         };
         let scope = |p: &Path| !p.components().any(|c| c.as_os_str() == "node_modules");
-        for reason in [R::DanglingSymlink, R::NonRegular] {
+        for reason in [R::DanglingSymlink, R::NonRegular, R::SymlinkToNonRegular] {
             let rows = vec![
                 row(
                     "app",
@@ -22030,7 +22187,7 @@ mod tests {
         assert!(
             listing.omissions.iter().any(|omission| {
                 omission.path == std::path::Path::new("generated.rs")
-                    && omission.reason == WorkspaceFileOmissionReason::NonRegular
+                    && omission.reason == WorkspaceFileOmissionReason::SymlinkToNonRegular
             }),
             "{:?}",
             listing.omissions
@@ -24504,6 +24661,7 @@ mod s1_listing_tests {
                 | Reason::Symlink
                 | Reason::DanglingSymlink
                 | Reason::NonRegular
+                | Reason::SymlinkToNonRegular
                 | Reason::NonUtf8Name => false,
             }
         }
@@ -24517,6 +24675,7 @@ mod s1_listing_tests {
             Reason::DanglingSymlink,
             Reason::UnreadableSymlink,
             Reason::NonRegular,
+            Reason::SymlinkToNonRegular,
             Reason::NonUtf8Name,
             Reason::NonUtf8Directory,
             Reason::BoundedTree,
@@ -26275,6 +26434,7 @@ mod ignore_witness_tests {
             ),
             ("HOMEDRIVE", "C:".into()),
             ("HOMEPATH", "\\home".into()),
+            ("GIT_CONFIG_PARAMETERS", "'core.abbrev=9'".into()),
         ] {
             let before = std::env::var_os(name);
             set(name, &value);
@@ -26290,11 +26450,9 @@ mod ignore_witness_tests {
         assert_eq!(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap(), original);
         // Configuration injected from unwatched sources cannot be certified:
         // fail closed, while the retained observation stays usable.
-        for (name, value) in [
-            ("GIT_CONFIG_COUNT", "0"),
-            ("GIT_CONFIG_PARAMETERS", "'core.abbrev=9'"),
-        ] {
-            set(name, std::ffi::OsStr::new(value));
+        {
+            let name = "GIT_CONFIG_COUNT";
+            set(name, std::ffi::OsStr::new("0"));
             let observed = WorkspaceFileListingCache::new(root.clone())
                 .listing_with_ignore_observation()
                 .unwrap();
@@ -26311,6 +26469,77 @@ mod ignore_witness_tests {
         let index = fresh_witness(&root);
         unset("GIT_INDEX_FILE");
         assert_eq!(index, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#23159: GIT_CONFIG_PARAMETERS (a session credential-helper include) removed every directory-link certificate and ignore witness"
+    )]
+    fn injected_command_line_configuration_neither_removes_nor_changes_certificates() {
+        let (temp, _e, root) = fixture();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/readme.md"), "docs\n").unwrap();
+        std::os::unix::fs::symlink("data", root.join("link")).unwrap();
+        let ignores_data = temp.path().join("ignores-data");
+        std::fs::write(&ignores_data, "data/\n").unwrap();
+        let config = |name: &str, body: String| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.display().to_string()
+        };
+        let credential_only = config(
+            "credential-only",
+            "[credential \"https://github.com\"]\n\thelper = \"\"\n".into(),
+        );
+        let excludes = config(
+            "excludes",
+            format!("[core]\n\texcludesFile = {}\n", ignores_data.display()),
+        );
+        let nested = config("nested", format!("[include]\n\tpath = {excludes}\n"));
+        let global = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
+        let certificate = || {
+            let listing = WorkspaceFileListingCache::new(root.clone())
+                .listing_with_ignore_observation()
+                .unwrap()
+                .listing;
+            let entries = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .expect("the directory link is an omission")
+                .directory_entries
+                .clone();
+            (entries.is_some(), listing.witness().is_some())
+        };
+        let injected = [
+            format!("'include.path={credential_only}'"),
+            format!("'core.excludesFile={}'", ignores_data.display()),
+            "'core.excludesFile=/dev/null'".into(),
+            format!("'include.path={nested}'"),
+            format!("'includeIf.gitdir:/.path={excludes}'"),
+            "'core.symlinks=false'".into(),
+        ];
+        // Unignored target: certified and witnessed with or without an
+        // injection. Globally ignored target: never certified, even when the
+        // injection would hide the global excludes file from a Git read.
+        for ignored in [false, true] {
+            let body = if ignored {
+                format!("[core]\n\texcludesFile = {}\n", ignores_data.display())
+            } else {
+                String::new()
+            };
+            std::fs::write(&global, body).unwrap();
+            age_ignore_test_inputs(&root);
+            let baseline = certificate();
+            assert_eq!(baseline, (!ignored, true), "ignored={ignored}");
+            for value in &injected {
+                unsafe { std::env::set_var("GIT_CONFIG_PARAMETERS", value) };
+                let observed = certificate();
+                unsafe { std::env::remove_var("GIT_CONFIG_PARAMETERS") };
+                assert_eq!(observed, baseline, "ignored={ignored} {value}");
+            }
+        }
     }
 
     #[test]
@@ -27864,6 +28093,168 @@ mod certified_directory_link_tests {
                 .directory_entries
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20849: point updates kept stale omission rows for removed or replaced paths"
+    )]
+    fn point_updates_at_omitted_paths_relist() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::create_dir(root.join("links")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        std::fs::write(root.join("data/file.secret"), "secret").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+        std::fs::write(root.join("one.txt"), "1").unwrap();
+        std::fs::write(root.join("link_extra"), "extra").unwrap();
+        symlink("data", root.join("link")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("missing", root.join("links/inner")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let paths = |omissions: &[WorkspaceFileOmission]| {
+            omissions
+                .iter()
+                .map(|o| o.path.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let fresh = || {
+            paths(
+                &collect_workspace_files_with_omissions(&root)
+                    .unwrap()
+                    .omissions,
+            )
+        };
+        assert!(cache.listing().unwrap().omissions().iter().any(|o| {
+            o.path == Path::new("link")
+                && o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory
+                && o.directory_entries.is_none()
+        }));
+        // A path no omission row affects still patches without a walk, even
+        // when its name extends an omitted path's name.
+        let walks = cache.walk_count();
+        std::fs::remove_file(root.join("one.txt")).unwrap();
+        assert!(cache.update_path(&ProjectFile::new(&root, "one.txt"), false));
+        std::fs::remove_file(root.join("link_extra")).unwrap();
+        assert!(cache.update_path(&ProjectFile::new(&root, "link_extra"), false));
+        assert_eq!(cache.walk_count(), walks);
+        assert_eq!(paths(cache.listing().unwrap().omissions()), fresh());
+        // The removed uncertified link, a removed directory holding only an
+        // omission, and a regular file replacing an omitted link.
+        let removed_link = ProjectFile::new(&root, "link");
+        let removed_dir = ProjectFile::new(&root, "links");
+        let replaced = ProjectFile::new(&root, "dangling");
+        // A path below the omitted link names an entry the listing omits.
+        assert!(!cache.update_path(&ProjectFile::new(&root, "link/child.txt"), false));
+        std::fs::remove_file(root.join("link")).unwrap();
+        assert!(!cache.remove_paths(std::slice::from_ref(&removed_link)));
+        assert!(!cache.update_path(&removed_link, false));
+        cache.invalidate();
+        cache.listing().unwrap();
+        std::fs::remove_file(root.join("links/inner")).unwrap();
+        std::fs::remove_dir(root.join("links")).unwrap();
+        assert!(!cache.update_path(&removed_dir, false));
+        cache.invalidate();
+        cache.listing().unwrap();
+        std::fs::remove_file(root.join("dangling")).unwrap();
+        std::fs::write(root.join("dangling"), "regular").unwrap();
+        assert!(!cache.update_path(&replaced, true));
+        // Component order differs from byte order: "a/b/child" sorts before
+        // "a/b-extra" because "b" < "b-extra", while '/' > '-' in bytes.
+        let row = |path: &str, reason| WorkspaceFileOmission {
+            path: PathBuf::from(path),
+            reason,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let mut rows = vec![
+            row("a/b-extra", WorkspaceFileOmissionReason::DanglingSymlink),
+            row("a/b/child", WorkspaceFileOmissionReason::DanglingSymlink),
+        ];
+        rows.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(rows[0].path, Path::new("a/b/child"));
+        for (rel, affected) in [
+            ("a", true),
+            ("a/b", true),
+            ("a/b/child/x", true),
+            ("a/b-extra", true),
+            ("a/b/other", false),
+            ("a/b-", false),
+            ("a/c", false),
+        ] {
+            assert_eq!(
+                omission_affects_path(&rows, Path::new(rel)),
+                affected,
+                "{rel}"
+            );
+        }
+        // A root row covers no file; duplicate paths with different reasons
+        // still match as ancestors.
+        rows.push(row("", WorkspaceFileOmissionReason::Unknown));
+        rows.push(row("a/b", WorkspaceFileOmissionReason::DanglingSymlink));
+        rows.push(row("a/b", WorkspaceFileOmissionReason::NonRegular));
+        rows.sort_by(|left, right| left.path.cmp(&right.path));
+        for (rel, affected) in [
+            ("a/b/other", true),
+            ("a/b-extra/x", true),
+            ("a/b-", false),
+            ("b", false),
+        ] {
+            assert_eq!(
+                omission_affects_path(&rows, Path::new(rel)),
+                affected,
+                "{rel}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20849: replacing a listed file symlink kept its omission and alias"
+    )]
+    fn replacing_listed_file_symlink_relists() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::write(root.join("data/a.txt"), "a").unwrap();
+        symlink("data/a.txt", root.join("alias")).unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "initial");
+        let cache = WorkspaceFileListingCache::new(root.clone());
+        let alias = ProjectFile::new(&root, "alias");
+        let target = ProjectFile::new(&root, "data/a.txt");
+        let listing = cache.listing().unwrap();
+        assert!(listing.files().contains(&alias));
+        assert!(
+            listing
+                .omissions()
+                .iter()
+                .any(|o| o.path == Path::new("alias")
+                    && o.reason == WorkspaceFileOmissionReason::Symlink)
+        );
+        assert!(!listing.aliases().by_path.is_empty());
+        // An edit of an ordinary listed file still patches without a walk.
+        let walks = cache.walk_count();
+        std::fs::write(root.join("data/a.txt"), "edit").unwrap();
+        assert!(cache.update_path(&target, true));
+        assert_eq!(cache.walk_count(), walks);
+        assert!(!cache.listing().unwrap().omissions().is_empty());
+        std::fs::remove_file(root.join("alias")).unwrap();
+        std::fs::write(root.join("alias"), "regular").unwrap();
+        assert!(!cache.update_path(&alias, true));
+        cache.invalidate();
+        let listing = cache.listing().unwrap();
+        assert!(listing.files().contains(&alias));
+        assert!(listing.omissions().is_empty());
+        assert!(listing.aliases().by_path.is_empty());
     }
 
     #[cfg(unix)]

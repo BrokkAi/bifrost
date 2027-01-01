@@ -34,6 +34,39 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_rust::graph_support::RustCargoRouteError;
 use brokk_bifrost_rust::usage_walks::RustUsageWalks;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_macro_syntax<'tree, T>(
+    rust: &RustAnalyzer,
+    tree: &'tree tree_sitter::Tree,
+    primary_tree: Option<&tree_sitter::Tree>,
+    invocation: tree_sitter::Node<'tree>,
+    source: &str,
+    token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+    inventory: &brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory,
+    enclosing_fragments: &[&tree_sitter::Tree],
+    import_inventories: &[(
+        &tree_sitter::Tree,
+        &brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory,
+    )],
+    resolve: impl FnOnce(&brokk_bifrost_rust::macro_matcher::StandardMacroInvocation<'_, '_>) -> T,
+) -> T {
+    let exported = inventory.exported(tree);
+    resolve(
+        &brokk_bifrost_rust::macro_matcher::StandardMacroInvocation {
+            tree,
+            primary_tree,
+            lexical_caches: rust.inner.adapter().lexical_caches(),
+            token: Some(token),
+            invocation,
+            source,
+            exported: Some(&exported),
+            lexical_context: invocation,
+            enclosing_fragments,
+            import_inventories,
+        },
+    )
+}
+
 /// Resolve a built-in macro through Rust's query-local visibility
 /// facts before ordinary call-reference dispatch. The final path segment only
 /// selects this parser/resolver route; identity always comes from the Rust
@@ -175,22 +208,21 @@ pub(crate) fn dispatch(
             &owned_inventory
         };
         let fallback_inventory = [(tree, inventory)];
-        let exported = inventory.exported(tree);
-        let syntax = brokk_bifrost_rust::macro_matcher::StandardMacroInvocation {
+        let identity = with_macro_syntax(
+            rust,
             tree,
-            primary_tree: macro_source.map(|source| source.prepared.tree()),
-            lexical_caches: rust.inner.adapter().lexical_caches(),
-            token: Some(proof.token()),
+            macro_source.map(|source| source.prepared.tree()),
             invocation,
             source,
-            exported: Some(&exported),
-            lexical_context: invocation,
-            enclosing_fragments: &enclosing,
-            import_inventories: prepared_inventories
+            proof.token(),
+            inventory,
+            &enclosing,
+            prepared_inventories
                 .as_deref()
                 .unwrap_or(&fallback_inventory),
-        };
-        let identity = proof.standard_macro_identity(file, &syntax).unwrap_or(
+            |syntax| proof.standard_macro_identity(file, syntax),
+        )
+        .unwrap_or(
             brokk_bifrost_rust::macro_matcher::StandardMacroIdentity::Unknown(
                 brokk_bifrost_rust::macro_matcher::StandardMacroIdentityUnknown::Unresolved,
             ),

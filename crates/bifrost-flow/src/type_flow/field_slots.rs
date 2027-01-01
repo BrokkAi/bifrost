@@ -2723,17 +2723,14 @@ fn classify_stored_value(
             .iter()
             .find(|call| call.result == Some(value) || call.normal_results.contains(&value))
         {
-            let (seed, kind) = adapter
-                .exact_call_result_class(workspace, procedure, call)
-                .map_or_else(
-                    || {
-                        (
-                            adapter.constructed_class(workspace, procedure, call),
-                            SourceSiteKind::ConstructorCall,
-                        )
-                    },
-                    |classes| (ClassSeed::Classes(classes), SourceSiteKind::ExactCallResult),
-                );
+            let (seed, kind) = match adapter.exact_call_result_class(workspace, procedure, call) {
+                Ok(Some(classes)) => (ClassSeed::Classes(classes), SourceSiteKind::ExactCallResult),
+                Err(reason) => (ClassSeed::Unknown(reason), SourceSiteKind::Unknown),
+                Ok(None) => (
+                    adapter.constructed_class(workspace, procedure, call),
+                    SourceSiteKind::ConstructorCall,
+                ),
+            };
             classified.observe_seed(seed, &file, span, kind);
             continue;
         }

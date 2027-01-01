@@ -268,7 +268,14 @@ fn go_target_keys(
         // A row whose unit cannot be rebuilt or verified may still be the
         // target, and so may a row whose stored identifier disagrees with its
         // rebuilt unit. Corrupt rows are store errors, as in projection.
-        let Some(unit) = hydrate_fragment_unit(ready, ordinal, &file, &row)? else {
+        let unit = hydrate_fragment_unit(ready, ordinal, &file, &row)?;
+        if !session.observe_cancellation()
+            || cancellation.is_cancelled()
+            || ready.inventory.selected_read_cancelled()
+        {
+            return Ok(GoTargetKeys::Stopped);
+        }
+        let Some(unit) = unit else {
             return Ok(GoTargetKeys::Unavailable);
         };
         if unit.identifier() != identifier {
@@ -277,6 +284,14 @@ fn go_target_keys(
         if unit == *target {
             keys.push(row.unit_key);
         }
+    }
+    #[cfg(test)]
+    super::go_world::cancel_at("keys");
+    if !session.observe_cancellation()
+        || cancellation.is_cancelled()
+        || ready.inventory.selected_read_cancelled()
+    {
+        return Ok(GoTargetKeys::Stopped);
     }
     Ok(GoTargetKeys::Keys(keys))
 }
@@ -515,7 +530,14 @@ pub(super) fn go_selected_target_match(
         GoTargetKeys::Unavailable => return Ok(GoSelectedTargetMatch::Unavailable),
         GoTargetKeys::Stopped => return Ok(GoSelectedTargetMatch::Stopped),
     };
-    match go_unresolved_route_check(ready, ordinal, target, cancellation, session)? {
+    let route = go_unresolved_route_check(ready, ordinal, target, cancellation, session)?;
+    if !session.observe_cancellation()
+        || cancellation.is_cancelled()
+        || ready.inventory.selected_read_cancelled()
+    {
+        return Ok(GoSelectedTargetMatch::Stopped);
+    }
+    match route {
         GoUnresolvedRoute::Clear => {}
         GoUnresolvedRoute::Unavailable => return Ok(GoSelectedTargetMatch::Unavailable),
         GoUnresolvedRoute::Stopped => return Ok(GoSelectedTargetMatch::Stopped),
@@ -629,7 +651,14 @@ pub(super) fn go_selected_target_match(
                         units: BTreeMap::from([(coordinate, vec![row])]),
                         lexical: BTreeMap::new(),
                     };
-                    match project_fragment_definition(ready, coordinate, &mut one)? {
+                    let projected = project_fragment_definition(ready, coordinate, &mut one)?;
+                    if !session.observe_cancellation()
+                        || cancellation.is_cancelled()
+                        || ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(GoSelectedTargetMatch::Stopped);
+                    }
+                    match projected {
                         Some(SelectedNativeDefinition::Unit(unit)) if unit != *target => {}
                         _ => return Ok(GoSelectedTargetMatch::Unavailable),
                     }
@@ -905,16 +934,21 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(go_hierarchy_stop(session));
         }
         let path = crate::path_utils::rel_path_string(target.source());
-        let Some(mount) = self.mount_table().mount_for_path("go", &path)? else {
+        let Some(mount) = go_read_or!(
+            self.go_mount_for_path(&path, cancellation),
+            go_hierarchy_stop(session)
+        ) else {
             return Ok(GoHierarchyDefinitionMatch::Missing);
         };
-        let found = match go_selected_target_match(
-            &self.ready,
-            mount.ordinal(),
-            target,
-            cancellation,
-            session,
-        )? {
+        let found =
+            go_selected_target_match(&self.ready, mount.ordinal(), target, cancellation, session)?;
+        if !session.observe_cancellation()
+            || cancellation.is_cancelled()
+            || self.ready.inventory.selected_read_cancelled()
+        {
+            return Ok(go_hierarchy_stop(session));
+        }
+        let found = match found {
             GoSelectedTargetMatch::Matched(rows) => {
                 rows.into_iter().map(|(id, _, _)| id).collect::<Vec<_>>()
             }
@@ -1558,7 +1592,15 @@ impl SelectedResolutionOperation<'_, '_> {
         if let Some(stale) = self.bounded_terminal_stale() {
             return Ok(stale);
         }
-        let query_result_slot = self.point_query_result_slot_at(locator, cancellation)?;
+        let query_result_slot = match self.point_query_result_slot_at(locator, cancellation) {
+            Ok(slot) => slot,
+            Err(error) if error.is_cancelled() => {
+                return Ok(BoundedResolution::Cancelled {
+                    work: Default::default(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if locator.call_argument_ordinal().is_some() && query_result_slot.is_none() {
             return Ok(if cancellation.is_cancelled() {
                 BoundedResolution::Cancelled {
@@ -1759,7 +1801,16 @@ impl SelectedResolutionOperation<'_, '_> {
         };
         let query_result_slot = match query_result_slot {
             Some(slot) => Some(slot),
-            None => self.point_query_result_slot_at(selected_locator, cancellation)?,
+            None => match self.point_query_result_slot_at(selected_locator, cancellation) {
+                Ok(slot) => slot,
+                // Finishing the session keeps the lexical work already charged.
+                Err(error) if error.is_cancelled() => {
+                    return Ok(Err(session.finish(
+                        SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+                    )));
+                }
+                Err(error) => return Err(error),
+            },
         };
         if selected_locator.call_argument_ordinal().is_some() && query_result_slot.is_none() {
             return Ok(Err(session.finish(
@@ -4839,6 +4890,116 @@ mod argument_reason_digest_tests {
             outputs[outputs.len() / 2..],
             "same source with shifted parser and store IDs"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22513: post-stop projection reads after bounded session budget stop"
+    )]
+    fn bounded_go_stop_skips_projection() {
+        use super::super::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        let (store, workspace, snapshots) =
+            super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture();
+        store.conn.execute_fixture(|conn| {
+            conn.execute_batch(
+                "INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified)
+                 SELECT id,0,0,0,10,0,1,1 FROM blobs;
+                 INSERT INTO resolution_semantic_sites(blob_id,source_site,namespace,semantic_role,semantic_key)
+                 SELECT id,0,'type','reference',0 FROM blobs;
+                 INSERT INTO go_context_selections(selection_id,workspace_id,lang,generation,base_profile_digest,domain_dir,gowork_path,profile_digest,derivation_identity)
+                 SELECT 1,workspace_id,lang,generation,zeroblob(32),'.','',zeroblob(32),zeroblob(32) FROM workspace_heads;
+                 INSERT INTO go_context_publications
+                 SELECT 1,1,workspace_id,lang,generation,revision,NULL,zeroblob(32),zeroblob(32),1,jsonb('[]') FROM workspace_heads;
+                 INSERT INTO go_package_instances(package_id,context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key)
+                 VALUES(1,1,'example.test/p','p','','.',zeroblob(32),1,jsonb('[]'),unhex(printf('%064x',1)));
+                 INSERT INTO go_package_files VALUES(1,'go','fixture.go');",
+            ).unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let locator = SelectedSemanticLocator::new(
+            "go",
+            "fixture.go",
+            ResolutionSiteId::new(0),
+            LoweredSemanticRole::Reference,
+        );
+        let run = |budget| {
+            let _trace = begin_production_selected_sql_trace(&store);
+            let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    ),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("published fixture opens")
+            };
+            let prepared = GoPreparedImportContext {
+                stage: crate::analyzer::resolution::go_external_authority::GoPreparationStage::Full,
+                context: operation
+                    .empty_contexts(&ResolutionCompletion::Complete)
+                    .unwrap(),
+                demand: brokk_bifrost_resolution::operation::stage::GoDemandContext {
+                    context_id: 1,
+                    world: None,
+                    caller_package_id: None,
+                    import_packages: Default::default(),
+                    context_completions: Default::default(),
+                    import_name_completions: Default::default(),
+                    modeled_imports: Default::default(),
+                },
+                source_import_refusals: Vec::new(),
+                package_inventory: Default::default(),
+                blueprint: None,
+                diagnostic_view: None,
+            };
+            let result = operation
+                .resolve_native_reference_units_bounded_for_go_request(
+                    prepared,
+                    None,
+                    &locator,
+                    budget,
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                    &mut Default::default(),
+                    &mut Default::default(),
+                )
+                .unwrap()
+                .value;
+            let cost = finish_production_selected_sql_trace(&store);
+            let reads = cost
+                .statements
+                .iter()
+                .filter(|sql| sql.contains("main.resolution_named_argument_labels"))
+                .count();
+            (result, reads)
+        };
+        let (control, reads) = run(ReceiverAnalysisBudget::default());
+        // Refuse the first resolver round while leaving the caller token live.
+        let (stop, stopped_reads) = run(ReceiverAnalysisBudget {
+            max_resolution_rounds: 0,
+            ..Default::default()
+        });
+        assert!(matches!(control, BoundedResolution::Complete { .. }));
+        assert!(reads > 0, "{control:?}");
+        assert!(matches!(
+            stop,
+            BoundedResolution::Exceeded {
+                limit: ReceiverBudgetLimit::ResolutionRounds,
+                ..
+            }
+        ));
+        assert_eq!(stopped_reads, 0, "named-argument read after budget stop");
     }
 
     #[test]
@@ -8415,5 +8576,72 @@ mod external_route_owner_coverage_tests {
                 .is_none(),
             "a later successful placement must not replace a known partial read"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_type_site_cancellation_tests {
+    use super::*;
+    use crate::analyzer::store::resolution_operation::go_hierarchy::GoPointPostReadCancelProbe;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#22521: a stopped argument slot read escaped native type site selection as a store error"
+    )]
+    fn stopped_argument_slot_read_finishes_as_cancelled() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let opening = CancellationToken::new();
+        let opened = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &opening,
+            )
+            .unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = opened else {
+            panic!("admitted fixture must open: {opened:?}");
+        };
+        let live = CancellationToken::new();
+        let locator = SelectedSemanticLocator::for_reference_range("go", "fixture.go", 0, 1)
+            .with_call_argument_ordinal(0);
+        let select = |operation: &mut SelectedResolutionOperation<'_, '_>| {
+            let session =
+                ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&live));
+            operation.select_native_type_site(&locator, None, None, &live, &session)
+        };
+        assert!(matches!(
+            select(&mut operation).unwrap(),
+            Err(BoundedResolution::Complete {
+                value: SelectedResolutionOperationOutcome::Native(
+                    SelectedResolutionLocated::Missing(_)
+                ),
+                ..
+            })
+        ));
+        // Stop only the selected read, right after the argument slot row read.
+        let probe = GoPointPostReadCancelProbe::arm();
+        let selected = select(&mut operation);
+        assert!(probe.fired(), "the argument slot read ran");
+        match selected {
+            // The caller's session is live, so it finishes the typed cancelled
+            // outcome and keeps the lexical lookup work already charged.
+            Ok(Err(BoundedResolution::Complete {
+                value: SelectedResolutionOperationOutcome::Cancelled(_),
+                work,
+            })) => assert!(work.scope_nodes > 0),
+            Err(error) => panic!("a stopped argument slot read escaped as {error:?}"),
+            Ok(_) => panic!("a stopped argument slot read must finish as cancelled"),
+        }
+        assert!(!live.is_cancelled());
     }
 }

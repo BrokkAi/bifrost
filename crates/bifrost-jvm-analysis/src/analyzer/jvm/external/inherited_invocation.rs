@@ -249,6 +249,35 @@ fn certified_source_erasure(
             })
 }
 
+pub(super) fn same_certified_erasure(
+    overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
+    selected: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+    own: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+    ancestor: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+    rival: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol;
+    let digest = &own.provenance.pack_digest;
+    if [selected, ancestor, rival]
+        .iter()
+        .any(|symbol| &symbol.provenance.pack_digest != digest)
+    {
+        return false;
+    }
+    let erased = |ty: &SemanticModelSymbol, method: &SemanticModelSymbol| {
+        let fact = owner_declaration(overlay.active_models()?, ty)?;
+        certified_erased_descriptor(
+            ty,
+            method,
+            &fact,
+            method.structured_signature.as_ref()?,
+            overlay,
+        )
+        .map(|(args, _)| args)
+    };
+    erased(ancestor, rival).is_some_and(|args| erased(selected, own) == Some(args))
+}
+
 fn certified_erased_descriptor(
     declaring: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
     member: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
@@ -478,7 +507,7 @@ pub(super) fn certified_pack_owner(
 // For the unnamed package every dotted owner could be a nested type: JDK
 // source shards do not retain whether the archive used module-prefixed or
 // flat layout, so their shard name and source path cannot prove otherwise.
-fn source_owner_may_share_package(owner: &str, access_package: &str) -> bool {
+pub(super) fn source_owner_may_share_package(owner: &str, access_package: &str) -> bool {
     access_package.is_empty()
         || owner
             .strip_prefix(access_package)
@@ -506,7 +535,7 @@ fn value_rival_is_accessible(member: &MemberFact, owner_name: &str, access_packa
 // The dependency adapter rewrites the producer name after composition. Its
 // verified extraction is Single only for one source ZIP; mixed inputs are a
 // SourceSet, even when the source pack supplied the retained extraction kind.
-fn is_exact_jdk_source_archive(
+pub(super) fn is_exact_jdk_source_archive(
     producer: &str,
     extraction: Option<&brokk_bifrost_analysis::analyzer::semantic_model::ArtifactExtraction>,
 ) -> bool {
@@ -544,6 +573,16 @@ pub(super) fn owner_inventory_intact(
     declaring: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
     member: Option<&str>,
 ) -> bool {
+    owner_records_accounted(surface, declaring, member)
+        && declaring.provenance.completeness
+            == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+}
+
+fn owner_records_accounted(
+    surface: &JvmExternalDeclarations<'_>,
+    declaring: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+    member: Option<&str>,
+) -> bool {
     let Some(overlay) = &surface.packs else {
         return false;
     };
@@ -557,8 +596,7 @@ pub(super) fn owner_inventory_intact(
         return false;
     }
     owner_accounting_allows_proof(
-        declaring.provenance.completeness
-            == brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete,
+        true,
         overlay.pack_requires_loss_receipt(&declaring.provenance.pack_digest),
         overlay.pack_names_every_loss(&declaring.provenance.pack_digest),
     )
@@ -1152,6 +1190,9 @@ fn local_constructor_invocation_inner(
         unshaped_model_records: Vec::new(),
         call_shapes: conversion_shapes,
         call_shapes_incomplete: false,
+        inherited_rivals: Vec::new(),
+        inherited_rivals_unreadable: false,
+        declared_on_receiver: false,
     };
     let graph = surface.certify_invocation_ancestry(
         recorder,
@@ -1581,6 +1622,7 @@ pub(crate) struct CertifiedConversionGraph {
     edges: std::collections::HashMap<String, Vec<String>>,
     public_nodes: std::collections::HashSet<String>,
     owner_names: std::collections::HashSet<String>,
+    open: std::collections::HashSet<String>,
 }
 
 impl CertifiedConversionGraph {
@@ -1589,6 +1631,7 @@ impl CertifiedConversionGraph {
         endpoints: &[(&str, &str)],
         edges: &[(&str, &[&str])],
         public_nodes: &[&str],
+        open: &[&str],
     ) -> Self {
         Self {
             endpoints: endpoints
@@ -1604,13 +1647,14 @@ impl CertifiedConversionGraph {
                     )
                 })
                 .collect(),
+            open: open.iter().map(|id| (*id).into()).collect(),
             public_nodes: public_nodes.iter().map(|id| (*id).into()).collect(),
             owner_names: endpoints.iter().map(|(name, _)| (*name).into()).collect(),
         }
     }
 
     pub(crate) fn excludes_workspace_name(&self, name: &str) -> Option<bool> {
-        (!self.owner_names.contains(name)).then_some(false)
+        (self.open.is_empty() && !self.owner_names.contains(name)).then_some(false)
     }
 
     pub(super) fn nominal_widening(&self, actual: &TypeRef, formal: &TypeRef) -> Option<bool> {
@@ -1619,7 +1663,7 @@ impl CertifiedConversionGraph {
         if !self.edges.contains_key(source) || !self.edges.contains_key(target) {
             return None;
         }
-        Some(source == target || reaches(&self.edges, source, target))
+        self.ancestry_contains(source, |node| node == target)
     }
 
     // Existing generic projection may read the ordinary overlay only if that
@@ -1630,25 +1674,33 @@ impl CertifiedConversionGraph {
         else {
             return false;
         };
-        let mut pending = vec![source.as_str()];
+        self.ancestry_contains(source, |node| !self.public_nodes.contains(node)) == Some(false)
+    }
+
+    // A witness survives an open branch. Absence requires a closed walk.
+    fn ancestry_contains(&self, source: &str, matches: impl Fn(&str) -> bool) -> Option<bool> {
+        let mut pending = vec![source];
         let mut seen = std::collections::HashSet::new();
+        let mut closed = true;
         while let Some(node) = pending.pop() {
             if !seen.insert(node) {
                 continue;
             }
-            if !self.public_nodes.contains(node) {
-                return false;
+            if matches(node) {
+                return Some(true);
             }
-            let Some(edges) = self.edges.get(node) else {
-                return false;
-            };
-            pending.extend(edges.iter().map(String::as_str));
+            closed &= !self.open.contains(node);
+            if let Some(edges) = self.edges.get(node) {
+                pending.extend(edges.iter().map(String::as_str));
+            } else {
+                closed = false;
+            }
         }
-        true
+        closed.then_some(false)
     }
 }
 
-// Construct one fully closed graph for the exact conversions the invocation
+// Construct one graph for the exact conversions the invocation
 // ranker may ask. Provider-local IDs are the only route into hidden nodes.
 pub(super) fn certify_conversion_ancestry(
     surface: &JvmExternalDeclarations<'_>,
@@ -1823,11 +1875,14 @@ pub(super) fn certify_conversion_ancestry(
             record_fixed_limit(recorder);
             return None;
         }
-        if !owner_inventory_intact(surface, &symbol, None) {
+        if !owner_records_accounted(surface, &symbol, None) {
             return None;
         }
-        if special_owner_missing_implicit_parent(fact.type_kind, fact.jvm_inventory.is_some()) {
-            return None;
+        if symbol.provenance.completeness
+            != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelCompleteness::Complete
+            || special_owner_missing_implicit_parent(fact.type_kind, fact.jvm_inventory.is_some())
+        {
+            graph.open.insert(key.clone());
         }
         let edges = if let Some(inventory) = &fact.jvm_inventory {
             if !inventory.supertypes_complete {
@@ -2539,6 +2594,9 @@ pub(super) fn complete_invocation_family(
                     unshaped_model_records: Vec::new(),
                     call_shapes: Vec::new(),
                     call_shapes_incomplete: false,
+                    inherited_rivals: Vec::new(),
+                    inherited_rivals_unreadable: false,
+                    declared_on_receiver: false,
                 });
             }
             candidates.push(Candidate {
@@ -3647,6 +3705,9 @@ fn collect_invocation_family(
                         unshaped_model_records: Vec::new(),
                         call_shapes: Vec::new(),
                         call_shapes_incomplete: false,
+                        inherited_rivals: Vec::new(),
+                        inherited_rivals_unreadable: false,
+                        declared_on_receiver: false,
                     });
                 }
                 let erased_descriptor =
@@ -4175,6 +4236,7 @@ mod binary_parent_tests {
                 ("b:other", &[]),
             ],
             &["a:child", "a:marker", "b:other"],
+            &[],
         );
         let child = TypeRef::named("api.Child");
         let marker = TypeRef::named("api.Marker");

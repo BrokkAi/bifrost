@@ -72,7 +72,9 @@ pub(crate) fn python_annotation_references(
                     stack.extend(children.into_iter().map(Work::Enter));
                 }
                 "string" => {
-                    if let Some(content) = python_string_content(node) {
+                    if !crate::syntax::python_node_is_in_annotation_call(node)
+                        && let Some(content) = python_string_content(node)
+                    {
                         push_annotation_reference(
                             &mut references,
                             source_facts,

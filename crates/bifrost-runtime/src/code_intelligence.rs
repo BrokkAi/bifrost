@@ -1,11 +1,11 @@
 //! Shared, protocol-neutral execution for code-intelligence requests.
 //!
-//! MCP and LSP own different transport and workspace-lifecycle concerns: MCP
-//! owns watcher-backed snapshots and response rendering, while LSP owns editor
-//! overlays, request workers, and progress reporting. Both hosts execute the
-//! same structural queries and RQL policies against a caller-owned workspace.
-//! This module is the typed boundary for that common work. It deliberately
-//! knows nothing about JSON-RPC, LSP types, MCP renderers, or host state.
+//! Protocol hosts own transport and workspace-lifecycle concerns (such as
+//! watcher-backed snapshots, pinned revision views, request workers, and
+//! response rendering), while executing the same structural queries and RQL
+//! policies against a caller-owned workspace. This module is the typed
+//! boundary for that common work. It deliberately knows nothing about
+//! JSON-RPC, MCP renderers, or host state.
 
 use crate::CancellationToken;
 use crate::analyzer::WorkspaceAnalyzer;
@@ -30,9 +30,8 @@ use std::path::Path;
 /// Executes typed code-intelligence requests against one caller-owned workspace.
 ///
 /// Construction borrows rather than owns the workspace so hosts retain their
-/// lifecycle semantics. In particular, an LSP runtime continues to observe its
-/// overlay project, and an MCP runtime continues to use its watcher-refreshed
-/// snapshot.
+/// lifecycle semantics (for example, an MCP runtime's watcher-refreshed
+/// snapshot or a pinned revision view).
 pub struct CodeIntelligenceRuntime<'a> {
     workspace: &'a WorkspaceAnalyzer,
     flow_state: &'a FlowWorkspaceState,

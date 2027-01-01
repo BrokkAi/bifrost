@@ -6722,6 +6722,7 @@ fn witness_gap_fold_reuses_dominating_arc_in_reverse_order() {
             None,
         )
         .unwrap()
+        .0
         .unwrap();
     assert!(Arc::ptr_eq(&folded, &unsupported));
     drop((first, second, memo));
@@ -7277,5 +7278,4852 @@ fn witness_gap_memo_table_growth_is_budgeted() {
         assert_eq!(reached, 28, "the 29th growth must refuse");
         assert_eq!(capacity, 28);
         assert!(tight_peak < peak);
+    }
+}
+
+#[test]
+#[hardwon("#21534: exhaustive total rows establish a universal upper bound")]
+fn publish_may_dependent_upper_bound_proves_pass() {
+    let mut rows = two_rows_at_one_site();
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let plan = counting_plan(AssertCardinality::AtMost(2));
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert!(result.unmet_obligations.is_empty(), "{result:?}");
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Failed,
+        "{replay:?}"
+    );
+    assert!(replay.observations.iter().all(|o| {
+        !o.reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)
+    }));
+}
+
+#[test]
+#[hardwon(
+    "#21534: 257 distinct may reasons must become an obligation after declared violations settle"
+)]
+fn possible_reason_limit_and_declared_violation() {
+    let rows = (0..257)
+        .map(|i| {
+            let mut row = argument("same-site", &format!("arg-{i}"), i, None, false);
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            row.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(format!("reason-{i}").into()),
+            });
+            row
+        })
+        .collect::<Vec<_>>();
+    let plan = counting_plan(AssertCardinality::AtMost(256));
+    let evaluate = |plan: &RelationalPlanIr, rows: &[UnitRowItem]| {
+        evaluate_with_may_evidence(
+            plan,
+            &[("arg", rows, RelationCoverage::exhaustive())],
+            MayEvidencePolicy::PublishAsPossible,
+        )
+    };
+    let overflow = evaluate(&plan, &rows);
+    assert_eq!(overflow.work.assertion_checks, 1);
+    assert!(overflow.violations.is_empty(), "{overflow:?}");
+    assert_eq!(
+        overflow.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+    let mut declared = plan.clone();
+    declared.assertions[0].declared_inconclusive = Some("review optional evidence".to_owned());
+    let result = evaluate(&declared, &rows);
+    assert!(result.violations.is_empty());
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::DeclaredInconclusive
+    );
+    assert_eq!(
+        result.unmet_obligations[0].declared_certainty,
+        Some(brokk_bifrost_policy_api::PolicyObligationCertainty::Possible)
+    );
+    let limit_plan = counting_plan(AssertCardinality::AtMost(255));
+    let result = evaluate(&limit_plan, &rows[..256]);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert!(result.unmet_obligations.is_empty());
+    let mut duplicate_rows = rows.clone();
+    for row in &mut duplicate_rows {
+        row.fields
+            .iter_mut()
+            .find(|field| field.name.as_ref() == "reason")
+            .unwrap()
+            .value = UnitRowScalar::String("same reason".into());
+    }
+    let result = evaluate(&plan, &duplicate_rows);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::possible(vec![
+            crate::finding::CertaintyReason::MayEvidence {
+                reason: "same reason".to_owned(),
+            }
+        ])
+        .unwrap()
+    );
+}
+
+#[test]
+#[hardwon("#21534: replay without a candidate key must not invent a group verdict")]
+fn replay_missing_candidate_key_is_unknown() {
+    let plan = counting_plan(AssertCardinality::AtLeast(2));
+    let replay = replay_candidate_ir(
+        &plan,
+        ReplayInput {
+            rows: Vec::new(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| panic!("no source row can supply a key"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Unknown);
+    assert!(
+        replay
+            .observations
+            .iter()
+            .any(|o| o.label == "candidate_rows")
+    );
+}
+
+#[test]
+#[hardwon("#21534: replay reports unsupported shapes as scoped unknown and honors cancellation")]
+fn replay_unsupported_shape_and_cancellation() {
+    let arg = source(0, "arg");
+    let filtered = IrRelation {
+        id: IrRelationId(1),
+        name: "filtered".to_owned(),
+        schema: arg.schema.clone(),
+        op: IrRelationOp::Filter {
+            input: arg.id,
+            predicates: Vec::new(),
+        },
+    };
+    let grouped = group(
+        2,
+        "by-site",
+        &filtered,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let assert = assertion("one-call", &grouped, "calls", AssertCardinality::AtMost(0));
+    let plan = plan(vec![arg, filtered, grouped], vec![assert]);
+    validate_plan_ir(&plan).unwrap();
+    let seed = || ReplayInput {
+        rows: two_rows_at_one_site(),
+        coverage: RelationCoverage::exhaustive(),
+    };
+    let replay = replay_candidate_ir(
+        &plan,
+        seed(),
+        &[0],
+        &mut |_, _| panic!("unsupported shape"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Unknown);
+    assert_eq!(replay.observations[0].label, "replay_shape");
+    let token = brokk_bifrost_analysis::CancellationToken::new();
+    token.cancel();
+    assert!(matches!(
+        replay_candidate_ir(
+            &plan,
+            seed(),
+            &[0],
+            &mut |_, _| panic!("cancelled"),
+            Some(&token)
+        ),
+        Err(super::RelationalAssertionEvaluationError::Cancelled)
+    ));
+}
+
+#[test]
+#[hardwon("#21534: all true rows prove the exhaustive lower bound across optional worlds")]
+fn all_with_optional_true_rows_proves_at_least_one() {
+    let src = source(0, "arg");
+    let grouped = group(
+        1,
+        "folded",
+        &src,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "folded",
+            "spread",
+            IrAggregateOp::All,
+            Some(column("arg", "spread")),
+        )],
+    );
+    let check = assertion(
+        "all-spread",
+        &grouped,
+        "spread",
+        AssertCardinality::AtLeast(1),
+    );
+    let plan = plan(vec![src, grouped], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, true),
+        argument("site", "b", 1, None, true),
+    ];
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty());
+    assert!(result.unmet_obligations.is_empty());
+}
+
+#[test]
+#[hardwon("#21534: a definite false row bounds all optional worlds above by zero")]
+fn all_with_optional_false_rows_proves_at_most_zero() {
+    let src = source(0, "arg");
+    let grouped = group(
+        1,
+        "folded",
+        &src,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "folded",
+            "spread",
+            IrAggregateOp::All,
+            Some(column("arg", "spread")),
+        )],
+    );
+    let check = assertion(
+        "all-spread",
+        &grouped,
+        "spread",
+        AssertCardinality::AtMost(0),
+    );
+    let plan = plan(vec![src, grouped], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty());
+    assert!(result.unmet_obligations.is_empty());
+    let withheld = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    assert_eq!(withheld.work.assertion_checks, 1);
+    assert!(withheld.violations.is_empty());
+    assert!(withheld.unmet_obligations.is_empty());
+}
+
+#[test]
+#[hardwon("#21534: incomplete coverage is preserved for a may-dependent clean upper bound")]
+fn publish_may_pass_retains_coverage_reason() {
+    let mut rows = two_rows_at_one_site();
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let coverage = RelationCoverage::incomplete(vec![PolicyIncompleteReason::QueryResultLimit]);
+    let result = evaluate_with_may_evidence(
+        &counting_plan(AssertCardinality::AtMost(2)),
+        &[("arg", &rows, coverage)],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::AbsenceRequiresExhaustiveCoverage
+    );
+    assert!(
+        result.unmet_obligations[0]
+            .reasons
+            .contains(&PolicyIncompleteReason::QueryResultLimit)
+    );
+}
+
+#[test]
+#[hardwon("#21534: an anti join with a definite empty right preserves a possible left witness")]
+fn publish_may_anti_with_empty_right_has_witness() {
+    let mut row = argument("site", "a", 0, None, false);
+    row.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let rows = [row];
+    let result = evaluate_with_may_evidence(
+        &join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0)),
+        &[
+            ("arg", &rows, RelationCoverage::exhaustive()),
+            ("other", &[], RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert!(matches!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    assert!(result.unmet_obligations.is_empty());
+}
+
+#[test]
+#[hardwon("#21534: a pure range invariant remains satisfied without a recovered replay key")]
+fn replay_empty_candidate_range_invariant_cannot_violate() {
+    let plan = counting_plan(AssertCardinality::AtLeast(0));
+    let replay = replay_candidate_ir(
+        &plan,
+        ReplayInput {
+            rows: Vec::new(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| panic!("no key"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Failed);
+    assert!(
+        replay
+            .observations
+            .iter()
+            .any(|o| o.label == "candidate_rows")
+    );
+}
+
+#[test]
+#[hardwon("#21534: unknown join evidence cannot defeat a pure count invariant in replay")]
+fn replay_unknown_anti_after_left_preserves_range_invariant() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let keys = |left_name: &str, right_name: &str| {
+        vec![IrEquiKey {
+            left: column(left_name, "site_id"),
+            right: column(right_name, "site_id"),
+        }]
+    };
+    let joined = join(2, &left, &right, IrJoinKind::Left, keys("arg", "other"));
+    let blocker = source(3, "blocker");
+    let anti = join(
+        4,
+        &joined,
+        &blocker,
+        IrJoinKind::Anti,
+        keys("arg", "blocker"),
+    );
+    let grouped = group(
+        5,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("always", &grouped, "calls", AssertCardinality::AtLeast(0));
+    let plan = plan(
+        vec![left, right, joined, blocker, anti, grouped],
+        vec![check],
+    );
+    validate_plan_ir(&plan).unwrap();
+    let mut may = argument("site", "may", 0, None, false);
+    may.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: vec![argument("site", "candidate", 0, None, false)],
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(ReplayInput {
+                rows: if name.as_str() == "blocker" {
+                    vec![may.clone()]
+                } else {
+                    Vec::new()
+                },
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Failed,
+        "{replay:?}"
+    );
+    assert!(
+        replay
+            .observations
+            .iter()
+            .any(|o| o.outcome == crate::explain::ExplanationOutcome::Unknown
+                && o.reasons
+                    .contains(&PolicyIncompleteReason::MayProofIncomplete)),
+        "{replay:?}"
+    );
+    let anti = replay
+        .observations
+        .iter()
+        .find(|o| o.label == "anti_join")
+        .expect("anti join ran");
+    assert!(anti.actual.contains("matching row uncertain"), "{anti:?}");
+    assert!(!anti.actual.contains("matching row absent"), "{anti:?}");
+}
+
+#[test]
+#[hardwon("#21534: replay must not label a published possible verdict as a definite lower bound")]
+fn replay_published_possible_does_not_claim_lower_bound() {
+    let mut rows = two_rows_at_one_site();
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let replay = replay_candidate_ir_with_may_evidence(
+        &counting_plan(AssertCardinality::AtMost(0)),
+        ReplayInput {
+            rows: rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Satisfied,
+        "{replay:?}"
+    );
+    assert!(
+        replay
+            .observations
+            .iter()
+            .any(|observation| observation.actual.contains("cardinality"))
+    );
+    assert!(
+        replay
+            .observations
+            .iter()
+            .all(|observation| !observation.actual.contains("definite lower bound")),
+        "{replay:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: a group key is not an aggregate assertion target")]
+fn assertion_group_key_is_rejected_and_never_panics() {
+    use crate::definition::{PolicyAnalysis, RqlpDocument};
+    use crate::source::{PolicySourceIdentity, parse_rqlp_source};
+    let policy = r#"(policy :schema-version 1 :id "test.aggregate-key" :name "Key" :message "M" :severity warning
+        :analysis (analysis :type assertion
+          (bind :name arg :query (rql (call-arguments (call-argument-groups (call-shape (language python (call)))))))
+          (group :name arg :by (arg.argument_index) (aggregate :name calls :op count))
+          (assert :group arg :value calls :cardinality (at-most 0))))"#;
+    let document = parse_rqlp_source(policy, PolicySourceIdentity::new("test.rqlp")).unwrap();
+    let RqlpDocument::Policy { definition } = document.into_document() else {
+        panic!("policy")
+    };
+    let PolicyAnalysis::Assertion { spec } = definition.analysis else {
+        panic!("assertion")
+    };
+    let mut authored = spec.relational.unwrap();
+    let valid = super::lower::lower_relational_assertion_plan(&authored).unwrap();
+    validate_plan_ir(&valid).unwrap();
+    authored.assertions[0].aggregate = FromStr::from_str("argument_index").unwrap();
+    assert!(matches!(
+        super::lower::lower_relational_assertion_plan(&authored),
+        Err(RelationalAssertionPlanError::UnknownAggregate { .. })
+    ));
+    let mut invalid = valid.clone();
+    invalid.assertions[0].aggregate = FromStr::from_str("argument_index").unwrap();
+    invalid.assertions[0].column = column("arg", "argument_index");
+    assert!(matches!(
+        validate_plan_ir(&invalid),
+        Err(RelationalAssertionPlanError::UnknownAggregate { .. })
+    ));
+    let rows = [argument("site", "a", 0, None, false)];
+    let binding = RowBindingName::from_str("arg").unwrap();
+    let inputs = [RelationalInput {
+        binding: &binding,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    assert!(matches!(
+        evaluate_plan_ir(&invalid, &inputs, None),
+        Err(super::RelationalAssertionEvaluationError::MissingAggregate { .. })
+    ));
+    assert!(matches!(
+        replay_candidate_ir(
+            &invalid,
+            ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive()
+            },
+            &[0],
+            &mut |_, _| unreachable!(),
+            None
+        ),
+        Err(super::RelationalAssertionEvaluationError::MissingAggregate { .. })
+    ));
+    let result = evaluate_plan_ir(&valid, &inputs, None).unwrap();
+    assert_eq!(result.violations.len(), 1);
+    let mut malformed_fold = valid.clone();
+    let IrRelationOp::Group { aggregates, .. } = &mut malformed_fold.relations[1].op else {
+        unreachable!()
+    };
+    aggregates[0].op = IrAggregateOp::CountDistinct;
+    aggregates[0].value = None;
+    assert!(matches!(
+        evaluate_plan_ir(&malformed_fold, &inputs, None),
+        Err(super::RelationalAssertionEvaluationError::InvalidPlan { .. })
+    ));
+    assert!(matches!(
+        replay_candidate_ir(
+            &malformed_fold,
+            ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive()
+            },
+            &[0],
+            &mut |_, _| Ok(ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive()
+            }),
+            None
+        ),
+        Err(super::RelationalAssertionEvaluationError::InvalidPlan { .. })
+    ));
+}
+
+#[test]
+#[hardwon("#21534: may-dependent possible findings must have representable reasons")]
+fn may_reason_length_and_replay_publication_parity() {
+    let make = |reason: String| {
+        let mut row = argument("site", "a", 0, None, false);
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        row.fields.push(UnitRowField {
+            name: "reason".into(),
+            value: UnitRowScalar::String(reason.into()),
+        });
+        row
+    };
+    for (reason, representable) in [
+        ("x".repeat(4096), true),
+        ("x".repeat(4097), false),
+        ("\u{e9}".repeat(2048), true),
+        (format!("{}x", "\u{e9}".repeat(2048)), false),
+    ] {
+        let rows = [make(reason)];
+        let plan = counting_plan(AssertCardinality::AtMost(0));
+        let result = evaluate_with_may_evidence(
+            &plan,
+            &[("arg", &rows, RelationCoverage::exhaustive())],
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        assert_eq!(
+            result.violations.len(),
+            usize::from(representable),
+            "{result:?}"
+        );
+        if !representable {
+            assert_eq!(
+                result.unmet_obligations[0].kind,
+                RelationalObligationKind::MayProofIncomplete
+            );
+        }
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: rows.to_vec(),
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome,
+            if representable {
+                crate::explain::ExplanationOutcome::Satisfied
+            } else {
+                crate::explain::ExplanationOutcome::Unknown
+            },
+            "{replay:?}"
+        );
+        if !representable {
+            assert!(replay.observations.iter().any(|o| {
+                o.reasons
+                    .contains(&PolicyIncompleteReason::MayProofIncomplete)
+            }));
+        }
+    }
+    let rows = [make("x".repeat(4097))];
+    let memory = brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+    let binding = RowBindingName::from_str("arg").unwrap();
+    let inputs = [RelationalInput {
+        binding: &binding,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let limited_result = super::evaluate_plan_ir_with_owner_inputs(
+        &counting_plan(AssertCardinality::AtMost(0)),
+        &inputs,
+        None,
+        std::sync::Arc::clone(&memory),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        limited_result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+    drop(limited_result);
+    assert_eq!(memory.local_live_bytes(), 0);
+    let mut declared = counting_plan(AssertCardinality::AtMost(0));
+    declared.assertions[0].declared_inconclusive = Some("review".to_owned());
+    let result = evaluate_with_may_evidence(
+        &declared,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::DeclaredInconclusive
+    );
+    assert_eq!(
+        result.unmet_obligations[0].declared_certainty,
+        Some(brokk_bifrost_policy_api::PolicyObligationCertainty::Possible)
+    );
+    let replay_declared = replay_candidate_ir_with_may_evidence(
+        &declared,
+        ReplayInput {
+            rows: rows.to_vec(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay_declared.outcome,
+        crate::explain::ExplanationOutcome::Unknown
+    );
+    assert!(replay_declared.observations.iter().any(|o| {
+        o.reasons
+            .contains(&PolicyIncompleteReason::DeclaredInconclusive)
+    }));
+    assert!(!replay_declared.observations.iter().any(|o| {
+        o.reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)
+    }));
+    let withheld = evaluate(
+        &counting_plan(AssertCardinality::AtMost(0)),
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+    );
+    assert!(withheld.unmet_obligations[0].withheld_may_evidence);
+    let replay_withheld = replay_candidate_ir(
+        &counting_plan(AssertCardinality::AtMost(0)),
+        ReplayInput {
+            rows: rows.to_vec(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        replay_withheld.outcome,
+        crate::explain::ExplanationOutcome::Unknown
+    );
+    assert!(replay_withheld.observations.iter().any(|o| {
+        o.reasons
+            .contains(&PolicyIncompleteReason::CapabilityIncomplete)
+    }));
+    let passed = evaluate_with_may_evidence(
+        &counting_plan(AssertCardinality::AtLeast(0)),
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(
+        passed.violations.is_empty() && passed.unmet_obligations.is_empty(),
+        "{passed:?}"
+    );
+    let replay_pass = replay_candidate_ir_with_may_evidence(
+        &counting_plan(AssertCardinality::AtLeast(0)),
+        ReplayInput {
+            rows: rows.to_vec(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: rows.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay_pass.outcome,
+        crate::explain::ExplanationOutcome::Failed
+    );
+    let mut prefixed = counting_plan(AssertCardinality::AtMost(0));
+    let IrRelationOp::Source {
+        undecided_selections,
+        ..
+    } = &mut prefixed.relations[0].op
+    else {
+        unreachable!()
+    };
+    undecided_selections.push(("verdict".to_owned(), "open".to_owned()));
+    let mut row = make("x".repeat(4096));
+    row.fields
+        .retain(|field| field.name.as_ref() != "certainty");
+    row.fields.push(UnitRowField {
+        name: "verdict".into(),
+        value: UnitRowScalar::ConstrainedEnum("open".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &prefixed,
+        &[(
+            "arg",
+            std::slice::from_ref(&row),
+            RelationCoverage::exhaustive(),
+        )],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+    let replay_prefixed = replay_candidate_ir_with_may_evidence(
+        &prefixed,
+        ReplayInput {
+            rows: vec![row.clone()],
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: vec![row.clone()],
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay_prefixed.outcome,
+        crate::explain::ExplanationOutcome::Unknown
+    );
+    assert!(replay_prefixed.observations.iter().any(|o| {
+        o.reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)
+    }));
+}
+
+#[test]
+#[hardwon("#21534: replay invariants precede uncertain candidate and omitted peer evidence")]
+fn replay_invariants_precede_uncertainty_and_missing_peers() {
+    let mut row = argument("site", "a", 0, None, false);
+    row.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let rows = [row];
+    let incomplete = RelationCoverage::incomplete(vec![PolicyIncompleteReason::QueryResultLimit]);
+    for policy in [
+        MayEvidencePolicy::WithholdAsObligation,
+        MayEvidencePolicy::PublishAsPossible,
+    ] {
+        for (cardinality, expected) in [
+            (
+                AssertCardinality::AtLeast(0),
+                crate::explain::ExplanationOutcome::Failed,
+            ),
+            (
+                AssertCardinality::AtMost(0),
+                crate::explain::ExplanationOutcome::Unknown,
+            ),
+        ] {
+            let plan = join_plan(IrJoinKind::Anti, cardinality);
+            let replay = replay_candidate_ir_with_may_evidence(
+                &plan,
+                ReplayInput {
+                    rows: rows.to_vec(),
+                    coverage: RelationCoverage::exhaustive(),
+                },
+                &[0],
+                &mut |_, _| {
+                    Ok(ReplayInput {
+                        rows: Vec::new(),
+                        coverage: incomplete.clone(),
+                    })
+                },
+                None,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(
+                replay.outcome, expected,
+                "{policy:?} {cardinality:?}: {replay:?}"
+            );
+            if matches!(cardinality, AssertCardinality::AtLeast(0)) {
+                let result = evaluate_with_may_evidence(
+                    &plan,
+                    &[
+                        ("arg", &rows, RelationCoverage::exhaustive()),
+                        ("other", &[], incomplete.clone()),
+                    ],
+                    policy,
+                );
+                assert!(
+                    result.violations.is_empty() && result.unmet_obligations.is_empty(),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+    let seed = [argument("site", "a", 0, None, false)];
+    for (cardinality, expected) in [
+        (
+            AssertCardinality::AtLeast(0),
+            crate::explain::ExplanationOutcome::Failed,
+        ),
+        (
+            AssertCardinality::AtMost(0),
+            crate::explain::ExplanationOutcome::Unknown,
+        ),
+    ] {
+        let replay = replay_candidate_ir(
+            &counting_plan(cardinality),
+            ReplayInput {
+                rows: seed.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: Vec::new(),
+                    coverage: incomplete.clone(),
+                })
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(replay.outcome, expected, "{replay:?}");
+    }
+    let mut filtered = join_plan(IrJoinKind::Anti, AssertCardinality::AtLeast(1));
+    let IrRelationOp::Group { aggregates, .. } = &mut filtered.relations[3].op else {
+        unreachable!()
+    };
+    aggregates[0].predicates.push(IrPredicate::Compare {
+        left: column("arg", "spread"),
+        op: IrCompareOp::Eq,
+        right: IrOperand::Literal(RowLiteral::Boolean(true)),
+    });
+    let replay = replay_candidate_ir_with_may_evidence(
+        &filtered,
+        ReplayInput {
+            rows: rows.to_vec(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: Vec::new(),
+                coverage: incomplete.clone(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Unknown,
+        "{replay:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: missing site keys do not obscure universal assertion invariants")]
+fn replay_missing_site_key_settles_only_pure_invariants() {
+    let src = domain_source(0, "item", DetailedCodeQueryDomain::CallBinding);
+    let grouped = group(
+        1,
+        "by-value",
+        &src,
+        vec![column("item", "site.value")],
+        vec![fold("by-value", "calls", IrAggregateOp::Count, None)],
+    );
+    let row = UnitRowItem {
+        domain: DetailedCodeQueryDomain::CallBinding,
+        path: "app.ts".into(),
+        range: None,
+        evidence: None,
+        coverage: None,
+        fields: vec![UnitRowField {
+            name: "site_id".into(),
+            value: UnitRowScalar::StableId("site".into()),
+        }],
+        projected_field_names: Vec::new(),
+        unknown_fields: Vec::new(),
+        terminal: None,
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    };
+    for (cards, expected) in [
+        (
+            vec![AssertCardinality::AtLeast(0)],
+            crate::explain::ExplanationOutcome::Failed,
+        ),
+        (
+            vec![AssertCardinality::AtMost(0)],
+            crate::explain::ExplanationOutcome::Unknown,
+        ),
+        (
+            vec![AssertCardinality::AtLeast(0), AssertCardinality::AtMost(0)],
+            crate::explain::ExplanationOutcome::Unknown,
+        ),
+    ] {
+        let checks = cards
+            .iter()
+            .enumerate()
+            .map(|(i, card)| assertion(&format!("check-{i}"), &grouped, "calls", *card))
+            .collect();
+        let plan = plan(vec![src.clone(), grouped.clone()], checks);
+        let replay = replay_candidate_ir(
+            &plan,
+            ReplayInput {
+                rows: vec![row.clone()],
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |_, _| unreachable!(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replay.outcome, expected, "{replay:?}");
+        let observation = replay
+            .observations
+            .iter()
+            .find(|observation| observation.actual.contains("no written site"))
+            .unwrap();
+        if expected == crate::explain::ExplanationOutcome::Failed {
+            assert!(observation.reasons.is_empty(), "{observation:?}");
+        } else {
+            assert_eq!(
+                observation.reasons,
+                vec![PolicyIncompleteReason::CapabilityIncomplete]
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21534: an unasserted missing-site group must not contaminate replay verdicts")]
+fn replay_unasserted_group_does_not_add_unknown() {
+    let src = domain_source(0, "item", DetailedCodeQueryDomain::CallBinding);
+    let unused = group(
+        1,
+        "unused",
+        &src,
+        vec![column("item", "site.value")],
+        vec![fold("unused", "calls", IrAggregateOp::Count, None)],
+    );
+    let used = group(
+        2,
+        "used",
+        &src,
+        vec![column("item", "site_id")],
+        vec![fold("used", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("check", &used, "calls", AssertCardinality::AtLeast(0));
+    let plan = plan(vec![src, unused, used], vec![check]);
+    let row = UnitRowItem {
+        domain: DetailedCodeQueryDomain::CallBinding,
+        path: "app.ts".into(),
+        range: None,
+        evidence: None,
+        coverage: None,
+        fields: vec![UnitRowField {
+            name: "site_id".into(),
+            value: UnitRowScalar::StableId("site".into()),
+        }],
+        projected_field_names: Vec::new(),
+        unknown_fields: Vec::new(),
+        terminal: None,
+        provenance: Vec::new(),
+        provenance_truncated: false,
+    };
+    let replay = replay_candidate_ir(
+        &plan,
+        ReplayInput {
+            rows: vec![row.clone()],
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |_, _| {
+            Ok(ReplayInput {
+                rows: vec![row.clone()],
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Failed,
+        "{replay:?}"
+    );
+    assert!(
+        !replay
+            .observations
+            .iter()
+            .any(|observation| observation.label.starts_with("group:unused"))
+    );
+}
+
+#[test]
+#[hardwon(
+    "#21534: pure range invariants must agree in evaluation and replay despite incomplete anti joins"
+)]
+fn pure_range_invariants_agree_for_definite_and_may_anti_rows() {
+    use crate::explain::ExplanationOutcome;
+    let incomplete = RelationCoverage::incomplete(vec![PolicyIncompleteReason::QueryResultLimit]);
+    for is_may in [false, true] {
+        let mut row = argument("site", "candidate", 0, None, true);
+        if is_may {
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+        }
+        let left = [row];
+        for eliminate_group in [false, true] {
+            let right = if eliminate_group {
+                vec![argument("site", "blocker", 0, None, false)]
+            } else {
+                Vec::new()
+            };
+            let left_coverage = if eliminate_group {
+                incomplete.clone()
+            } else {
+                RelationCoverage::exhaustive()
+            };
+            for (cardinality, boolean_fold) in [
+                (AssertCardinality::AtLeast(0), false),
+                (AssertCardinality::AtMost(1), true),
+                (AssertCardinality::AtLeast(1), false),
+            ] {
+                let mut plan = join_plan(IrJoinKind::Anti, cardinality);
+                if boolean_fold {
+                    let IrRelationOp::Group { aggregates, .. } = &mut plan.relations[3].op else {
+                        unreachable!()
+                    };
+                    aggregates[0].op = IrAggregateOp::All;
+                    aggregates[0].value = Some(column("arg", "spread"));
+                }
+                let result = evaluate_with_may_evidence(
+                    &plan,
+                    &[
+                        ("arg", &left, left_coverage.clone()),
+                        ("other", &right, incomplete.clone()),
+                    ],
+                    MayEvidencePolicy::PublishAsPossible,
+                );
+                assert!(
+                    result.work.materialized_rows > 0 && !result.exhaustive,
+                    "{result:?}"
+                );
+                assert!(
+                    result.violations.is_empty() && result.unmet_obligations.is_empty(),
+                    "{is_may} {eliminate_group} {cardinality:?}: {result:?}"
+                );
+                if eliminate_group {
+                    assert_eq!(result.work.assertion_checks, 0, "{result:?}");
+                    assert!(result.vacuous_assertions.is_empty(), "{result:?}");
+                } else {
+                    assert_eq!(result.work.assertion_checks, 1, "{result:?}");
+                }
+                let replay = replay_candidate_ir_with_may_evidence(
+                    &plan,
+                    ReplayInput {
+                        rows: left.to_vec(),
+                        coverage: left_coverage.clone(),
+                    },
+                    &[0],
+                    &mut |_, _| {
+                        Ok(ReplayInput {
+                            rows: right.clone(),
+                            coverage: incomplete.clone(),
+                        })
+                    },
+                    None,
+                    MayEvidencePolicy::PublishAsPossible,
+                )
+                .unwrap();
+                assert_eq!(
+                    replay.outcome,
+                    ExplanationOutcome::Failed,
+                    "{is_may} {eliminate_group} {cardinality:?}: {replay:?}"
+                );
+                assert!(
+                    replay
+                        .observations
+                        .iter()
+                        .any(|observation| observation.label == "anti_join")
+                );
+            }
+        }
+        let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+        let result = evaluate_with_may_evidence(
+            &plan,
+            &[
+                ("arg", &left, RelationCoverage::exhaustive()),
+                ("other", &[], incomplete.clone()),
+            ],
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left.to_vec(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |_, _| {
+                Ok(ReplayInput {
+                    rows: Vec::new(),
+                    coverage: incomplete.clone(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(replay.outcome, ExplanationOutcome::Unknown, "{replay:?}");
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21534: a possible below-bound distinct count must not be lost to an unused definite fold"
+)]
+fn publish_below_bound_distinct_count_remains_a_possible_violation() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let source = source(0, "arg");
+    let grouped = group(
+        1,
+        "by-site",
+        &source,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "by-site",
+            "distinct",
+            IrAggregateOp::CountDistinct,
+            Some(column("arg", "id")),
+        )],
+    );
+    let check = assertion("check", &grouped, "distinct", AssertCardinality::AtLeast(3));
+    let plan = plan(vec![source, grouped], vec![check]);
+    let mut may = argument("site", "may", 1, None, false);
+    may.fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let rows = [argument("site", "definite", 0, None, false), may];
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let budget = ExecutionMemoryBudget::unlimited();
+    let result = super::evaluate_plan_ir_with_owner_inputs(
+        &plan,
+        &inputs,
+        None,
+        std::sync::Arc::clone(&budget),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(result.work.assertion_checks, 1);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 2);
+    assert!(matches!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    assert!(result.unmet_obligations.is_empty());
+    let limit = budget.local_peak_bytes();
+    drop(result);
+    assert_eq!(budget.local_live_bytes(), 0);
+    let bounded = super::evaluate_plan_ir_with_owner_inputs(
+        &plan,
+        &inputs,
+        None,
+        ExecutionMemoryBudget::new(limit, None),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(bounded.violations.len(), 1, "{bounded:?}");
+    assert!(
+        !bounded.memory_budget_refused && bounded.unmet_obligations.is_empty(),
+        "{bounded:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21640: fresh group gaps must not populate the shared pair memo")]
+fn fresh_group_gaps_do_not_fill_pair_memo() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    use super::eval::{GapInput, WitnessGapMemo};
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use std::sync::Arc;
+
+    let budget = ExecutionMemoryBudget::new(1 << 20, None);
+    let mut memo = WitnessGapMemo::new(&budget);
+    let make = |memo: &WitnessGapMemo<'_>, root: &str, reason| {
+        memo.allocate(RelationCoverage::incomplete(vec![reason]).in_partition(
+            CoveragePartition::of_root(CoverageRoot {
+                family: DetailedCodeQueryDomain::CallBinding,
+                root: root.into(),
+            }),
+        ))
+        .unwrap()
+    };
+    let first = make(&memo, "first", PolicyIncompleteReason::Cancelled);
+    let second = make(&memo, "second", PolicyIncompleteReason::PipelineRowBudget);
+    let extra = make(&memo, "third", PolicyIncompleteReason::PartialDiscovery);
+    for _ in 0..20 {
+        let (folded, fresh) = memo
+            .fold_uncached(
+                None,
+                [
+                    Some(GapInput::Shared(&first)),
+                    Some(GapInput::Shared(&second)),
+                ],
+                None,
+            )
+            .unwrap();
+        assert!(fresh);
+        let combined = memo.meet_folded(folded, fresh, &extra, None).unwrap();
+        assert!(combined.is_some());
+        assert!(memo.pairs.is_empty());
+    }
+    let shared = memo
+        .meet_folded(Some(Arc::clone(&first)), false, &second, None)
+        .unwrap()
+        .unwrap();
+    let repeated = memo
+        .meet_folded(Some(Arc::clone(&first)), false, &second, None)
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&shared, &repeated));
+    assert_eq!(memo.pairs.len(), 1);
+    drop((shared, repeated, first, second, extra, memo));
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon(
+    "#21534: left null alternatives must witness the none world rather than the combined rows"
+)]
+fn left_null_possible_violation_uses_none_world() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("arg", "site_id"),
+            right: column("other", "site_id"),
+        }],
+    );
+    let filtered = filter(
+        3,
+        "unmatched",
+        &joined,
+        vec![IrPredicate::IsNull {
+            column: column("other", "argument_index"),
+            negated: false,
+        }],
+    );
+    let grouped = group(
+        4,
+        "by-site",
+        &filtered,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("left-zero", &grouped, "calls", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, joined, filtered, grouped], vec![check]);
+    let left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut right_rows = vec![argument("site", "b", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 1);
+    assert!(matches!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    assert!(!result.violations[0].representatives.is_empty());
+    assert!(result.unmet_obligations.is_empty());
+}
+
+#[test]
+#[hardwon("#21534: semi then anti against the same may row cannot witness a possible count")]
+fn repeated_right_semi_then_anti_has_no_named_world_witness() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let keys = vec![IrEquiKey {
+        left: column("arg", "site_id"),
+        right: column("other", "site_id"),
+    }];
+    let semi = join(2, &left, &right, IrJoinKind::Semi, keys.clone());
+    let anti = join(3, &semi, &right, IrJoinKind::Anti, keys);
+    let grouped = group(
+        4,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &grouped, "calls", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, semi, anti, grouped], vec![check]);
+    let left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut right_rows = vec![argument("site", "b", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+}
+
+#[test]
+#[hardwon(
+    "#21534: a definite all-world peer can witness a violation while an optional anti survivor is absent"
+)]
+fn anti_all_world_violation_uses_definite_peer_and_same_world_replay() {
+    let plan = join_plan_with_keys(
+        IrJoinKind::Anti,
+        AssertCardinality::AtMost(0),
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let left_rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    let mut right_rows = vec![argument("site", "r", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 1);
+    assert!(matches!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    assert_eq!(result.violations[0].representatives[0][0].row, 1);
+    for (candidate, expected) in [
+        (0, crate::explain::ExplanationOutcome::Unknown),
+        (1, crate::explain::ExplanationOutcome::Satisfied),
+    ] {
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left_rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[candidate],
+            &mut |binding, _| {
+                Ok(ReplayInput {
+                    rows: if binding.as_str() == "arg" {
+                        left_rows.clone()
+                    } else {
+                        right_rows.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome, expected,
+            "candidate {candidate}: {replay:?}"
+        );
+        if candidate == 0 {
+            let group = replay
+                .observations
+                .iter()
+                .find(|o| o.label.starts_with("group:"))
+                .unwrap();
+            assert!(group.representative.is_none(), "{group:?}");
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21534: materialized joins and their named worlds must agree with every small source subset"
+)]
+fn exhaustive_small_world_join_oracle() {
+    use std::collections::BTreeMap;
+    type Pair = (Option<u64>, Option<u64>);
+    fn bag(values: impl IntoIterator<Item = Pair>) -> BTreeMap<Pair, usize> {
+        let mut result = BTreeMap::new();
+        for value in values {
+            *result.entry(value).or_default() += 1;
+        }
+        result
+    }
+    fn subset(left: &BTreeMap<Pair, usize>, right: &BTreeMap<Pair, usize>) -> bool {
+        left.iter()
+            .all(|(key, count)| right.get(key).copied().unwrap_or(0) >= *count)
+    }
+    fn world(kind: IrJoinKind, mask: u8) -> Vec<Pair> {
+        let mut result = Vec::new();
+        for left in 0..2u64 {
+            if left == 1 && mask & 1 == 0 {
+                continue;
+            }
+            let partners: Vec<u64> = (0..2u64)
+                .filter(|right| mask & (2 << right) != 0 && left == 0)
+                .collect();
+            match kind {
+                IrJoinKind::Inner => {
+                    for _ in partners {
+                        result.push((Some(left), Some(0)));
+                    }
+                }
+                IrJoinKind::Left => {
+                    if partners.is_empty() {
+                        result.push((Some(left), None));
+                    } else {
+                        for _ in partners {
+                            result.push((Some(left), Some(0)));
+                        }
+                    }
+                }
+                IrJoinKind::Semi => {
+                    if !partners.is_empty() {
+                        result.push((Some(left), None));
+                    }
+                }
+                IrJoinKind::Anti => {
+                    if partners.is_empty() {
+                        result.push((Some(left), None));
+                    }
+                }
+            }
+        }
+        result
+    }
+    let mut left = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    let mut right = vec![
+        argument("site", "r0", 0, None, false),
+        argument("site", "r1", 0, None, false),
+    ];
+    for row in left.iter_mut().skip(1).chain(right.iter_mut()) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let left_name = binding("arg");
+    let right_name = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &left_name,
+            rows: &left,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &right_name,
+            rows: &right,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let key = vec![IrEquiKey {
+        left: column("arg", "argument_index"),
+        right: column("other", "argument_index"),
+    }];
+    let cards = [
+        AssertCardinality::AtMost(0),
+        AssertCardinality::AtMost(1),
+        AssertCardinality::AtMost(2),
+        AssertCardinality::AtLeast(1),
+        AssertCardinality::AtLeast(2),
+        AssertCardinality::Exactly(1),
+    ];
+    let mut checked_worlds = 0;
+    for kind in [
+        IrJoinKind::Inner,
+        IrJoinKind::Semi,
+        IrJoinKind::Anti,
+        IrJoinKind::Left,
+    ] {
+        let base = join_plan_with_keys(kind, AssertCardinality::AtMost(0), key.clone());
+        let tuples = super::eval::oracle_join_snapshot(&base, &inputs, IrRelationId(2)).unwrap();
+        let t = bag(tuples.iter().map(|&(l, r, _, _, _)| (l, r)));
+        let d = bag(tuples
+            .iter()
+            .filter(|tuple| tuple.2)
+            .map(|&(l, r, _, _, _)| (l, r)));
+        let all = bag(tuples
+            .iter()
+            .filter(|tuple| tuple.3)
+            .map(|&(l, r, _, _, _)| (l, r)));
+        let none = bag(tuples
+            .iter()
+            .filter(|tuple| tuple.4)
+            .map(|&(l, r, _, _, _)| (l, r)));
+        assert_eq!(all, bag(world(kind, 7)), "{kind:?} W_all");
+        assert_eq!(none, bag(world(kind, 0)), "{kind:?} W_none");
+        for mask in 0..8 {
+            let observed = bag(world(kind, mask));
+            assert!(
+                subset(&observed, &t),
+                "{kind:?} world {mask}: {observed:?} not in {t:?}"
+            );
+            assert!(
+                subset(&d, &observed),
+                "{kind:?} world {mask}: {d:?} not in {observed:?}"
+            );
+            checked_worlds += 1;
+        }
+        for cardinality in cards {
+            let plan = join_plan_with_keys(kind, cardinality, key.clone());
+            for policy in [
+                MayEvidencePolicy::WithholdAsObligation,
+                MayEvidencePolicy::PublishAsPossible,
+            ] {
+                let result = evaluate_with_may_evidence(
+                    &plan,
+                    &[
+                        ("arg", &left, RelationCoverage::exhaustive()),
+                        ("other", &right, RelationCoverage::exhaustive()),
+                    ],
+                    policy,
+                );
+                assert_eq!(result.work.assertion_checks, 1);
+                if result.violations.is_empty() && result.unmet_obligations.is_empty() {
+                    for mask in 0..8 {
+                        let count = world(kind, mask).len() as u64;
+                        if count > 0 {
+                            assert!(
+                                match cardinality {
+                                    AssertCardinality::AtLeast(k) => count >= k as u64,
+                                    AssertCardinality::AtMost(k) => count <= k as u64,
+                                    AssertCardinality::Exactly(k) => count == k as u64,
+                                },
+                                "{kind:?} {cardinality:?} world {mask} count {count}"
+                            );
+                        }
+                    }
+                }
+                for finding in &result.violations {
+                    if matches!(
+                        finding.certainty,
+                        crate::finding::FindingCertainty::Possible { .. }
+                    ) {
+                        assert!(
+                            [0, 7].into_iter().any(|mask| world(kind, mask).len() as u64
+                                == finding.actual
+                                && finding.representatives.iter().all(|rows| {
+                                    let left =
+                                        rows.iter().find(|row| row.binding.as_str() == "arg");
+                                    let right =
+                                        rows.iter().find(|row| row.binding.as_str() == "other");
+                                    rows.iter()
+                                        .all(|row| matches!(row.binding.as_str(), "arg" | "other"))
+                                        && right.is_none_or(|row| mask & (2 << row.row) != 0)
+                                        && world(kind, mask).contains(&(
+                                            left.map(|row| row.row as u64),
+                                            right.map(|_| 0),
+                                        ))
+                                })),
+                            "{kind:?} {cardinality:?}: {finding:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked_worlds, 32);
+}
+
+#[test]
+#[hardwon("#21534: an incomplete non-may anti replay must retain its actual coverage reason")]
+fn non_may_incomplete_anti_replay_does_not_invent_may_cause() {
+    let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+    let left = vec![argument("site", "a", 0, None, false)];
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: left.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(if name.as_str() == "arg" {
+                ReplayInput {
+                    rows: left.clone(),
+                    coverage: RelationCoverage::exhaustive(),
+                }
+            } else {
+                ReplayInput {
+                    rows: Vec::new(),
+                    coverage: RelationCoverage::incomplete(vec![
+                        PolicyIncompleteReason::QueryResultLimit,
+                    ]),
+                }
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Unknown);
+    assert!(replay.observations.iter().any(|observation| {
+        observation
+            .reasons
+            .contains(&PolicyIncompleteReason::QueryResultLimit)
+    }));
+    assert!(replay.observations.iter().all(|observation| {
+        !observation
+            .reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)
+    }));
+}
+
+#[test]
+#[hardwon("#21534: a withheld all-fold violation is not described as an unproven pass")]
+fn withheld_all_violation_uses_witness_obligation() {
+    let arg = source(0, "arg");
+    let grouped = group(
+        1,
+        "by-site",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "by-site",
+            "spread",
+            IrAggregateOp::All,
+            Some(column("arg", "spread")),
+        )],
+    );
+    let check = assertion(
+        "all-spread",
+        &grouped,
+        "spread",
+        AssertCardinality::AtLeast(1),
+    );
+    let plan = plan(vec![arg, grouped], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, true),
+        argument("site", "b", 1, None, false),
+    ];
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate(&plan, &[("arg", &rows, RelationCoverage::exhaustive())]);
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty());
+    assert_eq!(result.unmet_obligations.len(), 1);
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::VerdictRequiresWitnessedRows
+    );
+    assert!(result.unmet_obligations[0].withheld_may_evidence);
+}
+
+#[test]
+#[hardwon("#21534: repeated anti and semi uses of the same fact cannot manufacture a world")]
+fn exhaustive_small_world_repeated_rhs_oracle() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let keys = vec![IrEquiKey {
+        left: column("arg", "argument_index"),
+        right: column("other", "argument_index"),
+    }];
+    let mut left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut right_rows = vec![argument("site", "b", 0, None, false)];
+    for row in left_rows.iter_mut().chain(right_rows.iter_mut()) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let left_name = binding("arg");
+    let right_name = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &left_name,
+            rows: &left_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &right_name,
+            rows: &right_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let mut worlds = 0;
+    for (first, second) in [
+        (IrJoinKind::Semi, IrJoinKind::Anti),
+        (IrJoinKind::Anti, IrJoinKind::Semi),
+    ] {
+        let a = join(2, &left, &right, first, keys.clone());
+        let b = join(3, &a, &right, second, keys.clone());
+        let grouped = group(
+            4,
+            "by-site",
+            &b,
+            vec![column("arg", "site_id")],
+            vec![fold("by-site", "calls", IrAggregateOp::Count, None)],
+        );
+        let check = assertion("zero", &grouped, "calls", AssertCardinality::AtMost(0));
+        let plan = plan(
+            vec![left.clone(), right.clone(), a, b, grouped],
+            vec![check],
+        );
+        let tuples = super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(3)).unwrap();
+        assert!(
+            tuples.iter().all(|tuple| !tuple.2 && !tuple.3 && !tuple.4),
+            "{first:?} {second:?}: {tuples:?}"
+        );
+        for mask in 0..4 {
+            let l = mask & 1 != 0;
+            let r = mask & 2 != 0;
+            let after_first = match first {
+                IrJoinKind::Semi => l && r,
+                IrJoinKind::Anti => l && !r,
+                _ => unreachable!(),
+            };
+            let result = match second {
+                IrJoinKind::Semi => after_first && r,
+                IrJoinKind::Anti => after_first && !r,
+                _ => unreachable!(),
+            };
+            assert!(!result);
+            worlds += 1;
+        }
+        let evaluation = evaluate_with_may_evidence(
+            &plan,
+            &[
+                ("arg", &left_rows, RelationCoverage::exhaustive()),
+                ("other", &right_rows, RelationCoverage::exhaustive()),
+            ],
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        assert!(evaluation.violations.is_empty(), "{evaluation:?}");
+        assert_eq!(evaluation.unmet_obligations.len(), 1);
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left_rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |name, _| {
+                Ok(ReplayInput {
+                    rows: if name.as_str() == "arg" {
+                        left_rows.clone()
+                    } else {
+                        right_rows.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome,
+            crate::explain::ExplanationOutcome::Unknown,
+            "{replay:?}"
+        );
+        assert!(replay.observations.iter().any(|observation| {
+            observation
+                .reasons
+                .contains(&PolicyIncompleteReason::MayProofIncomplete)
+        }));
+    }
+    assert_eq!(worlds, 8);
+}
+
+#[test]
+#[hardwon("#21534: a definite null does not give Min a nonzero lower bound")]
+fn min_definite_null_and_optional_seven_is_not_a_clean_pass() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("arg", "site_id")],
+        vec![fold(
+            "by-site",
+            "minimum",
+            IrAggregateOp::Min,
+            Some(column("other", "argument_index")),
+        )],
+    );
+    let check = assertion(
+        "minimum-seven",
+        &grouped,
+        "minimum",
+        AssertCardinality::AtLeast(7),
+    );
+    let plan = plan(vec![left, right, joined, grouped], vec![check]);
+    let left_rows = vec![
+        argument("site", "zero", 0, None, false),
+        argument("site", "seven", 7, None, false),
+    ];
+    let mut right_rows = vec![argument("site", "r7", 7, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+}
+
+#[test]
+#[hardwon(
+    "#21534: an uncertain intermediate group filtered away cannot make the outer verdict complete"
+)]
+fn anti_group_filter_group_preserves_incomplete_coverage() {
+    use crate::definition::RowLiteral;
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let anti = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let first = group(
+        3,
+        "first",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let filtered = filter(
+        4,
+        "filtered",
+        &first,
+        vec![IrPredicate::Compare {
+            left: column("first", "count"),
+            op: IrCompareOp::Lt,
+            right: IrOperand::Literal(RowLiteral::Integer(2)),
+        }],
+    );
+    let second = group(
+        5,
+        "second",
+        &filtered,
+        vec![column("arg", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(
+        vec![left, right, anti, first, filtered, second],
+        vec![check],
+    );
+    let left_rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    let mut right_rows = vec![argument("site", "r", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(result.work.produced_groups > 0);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert!(!result.exhaustive, "{result:?}");
+    assert!(!result.unmet_obligations.is_empty(), "{result:?}");
+    assert!(
+        result
+            .unmet_obligations
+            .iter()
+            .flat_map(|obligation| &obligation.reasons)
+            .any(|reason| *reason == PolicyIncompleteReason::MayProofIncomplete)
+    );
+}
+
+#[test]
+#[hardwon("#21534: all nine folds must prove passes and publish values realized in a small world")]
+fn exhaustive_small_world_nine_fold_oracle() {
+    fn expected(op: IrAggregateOp, mask: u8) -> u64 {
+        let indices: Vec<u64> = (0..3)
+            .filter(|i| *i == 0 || mask & (1 << (*i - 1)) != 0)
+            .collect();
+        match op {
+            IrAggregateOp::Count | IrAggregateOp::CountDistinct => indices.len() as u64,
+            IrAggregateOp::Max => *indices.iter().max().unwrap(),
+            IrAggregateOp::Min => *indices.iter().min().unwrap(),
+            IrAggregateOp::Any => u64::from(indices.iter().any(|i| *i != 1)),
+            IrAggregateOp::All => u64::from(indices.iter().all(|i| *i != 1)),
+            IrAggregateOp::SetEqual | IrAggregateOp::Subset | IrAggregateOp::OrderedEqual => {
+                u64::from(!indices.contains(&1))
+            }
+        }
+    }
+    fn satisfies(cardinality: AssertCardinality, value: u64) -> bool {
+        match cardinality {
+            AssertCardinality::AtLeast(k) => value >= k as u64,
+            AssertCardinality::AtMost(k) => value <= k as u64,
+            AssertCardinality::Exactly(k) => value == k as u64,
+        }
+    }
+    let mut rows = vec![
+        argument("site", "site-group", 0, None, true),
+        argument("site", "other", 1, None, false),
+        argument("site", "site-group", 2, None, true),
+    ];
+    for row in rows.iter_mut().skip(1) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let cards = [
+        AssertCardinality::AtMost(0),
+        AssertCardinality::AtMost(1),
+        AssertCardinality::AtMost(2),
+        AssertCardinality::AtLeast(1),
+        AssertCardinality::AtLeast(2),
+        AssertCardinality::Exactly(1),
+    ];
+    let mut cases = 0;
+    for op in [
+        IrAggregateOp::Count,
+        IrAggregateOp::CountDistinct,
+        IrAggregateOp::Max,
+        IrAggregateOp::Min,
+        IrAggregateOp::Any,
+        IrAggregateOp::All,
+        IrAggregateOp::SetEqual,
+        IrAggregateOp::Subset,
+        IrAggregateOp::OrderedEqual,
+    ] {
+        let arg = source(0, "arg");
+        let value = match op {
+            IrAggregateOp::CountDistinct | IrAggregateOp::Max | IrAggregateOp::Min => {
+                Some(column("arg", "argument_index"))
+            }
+            IrAggregateOp::Any | IrAggregateOp::All => Some(column("arg", "spread")),
+            _ => None,
+        };
+        let mut aggregate = fold("folded", "value", op, value);
+        if matches!(op, IrAggregateOp::SetEqual | IrAggregateOp::Subset) {
+            aggregate.sets = Some((column("arg", "id"), column("arg", "group_id")));
+        }
+        if op == IrAggregateOp::OrderedEqual {
+            aggregate.sequences = Some(super::ir::IrOrderedSequencePair {
+                left: super::ir::IrOrderedSequence {
+                    position: column("arg", "argument_index"),
+                    value: column("arg", "id"),
+                },
+                right: super::ir::IrOrderedSequence {
+                    position: column("arg", "argument_index"),
+                    value: column("arg", "group_id"),
+                },
+            });
+        }
+        let grouped = group(
+            1,
+            "folded",
+            &arg,
+            vec![column("arg", "site_id")],
+            vec![aggregate],
+        );
+        for card in cards {
+            let check = assertion("fold", &grouped, "value", card);
+            let plan = plan(vec![arg.clone(), grouped.clone()], vec![check]);
+            for policy in [
+                MayEvidencePolicy::WithholdAsObligation,
+                MayEvidencePolicy::PublishAsPossible,
+            ] {
+                let result = evaluate_with_may_evidence(
+                    &plan,
+                    &[("arg", &rows, RelationCoverage::exhaustive())],
+                    policy,
+                );
+                assert_eq!(result.work.assertion_checks, 1);
+                if result.violations.is_empty() && result.unmet_obligations.is_empty() {
+                    for mask in 0..4 {
+                        assert!(
+                            satisfies(card, expected(op, mask)),
+                            "{op:?} {card:?} mask {mask}: {result:?}"
+                        );
+                    }
+                }
+                for finding in &result.violations {
+                    if matches!(
+                        finding.certainty,
+                        crate::finding::FindingCertainty::Possible { .. }
+                    ) {
+                        assert!(
+                            [0u8, 3]
+                                .into_iter()
+                                .any(|mask| expected(op, mask) == finding.actual
+                                    && finding.representatives.iter().flatten().all(|row| row.row
+                                        == 0
+                                        || mask & (1 << (row.row - 1)) != 0)),
+                            "{op:?} {card:?}: {finding:?}"
+                        );
+                    }
+                }
+                cases += 4;
+            }
+        }
+    }
+    assert_eq!(cases, 432);
+}
+
+#[test]
+#[hardwon("#21534: an uncertain grouped right row cannot witness semi membership or block anti")]
+fn unsound_grouped_right_neither_witnesses_semi_nor_blocks_anti() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let first = group(
+        2,
+        "first",
+        &right,
+        vec![column("other", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut right_rows = vec![argument("site", "r", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    for kind in [IrJoinKind::Semi, IrJoinKind::Anti] {
+        let joined = join(
+            3,
+            &left,
+            &first,
+            kind,
+            vec![IrEquiKey {
+                left: column("arg", "site_id"),
+                right: column("other", "site_id"),
+            }],
+        );
+        let grouped = group(
+            4,
+            "by-site",
+            &joined,
+            vec![column("arg", "site_id")],
+            vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+        );
+        let check = assertion("zero", &grouped, "count", AssertCardinality::AtMost(0));
+        let plan = plan(
+            vec![left.clone(), right.clone(), first.clone(), joined, grouped],
+            vec![check],
+        );
+        let result = evaluate_with_may_evidence(
+            &plan,
+            &[
+                ("arg", &left_rows, RelationCoverage::exhaustive()),
+                ("other", &right_rows, RelationCoverage::exhaustive()),
+            ],
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        assert!(result.work.produced_groups > 0, "{kind:?}");
+        assert!(!result.exhaustive, "{kind:?}: {result:?}");
+        assert!(result.violations.is_empty(), "{kind:?}: {result:?}");
+        assert!(!result.unmet_obligations.is_empty(), "{kind:?}: {result:?}");
+        assert!(
+            result
+                .unmet_obligations
+                .iter()
+                .flat_map(|obligation| &obligation.reasons)
+                .any(|reason| *reason == PolicyIncompleteReason::MayProofIncomplete),
+            "{kind:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21534: two bindings of the same optional facts cannot witness an anti-join violation")]
+fn same_optional_facts_across_bindings_do_not_create_anti_witnesses() {
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    for row in &mut rows {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let plan = join_plan_with_keys(
+        IrJoinKind::Anti,
+        AssertCardinality::AtMost(1),
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &rows, RelationCoverage::exhaustive()),
+            ("other", &rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+}
+
+#[test]
+#[hardwon("#21534: semi and anti over separate bindings of one may fact cannot coexist")]
+fn semi_then_anti_over_two_bindings_of_one_fact_is_unsettled() {
+    let left = source(0, "arg");
+    let r1 = source(1, "other");
+    let r2 = source(2, "other2");
+    let semi = join(
+        3,
+        &left,
+        &r1,
+        IrJoinKind::Semi,
+        vec![IrEquiKey {
+            left: column("arg", "site_id"),
+            right: column("other", "site_id"),
+        }],
+    );
+    let anti = join(
+        4,
+        &semi,
+        &r2,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("arg", "site_id"),
+            right: column("other2", "site_id"),
+        }],
+    );
+    let grouped = group(
+        5,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &grouped, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, r1, r2, semi, anti, grouped], vec![check]);
+    let left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut optional = vec![argument("site", "r", 0, None, false)];
+    optional[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &optional, RelationCoverage::exhaustive()),
+            ("other2", &optional, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+}
+
+#[test]
+#[hardwon("#21534: source projection and filtering preserve both named-world tuple sets")]
+fn exhaustive_small_world_projection_filter_oracle() {
+    use super::ir::IrProjection;
+    use crate::definition::RowLiteral;
+    let arg = source(0, "arg");
+    let fields = [column("arg", "site_id"), column("arg", "argument_index")];
+    let projected = IrRelation {
+        id: IrRelationId(1),
+        name: "projected".into(),
+        schema: super::ir::IrSchema::new(
+            fields
+                .iter()
+                .map(|column| arg.schema.field(column).unwrap().clone())
+                .collect(),
+        ),
+        op: IrRelationOp::Project {
+            input: arg.id,
+            columns: fields
+                .iter()
+                .map(|column| IrProjection {
+                    source: column.clone(),
+                    output: column.clone(),
+                })
+                .collect(),
+        },
+    };
+    let filtered = filter(
+        2,
+        "filtered",
+        &projected,
+        vec![IrPredicate::Compare {
+            left: column("arg", "argument_index"),
+            op: IrCompareOp::Lt,
+            right: IrOperand::Literal(RowLiteral::Integer(2)),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &filtered,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("one", &grouped, "count", AssertCardinality::AtLeast(1));
+    let plan = plan(vec![arg, projected, filtered, grouped], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+        argument("site", "c", 2, None, false),
+    ];
+    for row in rows.iter_mut().skip(1) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let mut cases = 0;
+    for target in 0..3 {
+        let snapshot =
+            super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(target)).unwrap();
+        let actual = |predicate: fn(&super::eval::OracleJoinTuple) -> bool| {
+            let mut values = snapshot
+                .iter()
+                .filter(|tuple| predicate(tuple))
+                .map(|tuple| tuple.0.unwrap())
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        for mask in 0..4u8 {
+            let expected = (0..3u64)
+                .filter(|index| {
+                    (*index == 0 || mask & (1 << (*index - 1)) != 0) && (target != 2 || *index < 2)
+                })
+                .collect::<Vec<_>>();
+            let total = actual(|_| true);
+            let definite = actual(|tuple| tuple.2);
+            assert!(
+                expected.iter().all(|index| total.contains(index)),
+                "target={target} mask={mask} expected={expected:?} total={total:?} snapshot={snapshot:?}"
+            );
+            assert!(definite.iter().all(|index| expected.contains(index)));
+            if mask == 3 {
+                assert_eq!(actual(|tuple| tuple.3), expected);
+            }
+            if mask == 0 {
+                assert_eq!(actual(|tuple| tuple.4), expected);
+            }
+            cases += 1;
+        }
+    }
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(
+        result.violations.is_empty() && result.unmet_obligations.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(cases, 12);
+}
+
+#[test]
+#[hardwon("#21534: a none-world anti survivor must reach its own possible violation in replay")]
+fn anti_none_world_violation_replays_for_none_world_candidate() {
+    let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+    let left = vec![argument("site", "a", 0, None, false)];
+    let mut right = vec![argument("site", "r", 0, None, false)];
+    right[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left, RelationCoverage::exhaustive()),
+            ("other", &right, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 1);
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: left.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(ReplayInput {
+                rows: if name.as_str() == "arg" {
+                    left.clone()
+                } else {
+                    right.clone()
+                },
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Satisfied,
+        "{replay:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: projection of an uncertain intermediate aggregate cannot restore completeness")]
+fn grouped_projection_filter_group_preserves_incomplete_coverage() {
+    use super::ir::{IrProjection, IrSchema};
+    use crate::definition::RowLiteral;
+    let source = source(0, "arg");
+    let first = group(
+        1,
+        "first",
+        &source,
+        vec![column("arg", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let site = column("arg", "site_id");
+    let count = column("first", "count");
+    let renamed = column("copy", "n");
+    let mut renamed_field = first.schema.field(&count).unwrap().clone();
+    renamed_field.column = renamed.clone();
+    let projected = IrRelation {
+        id: IrRelationId(2),
+        name: "projected".into(),
+        schema: IrSchema::new(vec![
+            first.schema.field(&site).unwrap().clone(),
+            renamed_field,
+        ]),
+        op: IrRelationOp::Project {
+            input: first.id,
+            columns: vec![
+                IrProjection {
+                    source: site.clone(),
+                    output: site.clone(),
+                },
+                IrProjection {
+                    source: count,
+                    output: renamed.clone(),
+                },
+            ],
+        },
+    };
+    let filtered = filter(
+        3,
+        "filtered",
+        &projected,
+        vec![IrPredicate::Compare {
+            left: renamed,
+            op: IrCompareOp::Lt,
+            right: IrOperand::Literal(RowLiteral::Integer(2)),
+        }],
+    );
+    let second = group(
+        4,
+        "second",
+        &filtered,
+        vec![site],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(
+        vec![source, first, projected, filtered, second],
+        vec![check],
+    );
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    rows[1].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(result.work.produced_groups > 0);
+    assert!(!result.exhaustive, "{result:?}");
+    assert!(result.violations.is_empty());
+    assert!(!result.unmet_obligations.is_empty());
+    assert!(
+        result
+            .unmet_obligations
+            .iter()
+            .flat_map(|obligation| &obligation.reasons)
+            .any(|reason| *reason == PolicyIncompleteReason::MayProofIncomplete)
+    );
+}
+
+#[test]
+#[hardwon("#21534: shared nondecisive bucket evidence must release all memory reservations")]
+fn may_join_shared_summary_releases_all_live_bytes() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+    let left = (0..24)
+        .map(|i| argument("site", &format!("a{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    let mut right = (0..24)
+        .map(|i| argument("site", &format!("r{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    for row in &mut right {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let arg = binding("arg");
+    let other = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &left,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &right,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let budget = ExecutionMemoryBudget::unlimited();
+    let result = super::evaluate_plan_ir_with_owner_inputs(
+        &plan,
+        &inputs,
+        None,
+        budget.clone(),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(result.work.join_key_probes, 24);
+    drop(result);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#21534: cancellation must be polled through long nondecisive join buckets")]
+fn cancellation_during_long_may_bucket_discards_partial_results() {
+    let plan = join_plan(IrJoinKind::Semi, AssertCardinality::AtMost(0));
+    let left = vec![argument("site", "a", 0, None, false)];
+    let mut right = (0..32)
+        .map(|i| argument("site", &format!("r{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    for row in &mut right {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let arg = binding("arg");
+    let other = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &left,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &right,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let checkpoints = cancellation_witness(&plan, &inputs, |work| {
+        work.materialized_rows == 33 && work.join_key_probes == 0
+    });
+    assert!(
+        checkpoints >= 32,
+        "bucket construction must check each row: {checkpoints}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: cancellation during long replay join scans must return cancelled")]
+fn cancellation_during_long_replay_join_scan() {
+    use brokk_bifrost_analysis::CancellationToken;
+    let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+    let left = vec![argument("site", "a", 0, None, false)];
+    let right = (0..32)
+        .map(|i| argument("elsewhere", &format!("r{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    let mut witnessed = false;
+    for checks in 1..1024 {
+        let token = CancellationToken::cancel_after_checks_for_test(checks);
+        let mut right_loaded = false;
+        let result = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |name, _| {
+                let rows = if name.as_str() == "arg" {
+                    left.clone()
+                } else {
+                    right_loaded = true;
+                    right.clone()
+                };
+                Ok(ReplayInput {
+                    rows,
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            Some(&token),
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        if result.is_ok() {
+            break;
+        }
+        assert!(matches!(
+            result,
+            Err(super::RelationalAssertionEvaluationError::Cancelled)
+        ));
+        witnessed |= right_loaded;
+    }
+    assert!(
+        witnessed,
+        "cancellation must occur after the right bucket is loaded"
+    );
+}
+
+#[test]
+#[hardwon("#21534: cancellation must be polled during a long may-dependent group fold")]
+fn cancellation_during_long_may_group_fold_discards_partial_results() {
+    let mut plan = counting_plan(AssertCardinality::AtMost(0));
+    let IrRelationOp::Group { aggregates, .. } = &mut plan.relations[1].op else {
+        panic!("group expected")
+    };
+    aggregates[0].op = IrAggregateOp::CountDistinct;
+    aggregates[0].value = Some(column("arg", "argument_index"));
+    let mut rows = (0..32)
+        .map(|i| argument("site", &format!("a{i}"), i, None, false))
+        .collect::<Vec<_>>();
+    for row in rows.iter_mut().skip(1) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let arg = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &arg,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let checkpoints = cancellation_witness(&plan, &inputs, |work| {
+        work.produced_groups == 1 && work.materialized_rows == 32
+    });
+    assert!(
+        checkpoints >= 32,
+        "group folding must check each row: {checkpoints}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: optional anti blockers must remain scoped to the matching file")]
+fn may_anti_join_keeps_file_scoped_worlds_separate() {
+    let left = domain_source(0, "left", DetailedCodeQueryDomain::CallShape);
+    let right = domain_source(1, "right", DetailedCodeQueryDomain::CallShape);
+    let anti = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }],
+    );
+    let grouped = group(
+        3,
+        "by-site",
+        &anti,
+        vec![column("left", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &grouped, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, anti, grouped], vec![check]);
+    let left_rows = vec![
+        call_shape_row_at("a.py", "same-site", Some("a")),
+        call_shape_row_at("b.py", "same-site", Some("b")),
+    ];
+    let mut right_rows = vec![call_shape_row_at("b.py", "same-site", Some("b"))];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("left", &left_rows, RelationCoverage::exhaustive()),
+            ("right", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 2);
+    assert_eq!(result.violations.len(), 2, "{result:?}");
+    let first = result
+        .violations
+        .iter()
+        .find(|violation| violation.representatives[0][0].row == 0)
+        .unwrap();
+    let second = result
+        .violations
+        .iter()
+        .find(|violation| violation.representatives[0][0].row == 1)
+        .unwrap();
+    assert_eq!(first.certainty, crate::finding::FindingCertainty::Definite);
+    assert!(matches!(
+        second.certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    assert!(result.unmet_obligations.is_empty());
+}
+
+#[test]
+#[hardwon("#21534: shared anti bucket reason overflow must agree in evaluation and replay")]
+fn anti_bucket_reason_limit_matches_replay_and_releases_memory() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let plan = join_plan(IrJoinKind::Anti, AssertCardinality::AtMost(0));
+    let left = vec![argument("site", "a", 0, None, false)];
+    for count in [256, 257] {
+        let mut right = (0..count)
+            .map(|index| argument("site", &format!("r{index}"), index, None, false))
+            .collect::<Vec<_>>();
+        for (index, row) in right.iter_mut().enumerate() {
+            row.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            row.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(format!("reason-{index}").into()),
+            });
+        }
+        let arg = binding("arg");
+        let other = binding("other");
+        let inputs = [
+            RelationalInput {
+                binding: &arg,
+                rows: &left,
+                coverage: RelationCoverage::exhaustive(),
+            },
+            RelationalInput {
+                binding: &other,
+                rows: &right,
+                coverage: RelationCoverage::exhaustive(),
+            },
+        ];
+        let budget = ExecutionMemoryBudget::unlimited();
+        let result = super::evaluate_plan_ir_with_owner_inputs(
+            &plan,
+            &inputs,
+            None,
+            budget.clone(),
+            None,
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(result.work.join_key_probes, 1);
+        if count == 256 {
+            assert_eq!(result.violations.len(), 1, "{result:?}");
+            assert!(
+                matches!(&result.violations[0].certainty, crate::finding::FindingCertainty::Possible { reasons } if reasons.len() == 256)
+            );
+        } else {
+            assert!(result.violations.is_empty());
+            assert_eq!(
+                result.unmet_obligations[0].kind,
+                RelationalObligationKind::MayProofIncomplete
+            );
+        }
+        drop(result);
+        assert_eq!(budget.local_live_bytes(), 0);
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |name, _| {
+                Ok(ReplayInput {
+                    rows: if name.as_str() == "arg" {
+                        left.clone()
+                    } else {
+                        right.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        let expected = if count == 256 {
+            crate::explain::ExplanationOutcome::Satisfied
+        } else {
+            crate::explain::ExplanationOutcome::Unknown
+        };
+        assert_eq!(replay.outcome, expected, "count={count}: {replay:?}");
+        if count == 257 {
+            assert!(replay.observations.iter().any(|observation| {
+                observation
+                    .reasons
+                    .contains(&PolicyIncompleteReason::MayProofIncomplete)
+            }));
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21534: opposite optional fact requirements cannot be combined into a count witness")]
+fn opposite_fact_requirements_do_not_manufacture_count_two() {
+    let left = source(0, "arg");
+    let r1 = source(1, "other");
+    let r2 = source(2, "other2");
+    let semi = join(
+        3,
+        &left,
+        &r1,
+        IrJoinKind::Semi,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let anti = join(
+        4,
+        &semi,
+        &r2,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other2", "argument_index"),
+        }],
+    );
+    let grouped = group(
+        5,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion(
+        "at-most-one",
+        &grouped,
+        "count",
+        AssertCardinality::AtMost(1),
+    );
+    let plan = plan(vec![left, r1, r2, semi, anti, grouped], vec![check]);
+    let left_rows = vec![
+        argument("site", "l0", 0, None, false),
+        argument("site", "l1", 1, None, false),
+    ];
+    let mut first = vec![
+        argument("site", "A", 0, None, false),
+        argument("site", "B", 1, None, false),
+    ];
+    let mut second = vec![
+        argument("site", "A", 1, None, false),
+        argument("site", "B", 0, None, false),
+    ];
+    for row in first.iter_mut().chain(second.iter_mut()) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &first, RelationCoverage::exhaustive()),
+            ("other2", &second, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+    let arg = binding("arg");
+    let other = binding("other");
+    let other2 = binding("other2");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &left_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &first,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other2,
+            rows: &second,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let snapshot = super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(4)).unwrap();
+    assert_eq!(snapshot.len(), 2);
+    assert!(
+        snapshot
+            .iter()
+            .all(|tuple| !tuple.2 && !tuple.3 && !tuple.4),
+        "{snapshot:?}"
+    );
+    for mask in 0..4 {
+        let a = mask & 1 != 0;
+        let b = mask & 2 != 0;
+        let mut world = Vec::new();
+        if a && !b {
+            world.push(0);
+        }
+        if b && !a {
+            world.push(1);
+        }
+        assert!(world.len() <= 1);
+        assert!(
+            world
+                .iter()
+                .all(|index| snapshot.iter().any(|tuple| tuple.0 == Some(*index))),
+            "{mask}: {snapshot:?}"
+        );
+        if mask == 0 || mask == 3 {
+            assert!(world.is_empty());
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21534: a surviving sibling group must not hide an omitted uncertain group")]
+fn uncertain_group_filtered_away_with_definite_sibling_stays_incomplete() {
+    use crate::definition::RowLiteral;
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let anti = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let first = group(
+        3,
+        "first",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let filtered = filter(
+        4,
+        "filtered",
+        &first,
+        vec![IrPredicate::Compare {
+            left: column("first", "count"),
+            op: IrCompareOp::Lt,
+            right: IrOperand::Literal(RowLiteral::Integer(2)),
+        }],
+    );
+    let second = group(
+        5,
+        "second",
+        &filtered,
+        vec![column("arg", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(
+        vec![left, right, anti, first, filtered, second],
+        vec![check],
+    );
+    let left_rows = vec![
+        argument("site-a", "a0", 0, None, false),
+        argument("site-a", "a1", 1, None, false),
+        argument("site-b", "b2", 2, None, false),
+    ];
+    let mut right_rows = vec![argument("site-a", "r0", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(result.work.produced_groups >= 3, "{result:?}");
+    assert!(!result.exhaustive, "{result:?}");
+    assert!(
+        result
+            .incomplete_reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)
+            || result.unmet_obligations.iter().any(|obligation| obligation
+                .reasons
+                .contains(&PolicyIncompleteReason::MayProofIncomplete)),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: a refined right binding cannot contradict the same optional left fact")]
+fn refined_right_anti_keeps_same_row_worlds_coherent() {
+    use crate::definition::RowLiteral;
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let refined = filter(
+        2,
+        "refined",
+        &right,
+        vec![IrPredicate::Compare {
+            left: column("other", "spread"),
+            op: IrCompareOp::Eq,
+            right: IrOperand::Literal(RowLiteral::Boolean(true)),
+        }],
+    );
+    let anti = join(
+        3,
+        &left,
+        &refined,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let grouped = group(
+        4,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("one", &grouped, "count", AssertCardinality::AtMost(1));
+    let plan = plan(vec![left, right, refined, anti, grouped], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, true),
+        argument("site", "b", 1, None, false),
+    ];
+    for row in &mut rows {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let arg = binding("arg");
+    let other = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let snapshot = super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(3)).unwrap();
+    assert!(
+        snapshot
+            .iter()
+            .any(|tuple| tuple.0 == Some(0) && !tuple.3 && !tuple.4),
+        "{snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|tuple| tuple.0 == Some(1) && tuple.3 && !tuple.4),
+        "{snapshot:?}"
+    );
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &rows, RelationCoverage::exhaustive()),
+            ("other", &rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.work.assertion_checks, 1);
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].kind,
+        RelationalObligationKind::MayProofIncomplete
+    );
+}
+
+#[test]
+#[hardwon("#21534: left followed by anti must preserve the none-world null alternative")]
+fn left_then_anti_retains_none_world_witness_and_replay() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let key = vec![IrEquiKey {
+        left: column("arg", "argument_index"),
+        right: column("other", "argument_index"),
+    }];
+    let joined = join(2, &left, &right, IrJoinKind::Left, key.clone());
+    let anti = join(3, &joined, &right, IrJoinKind::Anti, key);
+    let grouped = group(
+        4,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &grouped, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, joined, anti, grouped], vec![check]);
+    let left_rows = vec![argument("site", "a", 0, None, false)];
+    let mut right_rows = vec![argument("site", "r", 0, None, false)];
+    right_rows[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left_rows, RelationCoverage::exhaustive()),
+            ("other", &right_rows, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.violations.len(), 1, "{result:?}");
+    assert_eq!(result.violations[0].actual, 1);
+    assert!(matches!(
+        result.violations[0].certainty,
+        crate::finding::FindingCertainty::Possible { .. }
+    ));
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: left_rows.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(ReplayInput {
+                rows: if name.as_str() == "arg" {
+                    left_rows.clone()
+                } else {
+                    right_rows.clone()
+                },
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Satisfied,
+        "{replay:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: two-join chains must preserve named worlds and all source subsets")]
+fn exhaustive_small_world_two_join_chain_oracle() {
+    type Pair = (Option<u64>, Option<u64>);
+    fn apply(input: Vec<Pair>, kind: IrJoinKind, present: bool, expose_right: bool) -> Vec<Pair> {
+        let mut result = Vec::new();
+        for (left, first_right) in input {
+            let matched = present && left == Some(0);
+            match kind {
+                IrJoinKind::Inner if matched => {
+                    result.push((left, if expose_right { Some(0) } else { first_right }))
+                }
+                IrJoinKind::Left if matched => {
+                    result.push((left, if expose_right { Some(0) } else { first_right }))
+                }
+                IrJoinKind::Left => result.push((left, first_right)),
+                IrJoinKind::Semi if matched => result.push((left, first_right)),
+                IrJoinKind::Anti if !matched => result.push((left, first_right)),
+                _ => {}
+            }
+        }
+        result
+    }
+    fn world(first: IrJoinKind, second: IrJoinKind, mask: u8) -> Vec<Pair> {
+        let mut rows = vec![(Some(0), None)];
+        if mask & 1 != 0 {
+            rows.push((Some(1), None));
+        }
+        apply(
+            apply(rows, first, mask & 2 != 0, true),
+            second,
+            mask & 4 != 0,
+            false,
+        )
+    }
+    fn bag(rows: impl IntoIterator<Item = Pair>) -> std::collections::BTreeMap<Pair, usize> {
+        let mut bag = std::collections::BTreeMap::new();
+        for row in rows {
+            *bag.entry(row).or_default() += 1;
+        }
+        bag
+    }
+    fn subset(
+        a: &std::collections::BTreeMap<Pair, usize>,
+        b: &std::collections::BTreeMap<Pair, usize>,
+    ) -> bool {
+        a.iter()
+            .all(|(key, value)| b.get(key).copied().unwrap_or(0) >= *value)
+    }
+    let mut left_rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+    ];
+    let mut first_rows = vec![argument("site", "r1", 0, None, false)];
+    let mut second_rows = vec![argument("site", "r2", 0, None, false)];
+    for row in left_rows
+        .iter_mut()
+        .skip(1)
+        .chain(first_rows.iter_mut())
+        .chain(second_rows.iter_mut())
+    {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let arg_name = binding("arg");
+    let first_name = binding("other");
+    let second_name = binding("other2");
+    let inputs = [
+        RelationalInput {
+            binding: &arg_name,
+            rows: &left_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &first_name,
+            rows: &first_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &second_name,
+            rows: &second_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    let kinds = [
+        IrJoinKind::Inner,
+        IrJoinKind::Semi,
+        IrJoinKind::Anti,
+        IrJoinKind::Left,
+    ];
+    let cards = [
+        AssertCardinality::AtMost(0),
+        AssertCardinality::AtMost(1),
+        AssertCardinality::AtLeast(2),
+        AssertCardinality::Exactly(1),
+    ];
+    let mut cases = 0;
+    for first_kind in kinds {
+        for second_kind in kinds {
+            let arg = source(0, "arg");
+            let right1 = source(1, "other");
+            let right2 = source(2, "other2");
+            let first = join(
+                3,
+                &arg,
+                &right1,
+                first_kind,
+                vec![IrEquiKey {
+                    left: column("arg", "argument_index"),
+                    right: column("other", "argument_index"),
+                }],
+            );
+            let second = join(
+                4,
+                &first,
+                &right2,
+                second_kind,
+                vec![IrEquiKey {
+                    left: column("arg", "argument_index"),
+                    right: column("other2", "argument_index"),
+                }],
+            );
+            let grouped = group(
+                5,
+                "by-site",
+                &second,
+                vec![column("arg", "site_id")],
+                vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+            );
+            let check = assertion("test", &grouped, "count", AssertCardinality::AtMost(0));
+            let mut plan = plan(
+                vec![arg, right1, right2, first, second, grouped],
+                vec![check],
+            );
+            let snapshot =
+                super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(4)).unwrap();
+            let all_tuples = bag(snapshot.iter().map(|t| (t.0, t.1)));
+            let definite = bag(snapshot.iter().filter(|t| t.2).map(|t| (t.0, t.1)));
+            assert_eq!(
+                bag(snapshot.iter().filter(|t| t.3).map(|t| (t.0, t.1))),
+                bag(world(first_kind, second_kind, 7)),
+                "{first_kind:?} {second_kind:?} all"
+            );
+            assert_eq!(
+                bag(snapshot.iter().filter(|t| t.4).map(|t| (t.0, t.1))),
+                bag(world(first_kind, second_kind, 0)),
+                "{first_kind:?} {second_kind:?} none"
+            );
+            for mask in 0..8 {
+                let observed = bag(world(first_kind, second_kind, mask));
+                assert!(
+                    subset(&observed, &all_tuples),
+                    "{first_kind:?} {second_kind:?} {mask}"
+                );
+                assert!(
+                    subset(&definite, &observed),
+                    "{first_kind:?} {second_kind:?} {mask}"
+                );
+                cases += 1;
+            }
+            for card in cards {
+                plan.assertions[0].cardinality = card;
+                for policy in [
+                    MayEvidencePolicy::WithholdAsObligation,
+                    MayEvidencePolicy::PublishAsPossible,
+                ] {
+                    let result = evaluate_with_may_evidence(
+                        &plan,
+                        &[
+                            ("arg", &left_rows, RelationCoverage::exhaustive()),
+                            ("other", &first_rows, RelationCoverage::exhaustive()),
+                            ("other2", &second_rows, RelationCoverage::exhaustive()),
+                        ],
+                        policy,
+                    );
+                    if result.violations.is_empty() && result.unmet_obligations.is_empty() {
+                        for mask in 0..8 {
+                            let count = world(first_kind, second_kind, mask).len() as u64;
+                            let satisfies = match card {
+                                AssertCardinality::AtLeast(k) => count >= k as u64,
+                                AssertCardinality::AtMost(k) => count <= k as u64,
+                                AssertCardinality::Exactly(k) => count == k as u64,
+                            };
+                            if count != 0 {
+                                assert!(
+                                    satisfies,
+                                    "{first_kind:?} {second_kind:?} {card:?} {mask}"
+                                );
+                            }
+                        }
+                    }
+                    for finding in &result.violations {
+                        if matches!(
+                            finding.certainty,
+                            crate::finding::FindingCertainty::Possible { .. }
+                        ) {
+                            assert!(
+                                [0u8, 7].into_iter().any(|mask| {
+                                    let expected = world(first_kind, second_kind, mask);
+                                    expected.len() as u64 == finding.actual
+                                        && finding.representatives.iter().all(|rows| {
+                                            let left = rows
+                                                .iter()
+                                                .find(|row| row.binding.as_str() == "arg")
+                                                .map(|row| row.row as u64);
+                                            let right1 = rows
+                                                .iter()
+                                                .find(|row| row.binding.as_str() == "other");
+                                            let right2 = rows
+                                                .iter()
+                                                .find(|row| row.binding.as_str() == "other2");
+                                            right1.is_none_or(|_| mask & 2 != 0)
+                                                && right2.is_none_or(|_| {
+                                                    mask & 4 != 0 && left == Some(0)
+                                                })
+                                                && expected.contains(&(left, right1.map(|_| 0)))
+                                        })
+                                }),
+                                "{first_kind:?} {second_kind:?} {card:?}: {finding:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 128);
+}
+
+#[test]
+#[hardwon("#21534: a nonterminal group's world-dependent value must lose its witness and coverage")]
+fn exhaustive_small_world_nonterminal_group_degrades() {
+    let arg = source(0, "arg");
+    let first = group(
+        1,
+        "first",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let second = group(
+        2,
+        "second",
+        &first,
+        vec![column("arg", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![arg, first, second], vec![check]);
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+        argument("site", "c", 2, None, false),
+    ];
+    for row in rows.iter_mut().skip(1) {
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+    }
+    let name = binding("arg");
+    let inputs = [RelationalInput {
+        binding: &name,
+        rows: &rows,
+        coverage: RelationCoverage::exhaustive(),
+    }];
+    let snapshot = super::eval::oracle_join_snapshot(&plan, &inputs, IrRelationId(1)).unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].1, Some(3));
+    assert!(
+        !snapshot[0].2,
+        "a world-dependent group value must not be definite: {snapshot:?}"
+    );
+    for mask in 0..4u8 {
+        let expected_count = 1 + u64::from(mask & 1 != 0) + u64::from(mask & 2 != 0);
+        if mask != 3 {
+            assert_ne!(snapshot[0].1, Some(expected_count));
+        } else {
+            assert_eq!(snapshot[0].1, Some(expected_count));
+        }
+    }
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, RelationCoverage::exhaustive())],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert!(result.work.produced_groups >= 2, "{result:?}");
+    assert!(
+        !result.exhaustive && result.violations.is_empty(),
+        "{result:?}"
+    );
+    assert!(
+        result.unmet_obligations.iter().any(|obligation| obligation
+            .reasons
+            .contains(&PolicyIncompleteReason::MayProofIncomplete)),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: sibling lower-bound proofs must not turn a possible upper violation definite")]
+fn sibling_assertions_do_not_change_upper_violation_certainty() {
+    let mut rows = vec![
+        argument("site", "a", 0, None, false),
+        argument("site", "b", 1, None, false),
+        argument("site", "c", 2, None, false),
+    ];
+    rows[2].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let single = counting_plan(AssertCardinality::AtMost(1));
+    let mut siblings = single.clone();
+    siblings.assertions.push(assertion(
+        "at-least-one",
+        &siblings.relations[1],
+        "calls",
+        AssertCardinality::AtLeast(1),
+    ));
+    // AtLeast(1) is an invariant for unfiltered Count; AtLeast(2) forces the secondary definite fold.
+    siblings.assertions.push(assertion(
+        "at-least-two",
+        &siblings.relations[1],
+        "calls",
+        AssertCardinality::AtLeast(2),
+    ));
+    for policy in [
+        MayEvidencePolicy::PublishAsPossible,
+        MayEvidencePolicy::WithholdAsObligation,
+    ] {
+        let alone = evaluate_with_may_evidence(
+            &single,
+            &[("arg", &rows, RelationCoverage::exhaustive())],
+            policy,
+        );
+        let together = evaluate_with_may_evidence(
+            &siblings,
+            &[("arg", &rows, RelationCoverage::exhaustive())],
+            policy,
+        );
+        assert_eq!(together.work.assertion_checks, 3);
+        assert_eq!(alone.violations.len(), 1, "{alone:?}");
+        assert_eq!(together.violations.len(), 1, "{together:?}");
+        assert_eq!(alone.violations[0], together.violations[0]);
+        assert!(!together.violations[0].representatives.is_empty());
+        match policy {
+            MayEvidencePolicy::PublishAsPossible => assert!(matches!(
+                together.violations[0].certainty,
+                crate::finding::FindingCertainty::Possible { .. }
+            )),
+            MayEvidencePolicy::WithholdAsObligation => {
+                assert_eq!(
+                    together.violations[0].certainty,
+                    crate::finding::FindingCertainty::Definite
+                );
+                assert!(
+                    together.violations[0]
+                        .representatives
+                        .iter()
+                        .flatten()
+                        .all(|row| row.row < 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21534: replay must preserve settlement for an intermediate-only candidate")]
+fn intermediate_only_candidate_keeps_settlement_cause_and_lower_proof() {
+    let key = vec![IrEquiKey {
+        left: column("arg", "argument_index"),
+        right: column("other", "argument_index"),
+    }];
+    let mut left = vec![
+        argument("site", "site-group", 0, None, false),
+        argument("site", "site-group", 1, None, false),
+    ];
+    left[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let mut right = vec![argument("site", "r", 0, None, false)];
+    right[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    for (policy, cardinality, expected, kind) in [
+        (
+            MayEvidencePolicy::WithholdAsObligation,
+            AssertCardinality::AtMost(1),
+            crate::explain::ExplanationOutcome::Unknown,
+            Some(RelationalObligationKind::VerdictRequiresWitnessedRows),
+        ),
+        (
+            MayEvidencePolicy::WithholdAsObligation,
+            AssertCardinality::AtMost(0),
+            crate::explain::ExplanationOutcome::Unknown,
+            None,
+        ),
+        (
+            MayEvidencePolicy::PublishAsPossible,
+            AssertCardinality::AtMost(0),
+            crate::explain::ExplanationOutcome::Unknown,
+            None,
+        ),
+    ] {
+        let plan = join_plan_with_keys(IrJoinKind::Anti, cardinality, key.clone());
+        let result = evaluate_with_may_evidence(
+            &plan,
+            &[
+                ("arg", &left, RelationCoverage::exhaustive()),
+                ("other", &right, RelationCoverage::exhaustive()),
+            ],
+            policy,
+        );
+        if let Some(kind) = kind {
+            assert_eq!(result.unmet_obligations[0].kind, kind);
+            assert!(result.unmet_obligations[0].withheld_may_evidence);
+        } else {
+            assert_eq!(result.violations.len(), 1, "{result:?}");
+        }
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: left.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[0],
+            &mut |name, _| {
+                Ok(ReplayInput {
+                    rows: if name.as_str() == "arg" {
+                        left.clone()
+                    } else {
+                        right.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            policy,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome, expected,
+            "{policy:?} {cardinality:?}: {replay:?}"
+        );
+        let group = replay
+            .observations
+            .iter()
+            .find(|observation| observation.label.starts_with("group:"))
+            .unwrap();
+        if policy == MayEvidencePolicy::WithholdAsObligation
+            && cardinality == AssertCardinality::AtMost(1)
+        {
+            assert!(
+                group
+                    .reasons
+                    .contains(&PolicyIncompleteReason::CapabilityIncomplete)
+            );
+            assert!(
+                !group
+                    .reasons
+                    .contains(&PolicyIncompleteReason::MayProofIncomplete)
+            );
+        }
+        if policy == MayEvidencePolicy::WithholdAsObligation
+            && cardinality == AssertCardinality::AtMost(0)
+        {
+            assert_eq!(result.violations[0].actual, 1);
+            assert!(result.violations[0].is_lower_bound);
+            assert!(
+                group
+                    .reasons
+                    .contains(&PolicyIncompleteReason::MayProofIncomplete)
+            );
+            assert!(group.representative.is_none());
+            assert!(replay.publishing_assertion.is_none());
+            let peer = replay_candidate_ir_with_may_evidence(
+                &plan,
+                ReplayInput {
+                    rows: left.clone(),
+                    coverage: RelationCoverage::exhaustive(),
+                },
+                &[1],
+                &mut |name, _| {
+                    Ok(ReplayInput {
+                        rows: if name.as_str() == "arg" {
+                            left.clone()
+                        } else {
+                            right.clone()
+                        },
+                        coverage: RelationCoverage::exhaustive(),
+                    })
+                },
+                None,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(
+                peer.outcome,
+                crate::explain::ExplanationOutcome::Satisfied,
+                "{peer:?}"
+            );
+        }
+        if policy == MayEvidencePolicy::PublishAsPossible {
+            assert!(group.actual.contains("no coherent violating witness"));
+        }
+    }
+    let arg = source(0, "arg");
+    let other = source(1, "other");
+    let anti = join(2, &arg, &other, IrJoinKind::Anti, key);
+    let mut equal = fold("by-site", "same", IrAggregateOp::SetEqual, None);
+    equal.sets = Some((column("arg", "id"), column("arg", "group_id")));
+    let grouped = group(
+        3,
+        "by-site",
+        &anti,
+        vec![column("arg", "site_id")],
+        vec![equal],
+    );
+    let check = assertion("same", &grouped, "same", AssertCardinality::AtLeast(1));
+    let plan = plan(vec![arg, other, anti, grouped], vec![check]);
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[
+            ("arg", &left, RelationCoverage::exhaustive()),
+            ("other", &right, RelationCoverage::exhaustive()),
+        ],
+        MayEvidencePolicy::PublishAsPossible,
+    );
+    assert_eq!(result.unmet_obligations.len(), 1, "{result:?}");
+    assert_eq!(
+        result.unmet_obligations[0].may_cause,
+        Some(super::coverage::MayObligationCause::UnprovenPass)
+    );
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: left.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(ReplayInput {
+                rows: if name.as_str() == "arg" {
+                    left.clone()
+                } else {
+                    right.clone()
+                },
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(replay.outcome, crate::explain::ExplanationOutcome::Unknown);
+    assert!(
+        replay.observations.iter().any(|observation| observation
+            .actual
+            .contains("pass depends on optional evidence")),
+        "{replay:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: nonterminal groups must retain file-local witness reasons and partitions")]
+fn nonterminal_group_does_not_mix_file_witness_gaps() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    let left = source(0, "left");
+    let right = source(1, "right");
+    let anti = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Anti,
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }],
+    );
+    let first = group(
+        3,
+        "first",
+        &anti,
+        vec![column("left", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let second = group(
+        4,
+        "second",
+        &first,
+        vec![column("left", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, anti, first, second], vec![check]);
+    let mut left_rows = [
+        argument("site-a", "a", 0, None, false),
+        argument("site-b", "b", 0, None, false),
+    ];
+    left_rows[0].path = "a.py".into();
+    left_rows[1].path = "b.py".into();
+    let right_rows: Vec<UnitRowItem> = Vec::new();
+    let evidence = left_rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let left_name = binding("left");
+    let right_name = binding("right");
+    let reasons = [
+        PolicyIncompleteReason::QueryResultLimit,
+        PolicyIncompleteReason::PipelineRowBudget,
+    ];
+    let inputs = [
+        RelationalInput {
+            binding: &left_name,
+            rows: &left_rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &right_name,
+            rows: &right_rows,
+            coverage: RelationCoverage::incomplete(reasons.to_vec()),
+        },
+    ];
+    let mut right_coverage = FilePartitionedCoverage::from_query(
+        &[],
+        &[],
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    for (file, root, reason) in [
+        ("a.py", "root-a", reasons[0]),
+        ("b.py", "root-b", reasons[1]),
+    ] {
+        right_coverage.restrict(
+            Some(std::sync::Arc::from(file)),
+            RelationCoverage::incomplete(vec![reason]).in_partition(CoveragePartition::of_root(
+                CoverageRoot {
+                    family: DetailedCodeQueryDomain::CallBinding,
+                    root: root.into(),
+                },
+            )),
+        );
+    }
+    let left_coverage = FilePartitionedCoverage::from_query(
+        &left_rows,
+        &evidence,
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    let file_inputs = std::collections::HashMap::from([
+        (
+            left_name.as_str(),
+            FilePartitionedInput {
+                coverage: Some(left_coverage),
+                evidence: &evidence,
+                owner_gaps: None,
+            },
+        ),
+        (
+            right_name.as_str(),
+            FilePartitionedInput {
+                coverage: Some(right_coverage),
+                evidence: &[],
+                owner_gaps: None,
+            },
+        ),
+    ]);
+    let result =
+        evaluate_plan_ir_with_file_inputs(&plan, &inputs, None, Some(&file_inputs)).unwrap();
+    assert_eq!(result.work.assertion_checks, 2, "{result:?}");
+    assert!(result.violations.is_empty(), "{result:?}");
+    assert_eq!(result.unmet_obligations.len(), 2, "{result:?}");
+    for (site, reason, other_reason, root) in [
+        ("site-a", reasons[0], reasons[1], "root-a"),
+        ("site-b", reasons[1], reasons[0], "root-b"),
+    ] {
+        let obligation = result
+            .unmet_obligations
+            .iter()
+            .find(|obligation| obligation.key == [Some(RowScalar::StableId(site.into()))])
+            .unwrap();
+        assert!(obligation.reasons.contains(&reason), "{obligation:?}");
+        assert!(
+            !obligation.reasons.contains(&other_reason),
+            "{obligation:?}"
+        );
+        assert_eq!(
+            obligation
+                .partition
+                .roots()
+                .iter()
+                .map(|root| root.root.as_ref())
+                .collect::<Vec<_>>(),
+            vec![root]
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21534: replay world representatives must not include sibling aggregate values from T")]
+fn replay_world_representative_only_contains_asserted_aggregate() {
+    let left = source(0, "arg");
+    let right = source(1, "other");
+    let joined = join(
+        2,
+        &left,
+        &right,
+        IrJoinKind::Left,
+        vec![IrEquiKey {
+            left: column("arg", "argument_index"),
+            right: column("other", "argument_index"),
+        }],
+    );
+    let total = fold("by-site", "total", IrAggregateOp::Count, None);
+    let mut null_right = fold("by-site", "null_right", IrAggregateOp::Count, None);
+    null_right.predicates.push(IrPredicate::IsNull {
+        column: column("other", "argument_index"),
+        negated: false,
+    });
+    let grouped = group(
+        3,
+        "by-site",
+        &joined,
+        vec![column("arg", "site_id")],
+        vec![total, null_right],
+    );
+    let check = assertion("zero", &grouped, "total", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, joined, grouped], vec![check]);
+    let left = vec![argument("site", "a", 0, None, false)];
+    let mut right = vec![argument("site", "r", 0, None, false)];
+    right[0].fields.push(UnitRowField {
+        name: "certainty".into(),
+        value: UnitRowScalar::ConstrainedEnum("possible".into()),
+    });
+    let replay = replay_candidate_ir_with_may_evidence(
+        &plan,
+        ReplayInput {
+            rows: left.clone(),
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |name, _| {
+            Ok(ReplayInput {
+                rows: if name.as_str() == "arg" {
+                    left.clone()
+                } else {
+                    right.clone()
+                },
+                coverage: RelationCoverage::exhaustive(),
+            })
+        },
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(
+        replay.outcome,
+        crate::explain::ExplanationOutcome::Satisfied,
+        "{replay:?}"
+    );
+    let group = replay
+        .observations
+        .iter()
+        .find(|observation| observation.label.starts_with("group:"))
+        .unwrap();
+    let representative = group.representative.as_deref().unwrap();
+    assert!(
+        representative.contains("site_id")
+            && representative.contains("total")
+            && representative.contains("Integer(1)"),
+        "{representative}"
+    );
+    assert!(!representative.contains("null_right"), "{representative}");
+}
+
+#[test]
+#[hardwon(
+    "#21534: all-world underbounds retain reasons for excluded matching rows and replay validates them"
+)]
+fn all_world_violation_retains_excluded_matching_reasons() {
+    use crate::definition::RowLiteral;
+    for filtered in [false, true] {
+        for oversized in [false, true] {
+            let left = source(0, "arg");
+            let right = source(1, "other");
+            let anti = join(
+                2,
+                &left,
+                &right,
+                IrJoinKind::Anti,
+                vec![IrEquiKey {
+                    left: column("arg", "argument_index"),
+                    right: column("other", "argument_index"),
+                }],
+            );
+            let mut count = fold("by-site", "count", IrAggregateOp::Count, None);
+            if filtered {
+                count.predicates.push(IrPredicate::Compare {
+                    left: column("arg", "spread"),
+                    op: IrCompareOp::Eq,
+                    right: IrOperand::Literal(RowLiteral::Boolean(true)),
+                });
+            }
+            let grouped = group(
+                3,
+                "by-site",
+                &anti,
+                vec![column("arg", "site_id")],
+                vec![count],
+            );
+            let cardinality = if filtered {
+                AssertCardinality::AtLeast(1)
+            } else {
+                AssertCardinality::AtLeast(2)
+            };
+            let check = assertion("lower", &grouped, "count", cardinality);
+            let plan = plan(vec![left, right, anti, grouped], vec![check]);
+            let mut left = vec![
+                argument("site", "blocked", 0, None, true),
+                argument("site", "survivor", 1, None, false),
+            ];
+            left[1].fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            left[1].fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String("survivor".into()),
+            });
+            let mut right = vec![argument("site", "blocker", 0, None, false)];
+            right[0].fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            let blocker = if oversized {
+                "x".repeat(4097)
+            } else {
+                "blocker".to_owned()
+            };
+            right[0].fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String(blocker.clone().into()),
+            });
+            let result = evaluate_with_may_evidence(
+                &plan,
+                &[
+                    ("arg", &left, RelationCoverage::exhaustive()),
+                    ("other", &right, RelationCoverage::exhaustive()),
+                ],
+                MayEvidencePolicy::PublishAsPossible,
+            );
+            assert_eq!(result.work.assertion_checks, 1);
+            if oversized {
+                assert!(result.violations.is_empty(), "{filtered}: {result:?}");
+                assert_eq!(
+                    result.unmet_obligations[0].kind,
+                    RelationalObligationKind::MayProofIncomplete
+                );
+                assert_eq!(
+                    result.unmet_obligations[0].may_cause,
+                    Some(super::coverage::MayObligationCause::UnrepresentableReason)
+                );
+            } else {
+                assert_eq!(result.violations.len(), 1, "{filtered}: {result:?}");
+                let finding = &result.violations[0];
+                let crate::finding::FindingCertainty::Possible { reasons } = &finding.certainty
+                else {
+                    panic!("possible finding expected: {finding:?}")
+                };
+                for expected in ["blocker", "survivor"] {
+                    assert!(reasons.iter().any(|reason| matches!(reason, crate::finding::CertaintyReason::MayEvidence { reason } if reason == expected)), "{reasons:?}");
+                }
+                assert!(
+                    finding
+                        .representatives
+                        .iter()
+                        .flatten()
+                        .all(|row| row.binding.as_str() != "arg" || row.row == 1)
+                );
+            }
+            let replay = replay_candidate_ir_with_may_evidence(
+                &plan,
+                ReplayInput {
+                    rows: left.clone(),
+                    coverage: RelationCoverage::exhaustive(),
+                },
+                &[1],
+                &mut |name, _| {
+                    Ok(ReplayInput {
+                        rows: if name.as_str() == "arg" {
+                            left.clone()
+                        } else {
+                            right.clone()
+                        },
+                        coverage: RelationCoverage::exhaustive(),
+                    })
+                },
+                None,
+                MayEvidencePolicy::PublishAsPossible,
+            )
+            .unwrap();
+            assert_eq!(
+                replay.outcome,
+                if oversized {
+                    crate::explain::ExplanationOutcome::Unknown
+                } else {
+                    crate::explain::ExplanationOutcome::Satisfied
+                },
+                "filtered={filtered} oversized={oversized}: {replay:?}"
+            );
+            if oversized {
+                assert!(replay.observations.iter().any(|observation| {
+                    observation
+                        .reasons
+                        .contains(&PolicyIncompleteReason::MayProofIncomplete)
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21534: unused optional join buckets must not consume summary memory")]
+fn unused_optional_join_keys_do_not_exhaust_the_budget() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let left = vec![
+        argument("hit", "l0", 0, None, false),
+        argument("miss", "l1", 1, None, false),
+    ];
+    let mut right = vec![argument("hit", "r0", 0, None, false)];
+    right.extend((0..160).map(|index| {
+        let mut row = argument(
+            &format!("unused-{index}"),
+            &format!("r{index}"),
+            index + 1,
+            None,
+            false,
+        );
+        row.fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        row.fields.push(UnitRowField {
+            name: "reason".into(),
+            value: UnitRowScalar::String(format!("{index}-{}", "x".repeat(1024)).into()),
+        });
+        row
+    }));
+    let arg = binding("arg");
+    let other = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &left,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &right,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    // An Inner join builds the same right index but needs no absence summaries.
+    let measure = ExecutionMemoryBudget::unlimited();
+    let reference = super::evaluate_plan_ir_with_owner_inputs(
+        &join_plan(IrJoinKind::Inner, AssertCardinality::AtMost(0)),
+        &inputs,
+        None,
+        measure.clone(),
+        None,
+        None,
+        MayEvidencePolicy::PublishAsPossible,
+    )
+    .unwrap();
+    assert_eq!(reference.work.join_key_probes, 2);
+    assert_eq!(reference.violations.len(), 1);
+    let peak = measure.local_peak_bytes();
+    drop(reference);
+    assert_eq!(measure.local_live_bytes(), 0);
+    // Leave room for the extra Left result, but not one summary per unused key.
+    let limit = peak + 8192;
+    for kind in [IrJoinKind::Semi, IrJoinKind::Anti, IrJoinKind::Left] {
+        let plan = join_plan(kind, AssertCardinality::AtMost(0));
+        let tight = ExecutionMemoryBudget::new(limit, None);
+        let result = super::evaluate_plan_ir_with_owner_inputs(
+            &plan,
+            &inputs,
+            None,
+            tight.clone(),
+            None,
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert!(
+            !result.memory_budget_refused && result.exhaustive,
+            "{kind:?}: reference_peak={peak} limit={limit} {result:?}"
+        );
+        assert_eq!(result.work.join_key_probes, 2);
+        assert_eq!(
+            result.violations.len(),
+            if kind == IrJoinKind::Left { 2 } else { 1 }
+        );
+        assert!(
+            result
+                .violations
+                .iter()
+                .all(|finding| finding.certainty == crate::finding::FindingCertainty::Definite)
+        );
+        drop(result);
+        assert_eq!(tight.local_live_bytes(), 0);
+    }
+}
+
+#[test]
+#[hardwon(
+    "#21534: unpublishable all-world evidence must not hide a publishable none-world violation"
+)]
+fn none_world_can_replace_unpublishable_all_world() {
+    for none_violates in [false, true] {
+        let left = source(0, "arg");
+        let right = source(1, "other");
+        let anti = join(
+            2,
+            &left,
+            &right,
+            IrJoinKind::Anti,
+            vec![IrEquiKey {
+                left: column("arg", "argument_index"),
+                right: column("other", "argument_index"),
+            }],
+        );
+        let grouped = group(
+            3,
+            "by-site",
+            &anti,
+            vec![column("arg", "site_id")],
+            vec![fold("by-site", "count", IrAggregateOp::Count, None)],
+        );
+        let check = assertion("upper", &grouped, "count", AssertCardinality::AtMost(0));
+        let plan = plan(vec![left, right, anti, grouped], vec![check]);
+        let mut rows = vec![
+            argument("site", "blocked", 0, None, false),
+            argument("site", "optional", 1, None, false),
+        ];
+        for (name, value) in [
+            (
+                "certainty",
+                UnitRowScalar::ConstrainedEnum("possible".into()),
+            ),
+            ("reason", UnitRowScalar::String("x".repeat(4097).into())),
+        ] {
+            rows[1].fields.push(UnitRowField {
+                name: name.into(),
+                value,
+            });
+        }
+        let mut blocker = argument("site", "blocker", 0, None, false);
+        if none_violates {
+            blocker.fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            blocker.fields.push(UnitRowField {
+                name: "reason".into(),
+                value: UnitRowScalar::String("blocker".into()),
+            });
+        }
+        let right_rows = vec![blocker];
+        let result = evaluate_with_may_evidence(
+            &plan,
+            &[
+                ("arg", &rows, RelationCoverage::exhaustive()),
+                ("other", &right_rows, RelationCoverage::exhaustive()),
+            ],
+            MayEvidencePolicy::PublishAsPossible,
+        );
+        if none_violates {
+            assert_eq!(result.violations.len(), 1, "{result:?}");
+            let finding = &result.violations[0];
+            let crate::finding::FindingCertainty::Possible { reasons } = &finding.certainty else {
+                panic!("{finding:?}")
+            };
+            assert!(reasons.iter().any(|reason| matches!(reason, crate::finding::CertaintyReason::MayEvidence { reason } if reason == "blocker")));
+            assert!(
+                finding
+                    .representatives
+                    .iter()
+                    .flatten()
+                    .any(|row| row.binding.as_str() == "arg" && row.row == 0)
+            );
+        } else {
+            assert!(result.violations.is_empty());
+            assert_eq!(
+                result.unmet_obligations[0].may_cause,
+                Some(super::coverage::MayObligationCause::UnrepresentableReason)
+            );
+        }
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[if none_violates { 0 } else { 1 }],
+            &mut |name, _| {
+                Ok(ReplayInput {
+                    rows: if name.as_str() == "arg" {
+                        rows.clone()
+                    } else {
+                        right_rows.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome,
+            if none_violates {
+                crate::explain::ExplanationOutcome::Satisfied
+            } else {
+                crate::explain::ExplanationOutcome::Unknown
+            },
+            "{replay:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21534: nonterminal grouping retains the incomplete input analysis root")]
+fn nonterminal_group_retains_input_witness_partition() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    let arg = source(0, "arg");
+    let first = group(
+        1,
+        "first",
+        &arg,
+        vec![column("arg", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let second = group(
+        2,
+        "second",
+        &first,
+        vec![column("arg", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![arg, first, second], vec![check]);
+    let rows = vec![argument("site", "a", 0, None, false)];
+    let partition = CoveragePartition::of_root(CoverageRoot {
+        family: DetailedCodeQueryDomain::CallBinding,
+        root: "named-root".into(),
+    });
+    let coverage = RelationCoverage::incomplete(vec![PolicyIncompleteReason::QueryResultLimit])
+        .in_partition(partition.clone());
+    let result = evaluate_with_may_evidence(
+        &plan,
+        &[("arg", &rows, coverage)],
+        MayEvidencePolicy::WithholdAsObligation,
+    );
+    assert!(
+        result
+            .unmet_obligations
+            .iter()
+            .any(|obligation| obligation.kind
+                == RelationalObligationKind::VerdictRequiresWitnessedRows
+                && obligation.partition.absorbs(&partition)),
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21534: optional left probes reuse one bounded right-bucket summary")]
+fn optional_join_probes_reuse_cached_reasons() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    let make_rows = |reason: &str| -> Vec<UnitRowItem> {
+        (0..128)
+            .map(|index| {
+                let mut row = argument("site", &format!("row-{index}"), index, None, false);
+                row.fields.push(UnitRowField {
+                    name: "certainty".into(),
+                    value: UnitRowScalar::ConstrainedEnum("possible".into()),
+                });
+                row.fields.push(UnitRowField {
+                    name: "reason".into(),
+                    value: UnitRowScalar::String(reason.into()),
+                });
+                row
+            })
+            .collect()
+    };
+    let left = make_rows("left");
+    let right = make_rows("right");
+    let arg = binding("arg");
+    let other = binding("other");
+    let inputs = [
+        RelationalInput {
+            binding: &arg,
+            rows: &left,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &other,
+            rows: &right,
+            coverage: RelationCoverage::exhaustive(),
+        },
+    ];
+    for kind in [IrJoinKind::Semi, IrJoinKind::Anti] {
+        let budget = ExecutionMemoryBudget::unlimited();
+        let result = super::evaluate_plan_ir_with_owner_inputs(
+            &join_plan(kind, AssertCardinality::AtMost(0)),
+            &inputs,
+            None,
+            budget.clone(),
+            None,
+            None,
+            MayEvidencePolicy::PublishAsPossible,
+        )
+        .unwrap();
+        assert_eq!(result.work.join_key_probes, 128);
+        assert!(!result.memory_budget_refused, "{result:?}");
+        if kind == IrJoinKind::Semi {
+            let crate::finding::FindingCertainty::Possible { reasons } =
+                &result.violations[0].certainty
+            else {
+                panic!("{result:?}")
+            };
+            assert_eq!(reasons.len(), 2, "{reasons:?}");
+            for expected in ["left", "right"] {
+                assert!(reasons.iter().any(|reason| matches!(reason, crate::finding::CertaintyReason::MayEvidence { reason } if reason == expected)));
+            }
+        }
+        drop(result);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+}
+
+#[test]
+fn replay_intermediate_candidate_cannot_claim_filtered_definite_peer() {
+    for policy in [
+        MayEvidencePolicy::PublishAsPossible,
+        MayEvidencePolicy::WithholdAsObligation,
+    ] {
+        for same_fact in [false, true] {
+            let arg = source(0, "arg");
+            let other = source(1, "other");
+            let anti = join(
+                2,
+                &arg,
+                &other,
+                IrJoinKind::Anti,
+                vec![IrEquiKey {
+                    left: column("arg", "argument_index"),
+                    right: column("other", "argument_index"),
+                }],
+            );
+            let mut count = fold("by-site", "count", IrAggregateOp::Count, None);
+            count.predicates.push(IrPredicate::Compare {
+                left: column("arg", "argument_index"),
+                op: IrCompareOp::Eq,
+                right: IrOperand::Literal(RowLiteral::Integer(1)),
+            });
+            let grouped = group(
+                3,
+                "by-site",
+                &anti,
+                vec![column("arg", "site_id")],
+                vec![count],
+            );
+            let check = assertion("zero", &grouped, "count", AssertCardinality::AtMost(0));
+            let plan = plan(vec![arg, other, anti, grouped], vec![check]);
+            let mut left = vec![
+                argument("site", "optional", 0, None, false),
+                argument("site", "peer", 1, None, false),
+            ];
+            left[0].fields.push(UnitRowField {
+                name: "certainty".into(),
+                value: UnitRowScalar::ConstrainedEnum("possible".into()),
+            });
+            let mut right = if same_fact {
+                vec![left[0].clone()]
+            } else {
+                vec![argument("site", "blocker", 0, None, false)]
+            };
+            if !same_fact {
+                right[0].fields.push(UnitRowField {
+                    name: "certainty".into(),
+                    value: UnitRowScalar::ConstrainedEnum("possible".into()),
+                });
+            }
+            let result = evaluate_with_may_evidence(
+                &plan,
+                &[
+                    ("arg", &left, RelationCoverage::exhaustive()),
+                    ("other", &right, RelationCoverage::exhaustive()),
+                ],
+                policy,
+            );
+            assert_eq!(result.violations.len(), 1, "{result:?}");
+            for index in 0..2 {
+                let replay = replay_candidate_ir_with_may_evidence(
+                    &plan,
+                    ReplayInput {
+                        rows: left.clone(),
+                        coverage: RelationCoverage::exhaustive(),
+                    },
+                    &[index],
+                    &mut |name, _| {
+                        Ok(ReplayInput {
+                            rows: if name.as_str() == "arg" {
+                                left.clone()
+                            } else {
+                                right.clone()
+                            },
+                            coverage: RelationCoverage::exhaustive(),
+                        })
+                    },
+                    None,
+                    policy,
+                )
+                .unwrap();
+                assert_eq!(
+                    replay.outcome,
+                    if index == 0 {
+                        crate::explain::ExplanationOutcome::Unknown
+                    } else {
+                        crate::explain::ExplanationOutcome::Satisfied
+                    },
+                    "{policy:?} {same_fact}: {replay:?}"
+                );
+                if index == 0 {
+                    let group = replay
+                        .observations
+                        .iter()
+                        .find(|o| o.label.starts_with("group:"))
+                        .unwrap();
+                    assert!(
+                        group
+                            .reasons
+                            .contains(&PolicyIncompleteReason::MayProofIncomplete),
+                        "{replay:?}"
+                    );
+                    assert!(group.representative.is_none());
+                    assert!(replay.publishing_assertion.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_legacy_and_lower_bound_use_only_proven_scalar() {
+    for lower in [false, true] {
+        let left = source(0, "arg");
+        let right = source(1, "other");
+        let joined = join(
+            2,
+            &left,
+            &right,
+            IrJoinKind::Left,
+            vec![IrEquiKey {
+                left: column("arg", "argument_index"),
+                right: column("other", "argument_index"),
+            }],
+        );
+        let total = fold("by-site", "total", IrAggregateOp::Count, None);
+        let mut peer = fold("by-site", "peer", IrAggregateOp::Count, None);
+        peer.predicates.push(IrPredicate::Compare {
+            left: column("arg", "argument_index"),
+            op: IrCompareOp::Eq,
+            right: IrOperand::Literal(RowLiteral::Integer(1)),
+        });
+        let grouped = group(
+            3,
+            "by-site",
+            &joined,
+            vec![column("arg", "site_id")],
+            vec![total, peer],
+        );
+        let check = assertion(
+            "zero",
+            &grouped,
+            if lower { "total" } else { "peer" },
+            AssertCardinality::AtMost(0),
+        );
+        let plan = plan(vec![left, right, joined, grouped], vec![check]);
+        let rows = vec![
+            argument("site", "matched", 0, None, false),
+            argument("site", "peer", 1, None, false),
+        ];
+        let mut right_rows = vec![argument("site", "right", 0, None, false)];
+        right_rows[0].fields.push(UnitRowField {
+            name: "certainty".into(),
+            value: UnitRowScalar::ConstrainedEnum("possible".into()),
+        });
+        let replay = replay_candidate_ir_with_may_evidence(
+            &plan,
+            ReplayInput {
+                rows: rows.clone(),
+                coverage: RelationCoverage::exhaustive(),
+            },
+            &[1],
+            &mut |name, _| {
+                Ok(ReplayInput {
+                    rows: if name.as_str() == "arg" {
+                        rows.clone()
+                    } else {
+                        right_rows.clone()
+                    },
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            },
+            None,
+            MayEvidencePolicy::WithholdAsObligation,
+        )
+        .unwrap();
+        assert_eq!(
+            replay.outcome,
+            crate::explain::ExplanationOutcome::Satisfied,
+            "{replay:?}"
+        );
+        let observation = replay
+            .observations
+            .iter()
+            .find(|o| o.label.starts_with("group:"))
+            .unwrap();
+        let representative = observation.representative.as_ref().unwrap();
+        assert!(!representative.contains("Integer(3)"), "{observation:?}");
+        assert!(
+            !observation.actual.contains("Integer(3)"),
+            "{observation:?}"
+        );
+        if lower {
+            assert!(
+                observation.actual.contains("lower bound >= 1"),
+                "{observation:?}"
+            );
+            assert!(representative.contains("Integer(1)"));
+        } else {
+            assert!(!representative.contains("total"), "{representative}");
+            assert!(representative.contains("peer"));
+        }
+    }
+}
+
+#[test]
+fn grouped_rhs_semi_preserves_file_local_witness_gaps() {
+    use super::coverage::{CoveragePartition, CoverageRoot};
+    let left = source(0, "left");
+    let right = source(1, "right");
+    let first = group(
+        2,
+        "first",
+        &right,
+        vec![column("right", "site_id")],
+        vec![fold("first", "count", IrAggregateOp::Count, None)],
+    );
+    let joined = join(
+        3,
+        &left,
+        &first,
+        IrJoinKind::Semi,
+        vec![IrEquiKey {
+            left: column("left", "site_id"),
+            right: column("right", "site_id"),
+        }],
+    );
+    let second = group(
+        4,
+        "second",
+        &joined,
+        vec![column("left", "site_id")],
+        vec![fold("second", "count", IrAggregateOp::Count, None)],
+    );
+    let check = assertion("zero", &second, "count", AssertCardinality::AtMost(0));
+    let plan = plan(vec![left, right, first, joined, second], vec![check]);
+    let mut rows = [
+        argument("site-a", "a", 0, None, false),
+        argument("site-b", "b", 0, None, false),
+    ];
+    rows[0].path = "a.py".into();
+    rows[1].path = "b.py".into();
+    let evidence = rows.iter().map(file_row_evidence).collect::<Vec<_>>();
+    let left_name = binding("left");
+    let right_name = binding("right");
+    let reasons = [
+        PolicyIncompleteReason::QueryResultLimit,
+        PolicyIncompleteReason::PipelineRowBudget,
+    ];
+    let inputs = [
+        RelationalInput {
+            binding: &left_name,
+            rows: &rows,
+            coverage: RelationCoverage::exhaustive(),
+        },
+        RelationalInput {
+            binding: &right_name,
+            rows: &rows,
+            coverage: RelationCoverage::incomplete(reasons.to_vec()),
+        },
+    ];
+    let left_coverage = FilePartitionedCoverage::from_query(
+        &rows,
+        &evidence,
+        &CodeQueryCompletion::Complete,
+        false,
+        &GapReceipt::NoGap,
+        &[],
+    );
+    let mut right_coverage = left_coverage.clone();
+    for (file, root, reason) in [
+        ("a.py", "root-a", reasons[0]),
+        ("b.py", "root-b", reasons[1]),
+    ] {
+        right_coverage.restrict(
+            Some(std::sync::Arc::from(file)),
+            RelationCoverage::incomplete(vec![reason]).in_partition(CoveragePartition::of_root(
+                CoverageRoot {
+                    family: DetailedCodeQueryDomain::CallBinding,
+                    root: root.into(),
+                },
+            )),
+        );
+    }
+    let file_inputs = std::collections::HashMap::from([
+        (
+            left_name.as_str(),
+            FilePartitionedInput {
+                coverage: Some(left_coverage),
+                evidence: &evidence,
+                owner_gaps: None,
+            },
+        ),
+        (
+            right_name.as_str(),
+            FilePartitionedInput {
+                coverage: Some(right_coverage),
+                evidence: &evidence,
+                owner_gaps: None,
+            },
+        ),
+    ]);
+    let result =
+        evaluate_plan_ir_with_file_inputs(&plan, &inputs, None, Some(&file_inputs)).unwrap();
+    assert_eq!(result.unmet_obligations.len(), 2, "{result:?}");
+    for (site, reason, other_reason, root) in [
+        ("site-a", reasons[0], reasons[1], "root-a"),
+        ("site-b", reasons[1], reasons[0], "root-b"),
+    ] {
+        let obligation = result
+            .unmet_obligations
+            .iter()
+            .find(|o| o.key == [Some(RowScalar::StableId(site.into()))])
+            .unwrap();
+        assert!(obligation.reasons.contains(&reason), "{obligation:?}");
+        assert!(
+            !obligation.reasons.contains(&other_reason),
+            "{obligation:?}"
+        );
+        assert_eq!(
+            obligation
+                .partition
+                .roots()
+                .iter()
+                .map(|r| r.root.as_ref())
+                .collect::<Vec<_>>(),
+            vec![root]
+        );
     }
 }

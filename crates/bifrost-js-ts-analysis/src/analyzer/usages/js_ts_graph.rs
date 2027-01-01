@@ -52,8 +52,6 @@ use brokk_bifrost_analysis::analyzer::usages::inverted_edges::build_edge_weights
 
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::build_file_declarations;
 
-use brokk_bifrost_analysis::analyzer::usages::inverted_edges::collect_file_edges;
-
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::collect_file_edges_with_domain;
 
 use brokk_bifrost_core::analyzer::usages::outcome::CandidateUsageHits;
@@ -199,35 +197,41 @@ where
         let Some(host) = hosts.get(language) else {
             continue;
         };
-        let result: RootedUsageEdges<UsageNodeKey> = build_edge_output(&files, keep_file, |file| {
-            prepare_and_scan_jsts_scoped_file(
-                analyzer,
-                file,
-                language,
-                &prep,
-                |parsed, file_prep| {
-                    let declarations = build_file_declarations(analyzer, file);
-                    collect_file_edges_with_domain(
-                        file,
-                        EdgeNodeDomain::Rooted(callers),
-                        parsed,
-                        declarations,
-                        |input| {
-                            inverted::scan_scoped_file(
-                                host,
-                                token,
-                                &combined_index,
-                                &prep,
-                                file_prep,
-                                language,
-                                file,
-                                input,
-                            )
-                        },
-                    )
-                },
-            )
-        });
+        let result: RootedUsageEdges<UsageNodeKey> = build_edge_output(
+            &files,
+            analyzer.active_query_cancellation().as_ref(),
+            keep_file,
+            |file| {
+                prepare_and_scan_jsts_scoped_file(
+                    analyzer,
+                    file,
+                    language,
+                    &prep,
+                    |parsed, file_prep| {
+                        let declarations = build_file_declarations(analyzer, file);
+                        collect_file_edges_with_domain(
+                            file,
+                            EdgeNodeDomain::Rooted(callers),
+                            parsed,
+                            declarations,
+                            |input| {
+                                inverted::scan_scoped_file(
+                                    host,
+                                    token,
+                                    &combined_index,
+                                    &prep,
+                                    file_prep,
+                                    language,
+                                    file,
+                                    input,
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        .ok()?;
         merged = merged.merge(result);
     }
     // The edges resolve over what the index was given. Name the inventory it
@@ -482,7 +486,7 @@ impl<'a> UsageQueryResolver<'a> for JsTsQueryResolver {
 pub(crate) fn build_jsts_scoped_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
-    nodes: &HashSet<UsageNodeKey>,
+    domain: EdgeNodeDomain<'_, UsageNodeKey>,
     keep_file: F,
 ) -> Option<JsTsScopedUsageEdges>
 where
@@ -504,7 +508,7 @@ where
             continue;
         }
         any = true;
-        if nodes.is_empty() {
+        if domain.callers().is_empty() {
             continue;
         }
         let result = build_jsts_scoped_edges(
@@ -513,9 +517,9 @@ where
             &hosts,
             &combined_index,
             language,
-            nodes,
+            domain,
             keep_file,
-        );
+        )?;
         for (key, weight) in result.edges.edges {
             *edges.entry(key).or_default() += weight;
         }
@@ -545,9 +549,9 @@ fn build_jsts_scoped_edges<F>(
     hosts: &JsTsHosts<'_>,
     index: &JsTsUsageIndex,
     language: Language,
-    nodes: &HashSet<UsageNodeKey>,
+    domain: EdgeNodeDomain<'_, UsageNodeKey>,
     keep_file: F,
-) -> JsTsScopedUsageEdges
+) -> Option<JsTsScopedUsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
@@ -556,29 +560,47 @@ where
         node_status: BTreeMap::new(),
     };
     if tree_sitter_language_for(language).is_none() {
-        return empty();
+        return Some(empty());
     }
     // Resolved once for the whole scan; see `build_jsts_edges` above.
     let Some(host) = hosts.get(language) else {
-        return empty();
+        return Some(empty());
     };
     let files = analyzed_files_for_language(analyzer, language);
     // The declaration map spans both dialects: a scoped edge set merges TypeScript
     // and JavaScript, and a JS file can import a name a TS file declares.
-    let prep = inverted::prepare_scoped_scan(analyzer, index, nodes);
-    let edges = build_edge_weights(&files, keep_file, |file| {
-        prepare_and_scan_jsts_scoped_file(analyzer, file, language, &prep, |parsed, file_prep| {
-            collect_file_edges(analyzer, file, nodes, parsed, |input| {
-                inverted::scan_scoped_file(
-                    host, token, index, &prep, file_prep, language, file, input,
-                )
-            })
-        })
-    });
-    JsTsScopedUsageEdges {
+    let prep = inverted::prepare_scoped_scan(analyzer, index, domain.callers());
+    let edges = build_edge_weights(
+        &files,
+        analyzer.active_query_cancellation().as_ref(),
+        keep_file,
+        |file| {
+            prepare_and_scan_jsts_scoped_file(
+                analyzer,
+                file,
+                language,
+                &prep,
+                |parsed, file_prep| {
+                    collect_file_edges_with_domain(
+                        file,
+                        domain,
+                        parsed,
+                        build_file_declarations(analyzer, file),
+                        |input| {
+                            inverted::scan_scoped_file(
+                                host, token, index, &prep, file_prep, language, file, input,
+                            )
+                        },
+                    )
+                },
+            )
+        },
+    )
+    .ok()?;
+    Some(JsTsScopedUsageEdges {
         edges,
         node_status: prep.node_status,
-    }
+    })
 }
 
 /// JS/TS export-graph usage analyzer. Resolves usages of a JavaScript or TypeScript
@@ -606,6 +628,7 @@ impl GraphUsageAnalyzer for JsTsExportUsageGraphStrategy {
         analyzer: &dyn IAnalyzer,
         overloads: &[CodeUnit],
         candidate_files: &HashSet<ProjectFile>,
+        _include_tests: bool,
         cancellation: &CancellationToken,
     ) -> Option<Box<dyn PreparedUsageQuery>> {
         plan_js_ts_usage_candidates(analyzer, overloads, candidate_files, cancellation)

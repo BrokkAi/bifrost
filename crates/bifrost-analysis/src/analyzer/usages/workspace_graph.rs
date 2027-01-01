@@ -1056,7 +1056,11 @@ pub fn build_workspace_usage_graph_with_passes(
             scoped_nodes: &scoped_nodes,
             keep_file: &keep_file,
         };
-        match pass.edge_weights(&ctx) {
+        let weights = pass.edge_weights(&ctx);
+        if cancellation.is_cancelled() {
+            return WorkspaceUsageGraphBuildOutcome::Cancelled;
+        }
+        match weights {
             Some(LanguageEdgeWeights::Fqn(result)) => {
                 record_fqn_weights_exact(entry.ecosystem, result, &catalog, &mut nodes, &mut edges)
             }

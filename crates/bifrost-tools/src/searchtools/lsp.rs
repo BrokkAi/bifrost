@@ -272,6 +272,7 @@ pub enum LspRefusal {
         total: usize,
     },
     ResolutionNotPrepared {
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
         missing_count: usize,
     },
     ResolutionCancelled,
@@ -292,9 +293,13 @@ fn resolution_outcome(
         Ok(ResolutionEnsureOutcome::StillPreparing { completed, total }) => {
             Err(LspRefusal::ResolutionStillPreparing { completed, total })
         }
-        Ok(ResolutionEnsureOutcome::NotPrepared { missing_count }) => {
-            Err(LspRefusal::ResolutionNotPrepared { missing_count })
-        }
+        Ok(ResolutionEnsureOutcome::NotPrepared {
+            cause,
+            missing_count,
+        }) => Err(LspRefusal::ResolutionNotPrepared {
+            cause,
+            missing_count,
+        }),
         Ok(ResolutionEnsureOutcome::Cancelled) => Err(LspRefusal::ResolutionCancelled),
         Err(error) => Err(LspRefusal::ResolutionUnavailable {
             message: format!("resolution preparation failed: {error}"),

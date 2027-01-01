@@ -69,6 +69,17 @@ pub(super) fn copy_common(
                AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
             key,
         )?;
+        if super::super::workspace_inputs::tracks_listing_omissions(&snapshot.lang) {
+            tx.execute(
+                "INSERT INTO workspace_configuration_listing_omissions
+                 (workspace_id,lang,generation,rel_path,reason,valid_from,valid_until)
+                 SELECT ?5,lang,generation,rel_path,reason,1,NULL
+                 FROM workspace_configuration_listing_omissions
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+                   AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
+                key,
+            )?;
+        }
         if super::super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
             tx.execute(
                 "INSERT INTO workspace_unavailable_configuration_inputs

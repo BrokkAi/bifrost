@@ -210,11 +210,15 @@ controller.
 
 `Release gate` (`.github/workflows/release-gate.yml`) runs on `master` daily at
 08:23 UTC and on every push to a `candidate/v*-rc` (or legacy `dave/v*-rc`)
-branch. It runs the whole workspace
-with `--cfg scheduled_tests` on Windows/x86 and macOS/ARM64, the cadenced
-Python, extension and plugin legs, and, on daily runs only, calls
+branch. It runs the cadenced
+Linux Python and plugin legs and calls
 `.github/workflows/nightly.yml` as an internal reusable workflow for the full
-Linux x86-64 suite, Python policy integration and property stress. Linux/ARM64
+Linux x86-64 suite with `--cfg scheduled_tests`, Python policy integration and
+property stress. The full Windows/x86 suite runs nightly in
+`.github/workflows/nightly-cross-platform.yml`, and the full macOS/ARM64 suite
+runs weekly in `.github/workflows/weekly-macos.yml` on Sundays at 10:23 UTC.
+Both are advisory and do not qualify a release; dispatch `weekly-macos.yml` on
+`master` for a current macOS result before cutting one. Linux/ARM64
 Rust build/tests and Python tests run weekly in
 `.github/workflows/weekly-linux-arm64.yml` on Sundays at 12:43 UTC; they are
 not part of release-gate qualification, including on RC pushes. The gate also runs the
@@ -225,8 +229,8 @@ release binaries, one job per release build: the pinned cargo-about, cargo-zigbu
 the glibc-2.28 binary and semantic-pack tool builds, the ELF and MCP
 compatibility contracts, the Python client and uv CLI wheels, the sdist, the
 agent-plugin, DSH, Pi and npm packaging, and the prepublish Codex and Claude
-`list_policies` smoke. A green run means the commit compiles, passes every
-test on every platform we ship, classifies every tracked path, and packages
+`list_policies` smoke. A green run means the commit compiles, passes the
+full Linux x86-64 suite, classifies every tracked path, and packages
 through the release scripts, so `Release readiness` on the public repository
 can only fail on platform-specific builds, the offline semantic-pack policy
 acceptance, or public-only identity checks. Pick the newest master commit

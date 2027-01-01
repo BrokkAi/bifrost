@@ -42,8 +42,8 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CollectionCoverage, CollectionElement, KindRoleCapabilityTable, LoopChildFrequency, RoleSink,
-    StructuralSpec,
+    BindingScopeSelector, CollectionCoverage, CollectionElement, KindRoleCapabilityTable,
+    LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
 use brokk_bifrost_core::analyzer::{Language, Range};
@@ -925,6 +925,19 @@ fn js_ts_form_is_var(form: Node<'_>) -> bool {
             .child_by_field_name("left")
             .is_some_and(|left| crate::syntax::for_in_declaration_kind(form, left) == Some("var")),
         _ => false,
+    }
+}
+
+/// JavaScript and TypeScript owner selection needs no file-wide facts.
+struct JsTsBindingScopeSelector;
+
+impl BindingScopeSelector for JsTsBindingScopeSelector {
+    fn select(
+        &mut self,
+        binder: Node<'_>,
+        candidate: BindingScopeCandidate<'_>,
+    ) -> BindingScopeSelection {
+        js_ts_binding_scope_selection(binder, candidate)
     }
 }
 
@@ -1856,12 +1869,11 @@ impl StructuralSpec for JsTsStructuralSpec {
         &SUPPORT
     }
 
-    fn binding_scope_selection(
-        &self,
-        binder: Node<'_>,
-        candidate: BindingScopeCandidate<'_>,
-    ) -> BindingScopeSelection {
-        js_ts_binding_scope_selection(binder, candidate)
+    fn binding_scope_selector<'a>(
+        &'a self,
+        _source: &'a str,
+    ) -> Box<dyn BindingScopeSelector + 'a> {
+        Box::new(JsTsBindingScopeSelector)
     }
 
     fn binding_activation(&self, binder: Node<'_>, scope: Range) -> Option<BindingActivation> {

@@ -6,7 +6,7 @@ pub use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::model::{CallableArity, ImportInfo};
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, first_named_child_matching, has_child_of_kind as has_direct_token,
-    subtree_contains,
+    non_comment_named_children, subtree_contains,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -930,25 +930,24 @@ fn scala_type_expression_path(node: Node<'_>, source: &str) -> Option<ScalaTypeE
         let mut cursor = node.walk();
         let (segments, arguments) = match node.kind() {
             "repeated_parameter_type" | "by_name_type" | "lazy_parameter_type" => {
-                work.push(Work::Visit(node.named_children(&mut cursor).next()?));
+                work.push(Work::Visit(non_comment_named_children(node).next()?));
                 continue;
             }
             "annotated_type" => {
                 work.push(Work::Visit(
-                    node.named_children(&mut cursor)
-                        .find(|child| child.kind() != "annotation")?,
+                    non_comment_named_children(node).find(|child| child.kind() != "annotation")?,
                 ));
                 continue;
             }
             "function_type" => {
                 let parameters = node.child_by_field_name("parameter_types")?;
-                let mut arguments = parameters.named_children(&mut cursor).collect::<Vec<_>>();
+                let mut arguments = non_comment_named_children(parameters).collect::<Vec<_>>();
                 let segments = vec![format!("scala.Function{}", arguments.len())];
                 arguments.push(node.child_by_field_name("return_type")?);
                 (segments, arguments)
             }
             "tuple_type" => {
-                let arguments = node.named_children(&mut cursor).collect::<Vec<_>>();
+                let arguments = non_comment_named_children(node).collect::<Vec<_>>();
                 (vec![format!("scala.Tuple{}", arguments.len())], arguments)
             }
             "infix_type" => {
@@ -970,7 +969,7 @@ fn scala_type_expression_path(node: Node<'_>, source: &str) -> Option<ScalaTypeE
                 let arguments = children
                     .iter()
                     .find(|child| child.kind() == "type_arguments")
-                    .map(|arguments| arguments.named_children(&mut cursor).collect())
+                    .map(|arguments| non_comment_named_children(*arguments).collect())
                     .unwrap_or_default();
                 let constructor = children.into_iter().find(|child| {
                     !matches!(
@@ -1337,10 +1336,8 @@ fn function_parameter_type_paths(
         return None;
     }
     let parameter_types = type_node.child_by_field_name("parameter_types")?;
-    let mut cursor = parameter_types.walk();
     Some(
-        parameter_types
-            .named_children(&mut cursor)
+        non_comment_named_children(parameter_types)
             .map(|parameter_type| named_type_path(parameter_type, source))
             .collect(),
     )
@@ -1365,8 +1362,7 @@ fn function_type_arity(type_node: Node<'_>) -> Option<usize> {
         return None;
     }
     let parameter_types = type_node.child_by_field_name("parameter_types")?;
-    let mut cursor = parameter_types.walk();
-    Some(parameter_types.named_children(&mut cursor).count())
+    Some(non_comment_named_children(parameter_types).count())
 }
 
 pub(crate) fn contains_repeated_parameter_type(node: Node<'_>) -> bool {
@@ -1704,14 +1700,9 @@ pub fn scala_method_value_site_with_parents<'tree>(
         }
         _ => return None,
     };
-    if written_type.kind() != "function_type" {
-        return None;
-    }
-    let parameter_types = written_type.child_by_field_name("parameter_types")?;
-    let mut cursor = parameter_types.walk();
     Some(ScalaMethodValueSite {
         expression,
-        written_arity: Some(parameter_types.named_children(&mut cursor).count()),
+        written_arity: Some(function_type_arity(written_type)?),
     })
 }
 

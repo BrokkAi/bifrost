@@ -2883,6 +2883,7 @@ impl DerivationKind for RustFileCompilationTargets {
                 RustCfgAuthority::Configuration => 0,
                 RustCfgAuthority::IncompleteBuildScript => 1,
             }]);
+            h.value(&[u8::from(target.extern_prelude_open)]);
         });
     }
 }

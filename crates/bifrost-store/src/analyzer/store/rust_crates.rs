@@ -8,6 +8,9 @@ pub use brokk_bifrost_store_api::rust_crates::{
 pub mod declaration_placements;
 #[path = "rust_package_routes.rs"]
 pub(super) mod package_routes;
+#[path = "rust_source_placements.rs"]
+#[doc(hidden)]
+pub mod source_placements;
 #[doc(hidden)]
 pub use package_routes::rust_package_route_publication_exists;
 
@@ -23,9 +26,6 @@ use std::path::PathBuf;
 
 use std::sync::Mutex;
 
-use brokk_bifrost_core::analyzer::rust_facts::{
-    RustCfgCondition, RustCfgInstruction, decode_rust_cfg_condition,
-};
 use brokk_bifrost_core::retention_budget::{
     BudgetRegion, BudgetedValue, RetainedBytes, RetentionBudget,
 };
@@ -8353,45 +8353,22 @@ impl AnalyzerStore {
                 &super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
             )?
             .unwrap_or_else(RustCargoConfiguration::unknown_acquired);
-            let failed_workspace_manifests: BTreeSet<PathBuf> = inventory_errors
-                .iter()
-                .filter(|error| {
-                    matches!(
-                        error.category,
-                        CargoInventoryErrorCategory::WorkspaceManifestSemantics
-                    )
-                })
-                .map(|error| error.path.clone())
-                .collect();
-            let needs_workspace_check = !failed_workspace_manifests.is_empty()
-                || manifests.iter().any(|manifest| {
-                    manifest
-                        .facts
-                        .dependencies
-                        .iter()
-                        .any(|dependency| dependency.workspace_inherited)
-                });
-            let workspace = if needs_workspace_check {
-                Some(take_or_cancel!(brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace::new_with_check(
-                    manifests.clone(), &mut || if cancellation.is_cancelled() { Err("cancelled".to_owned()) } else { Ok(()) },
-                )))
-            } else {
-                None
-            };
-            let workspace_failures = match &workspace {
-                Some(workspace) => take_or_cancel!(workspace.workspace_failures(
-                    &configuration,
-                    &failed_workspace_manifests,
-                    &mut || {
-                        if cancellation.is_cancelled() {
-                            Err("cancelled".to_owned())
-                        } else {
-                            Ok(())
-                        }
+            let CargoWorkspaceCheck {
+                failed_manifests: failed_workspace_manifests,
+                failures: workspace_failures,
+                workspace,
+            } = take_or_cancel!(CargoWorkspaceCheck::new(
+                &manifests,
+                &inventory_errors,
+                &configuration,
+                &mut || {
+                    if cancellation.is_cancelled() {
+                        Err("cancelled".to_owned())
+                    } else {
+                        Ok(())
                     }
-                )),
-                None => Default::default(),
-            };
+                }
+            ));
             let epoch: String = conn
                 .prepare_cached(SQL_ANALYSIS_EPOCHS_4)?
                 .query_row([], |row| row.get(0))?;
@@ -8501,20 +8478,9 @@ impl AnalyzerStore {
                 .iter()
                 .map(|(path, oid)| Ok((PathBuf::from(path), Oid::from_str(oid)?)))
                 .collect::<Result<Vec<_>>>()?;
-            // A rejected owner may make an inherited package edition
-            // unprovable. Do not let that one member abort target discovery
-            // for unrelated workspaces; its sources remain partial below.
-            let discoverable_manifests = manifests
-                .into_iter()
-                .filter(|manifest| {
-                    !workspace_failures.affects_manifest(&manifest.relative_path)
-                        || workspace
-                            .as_ref()
-                            .expect("affected workspace was checked")
-                            .check_target_editions(&manifest.relative_path)
-                            .is_ok()
-                })
-                .collect();
+            // Sources of a manifest left out of discovery remain partial below.
+            let discoverable_manifests =
+                discoverable_cargo_manifests(manifests, &workspace_failures, workspace.as_ref());
             drop(workspace);
             #[cfg(any(test, feature = "test-support"))]
             let targets = if legacy_cargo_discovery()
@@ -8563,7 +8529,22 @@ impl AnalyzerStore {
                     Vec::new()
                 }
             };
+            // A manifest that discovery could not use may depend on any crate, so
+            // any configuration that may hold `--extern` may reach every target.
+            let hidden_extern_build = inventory_errors.iter().any(|error| {
+                matches!(
+                    error.category,
+                    CargoInventoryErrorCategory::ManifestSyntax
+                        | CargoInventoryErrorCategory::ManifestSemantics
+                        | CargoInventoryErrorCategory::WorkspaceManifestSemantics
+                        | CargoInventoryErrorCategory::MissingSource
+                )
+            }) && configuration
+                .acquired_owner_directories()
+                .into_iter()
+                .any(|directory| configuration.has_extern_flags(directory));
             for target in &mut targets {
+                target.extern_prelude_open |= hidden_extern_build;
                 if let Some(error) = workspace_failures.error_for_manifest(&target.manifest_path) {
                     target.inventory_complete = false;
                     target.features_complete = false;
@@ -15631,21 +15612,8 @@ pub(super) fn register_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("cr_cfg", 2, flags, |context| {
         let encoded: String = context.get(0)?;
         let atoms: String = context.get(1)?;
-        // The evaluator assumes a complete postfix program; checked here
-        // rather than in the shared text codec, whose other readers have
-        // their own fallbacks (#17386).
-        let condition = decode_rust_cfg_condition(&encoded)
-            .filter(|condition| match condition {
-                RustCfgCondition::Expression(program) => {
-                    RustCfgInstruction::is_complete_program(program)
-                }
-                _ => true,
-            })
-            .ok_or_else(|| {
-                corrupt_function_input(StoreError::corrupt(format!(
-                    "stored Rust cfg condition {encoded:?} is malformed"
-                )))
-            })?;
+        let condition =
+            super::persisted_rust_cfg(&encoded, "cfg condition").map_err(corrupt_function_input)?;
         let atoms = serde_json::from_str(&atoms)
             .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
         Ok(
@@ -15848,6 +15816,85 @@ impl CargoInventoryError {
             .find(|manifest| manifests.contains(manifest))
             .is_some_and(|manifest| manifest == self.path)
     }
+}
+
+/// The Cargo workspace check of the selected manifests.
+struct CargoWorkspaceCheck {
+    /// The manifests whose workspace declaration inventory rejected.
+    failed_manifests: BTreeSet<PathBuf>,
+    failures: brokk_bifrost_rust::selected_context::RustSelectedWorkspaceFailures,
+    /// Present when a manifest's workspace was rejected or a dependency is
+    /// inherited from one.
+    workspace: Option<brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace>,
+}
+
+impl CargoWorkspaceCheck {
+    fn new(
+        manifests: &[RustSelectedManifestMount],
+        inventory_errors: &[CargoInventoryError],
+        configuration: &RustCargoConfiguration,
+        check: &mut impl FnMut() -> std::result::Result<(), String>,
+    ) -> std::result::Result<Self, String> {
+        let failed_manifests: BTreeSet<PathBuf> = inventory_errors
+            .iter()
+            .filter(|error| {
+                matches!(
+                    error.category,
+                    CargoInventoryErrorCategory::WorkspaceManifestSemantics
+                )
+            })
+            .map(|error| error.path.clone())
+            .collect();
+        let needs_workspace_check = !failed_manifests.is_empty()
+            || manifests.iter().any(|manifest| {
+                manifest
+                    .facts
+                    .dependencies
+                    .iter()
+                    .any(|dependency| dependency.workspace_inherited)
+            });
+        let workspace = if needs_workspace_check {
+            Some(
+                brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace::new_with_check(
+                    manifests.to_vec(),
+                    check,
+                )?,
+            )
+        } else {
+            None
+        };
+        let failures = match &workspace {
+            Some(workspace) => {
+                workspace.workspace_failures(configuration, &failed_manifests, check)?
+            }
+            None => Default::default(),
+        };
+        Ok(Self {
+            failed_manifests,
+            failures,
+            workspace,
+        })
+    }
+}
+
+/// The manifests target discovery may use. A rejected owner may make an
+/// inherited package edition unprovable. Such a member stays out, so that it
+/// does not abort target discovery for unrelated workspaces.
+fn discoverable_cargo_manifests(
+    manifests: Vec<RustSelectedManifestMount>,
+    failures: &brokk_bifrost_rust::selected_context::RustSelectedWorkspaceFailures,
+    workspace: Option<&brokk_bifrost_rust::selected_context::RustTargetConfigurationWorkspace>,
+) -> Vec<RustSelectedManifestMount> {
+    manifests
+        .into_iter()
+        .filter(|manifest| {
+            !failures.affects_manifest(&manifest.relative_path)
+                || workspace
+                    .expect("affected workspace was checked")
+                    .check_target_editions(&manifest.relative_path)
+                    .is_ok()
+        })
+        .collect()
 }
 
 struct SelectedCargoInputs {
@@ -21880,6 +21927,21 @@ pub(super) mod tests {
         );
         assert!(!fresh.cancelled && fresh.failed.is_empty(), "{fresh:?}");
         assert_eq!(live(&store), live(&fresh_store));
+    }
+
+    #[test]
+    #[hardwon("#7255: export SQL functions panicked on unknown persisted visibility")]
+    fn export_sql_reports_corrupt_visibility() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_point_export_functions(&conn).unwrap();
+        for sql in [
+            "SELECT cr_visibility('invalid')",
+            "SELECT cr_visibility_segments('invalid')",
+            "SELECT cr_restriction('invalid', 'crate', NULL)",
+        ] {
+            let error = conn.query_row(sql, [], |_| Ok(())).unwrap_err();
+            assert!(StoreError::from(error).is_corrupt(), "{sql}");
+        }
     }
 
     #[test]

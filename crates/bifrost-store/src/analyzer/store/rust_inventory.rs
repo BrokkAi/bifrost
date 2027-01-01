@@ -18,7 +18,7 @@ pub const OCCURRENCES: &str = "SELECT DISTINCT b.blob_oid, live.rel_path, o.cont
  FROM rust_identifier_occurrences o
  CROSS JOIN blobs b ON b.id=o.blob_id
  CROSS JOIN live_workspace_files live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
- WHERE o.lang='rust' AND o.identifier=?1 ORDER BY 1,2,3";
+ WHERE o.lang='rust' AND o.identifier=?1";
 // `self as Alias` binds the module itself: compare its final structured
 // segment, rather than treating an alias of a child import as a module alias.
 //
@@ -496,7 +496,7 @@ pub(crate) fn rust_inventory_answer_on_connection(
             }
         }
         rows.push((
-            row.get::<_, String>(0)?,
+            Oid::from_str(row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<u32>>(2)?,
             if kind == LookupKind::RustModuleImportCandidateInventory {
@@ -506,6 +506,11 @@ pub(crate) fn rust_inventory_answer_on_connection(
             },
         ));
     }
+    // Preserve canonical digest order without sorting over-budget answers.
+    // Raw OIDs sort like the lowercase hex stored in SQLite.
+    if kind == LookupKind::RustIdentifierOccurrenceInventory {
+        rows.sort_unstable();
+    }
     let mut hash = CanonicalHasher::new(domain);
     hash.field("count", &(rows.len() as u64).to_be_bytes());
     let mut unresolved = Vec::new();
@@ -513,7 +518,6 @@ pub(crate) fn rust_inventory_answer_on_connection(
     let mut occurrences = Vec::new();
     let mut aliases = Vec::new();
     for (oid, path, value, alias) in rows {
-        let oid = Oid::from_str(&oid)?;
         hash.field("blob", oid.as_bytes());
         hash.field("path", path.as_bytes());
         hash.field("present", &[u8::from(value.is_some())]);
@@ -677,18 +681,9 @@ mod tests {
         );
     }
 
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#16052: populated revision selections scanned all workspace versions per occurrence"
-    )]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    fn selected_inventory_queries_seek_spelling_indexes() {
-        fn populated_inventory_store(blob_count: u32) -> AnalyzerStore {
-            let store = AnalyzerStore::open_ephemeral().unwrap();
-            store.conn.execute_fixture(move |conn| {
+    fn populated_inventory_store(blob_count: u32) -> AnalyzerStore {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(move |conn| {
             conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?1)
                 INSERT INTO blobs(id,blob_oid,lang,generation) SELECT x,printf('%040x',x),'rust',0 FROM n", [blob_count]).unwrap();
             conn.execute_batch("PRAGMA foreign_keys=OFF;
@@ -706,9 +701,18 @@ mod tests {
                        CASE WHEN revision<3 THEN revision+1 END
                 FROM blobs CROSS JOIN (SELECT 1 AS revision UNION ALL SELECT 2 UNION ALL SELECT 3);").unwrap();
         });
-            store
-        }
+        store
+    }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#16052: populated revision selections scanned all workspace versions per occurrence"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn selected_inventory_queries_seek_spelling_indexes() {
         fn inventory_rows(
             conn: &rusqlite::Connection,
             query: &str,
@@ -897,5 +901,94 @@ mod tests {
             }
         }
         assert!(bad_plans.is_empty(), "{bad_plans:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23061: SQLite sorted every matching placement before the bounded occurrence reader refused"
+    )]
+    fn occurrence_budget_stops_before_sorting_and_preserves_digest() {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+
+        const SEAL: &str = "INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,
+             occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,
+             occurrence_role_count,logical_rows,payload_bytes,publication_state)
+             SELECT id,1,0,0,0,0,0,0,0,1,0,'building' FROM blobs;
+             UPDATE source_fact_manifests SET publication_state='complete';";
+        // Blob 1 gets a second live path; reversed unordered scans prove the
+        // answer does not depend on SQLite's stream order.
+        const SELECT: &str = "INSERT INTO workspace_file_versions(workspace_id,lang,generation,
+             rel_path,blob_oid,projection_digest,valid_from)
+             SELECT printf('%064d',0),'rust',0,'extra.rs',blob_oid,printf('%064d',0),3
+             FROM blobs WHERE id=1;
+             INSERT INTO selected_workspace_revisions VALUES(printf('%064d',0),'rust',0,3);
+             PRAGMA reverse_unordered_selects=ON;";
+
+        let store = populated_inventory_store(64);
+        store.conn.execute_fixture(|conn| {
+            super::super::ensure_revisioned_workspace_views(conn).unwrap();
+            conn.execute_batch(SEAL).unwrap();
+            conn.execute_batch(SELECT).unwrap();
+            let read = |name: &str, budget| {
+                rust_inventory_answer_on_connection(
+                    conn,
+                    &WorkspaceSnapshots::default(),
+                    LookupKind::RustIdentifierOccurrenceInventory,
+                    &LookupQuestion::Name {
+                        language: Some(Language::Rust),
+                        name: name.into(),
+                    },
+                    &CancellationToken::default(),
+                    budget,
+                    &RustInventoryReadinessMemo::default(),
+                )
+                .unwrap()
+            };
+
+            // The reader's cached statement does exactly the work of one row past the cap.
+            let mut prefix = conn.prepare(OCCURRENCES).unwrap();
+            let mut stream = prefix.query(["Clone"]).unwrap();
+            for _ in 0..=8 {
+                assert!(stream.next().unwrap().is_some());
+            }
+            drop(stream);
+            assert!(read("Clone", 8).is_none());
+            let cached = conn.prepare_cached(OCCURRENCES).unwrap();
+            assert_eq!(cached.get_status(Sort), 0);
+            assert_eq!(cached.get_status(VmStep), prefix.get_status(VmStep));
+            drop(cached);
+
+            // Full, exact-cap and empty answers hash the old ORDER BY 1,2,3 rows.
+            let mut ordered = conn
+                .prepare(&format!("{OCCURRENCES} ORDER BY 1,2,3"))
+                .unwrap();
+            for (name, count) in [("Clone", 65usize), ("Absent", 0)] {
+                let mut hash = CanonicalHasher::new(b"bifrost-rust-occurrence-inventory:v1");
+                hash.field("count", &(count as u64).to_be_bytes());
+                let mut expected = Vec::new();
+                let mut rows = ordered.query([name]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let oid = Oid::from_str(&row.get::<_, String>(0).unwrap()).unwrap();
+                    let mask: u32 = row.get(2).unwrap();
+                    hash.field("blob", oid.as_bytes());
+                    hash.field("path", row.get::<_, String>(1).unwrap().as_bytes());
+                    hash.field("present", &[1]);
+                    hash.field("value", &mask.to_be_bytes());
+                    expected.push((oid, mask));
+                }
+                assert_eq!(expected.len(), count);
+                expected.dedup();
+                let digest = hash.finish();
+                for budget in [count, usize::MAX] {
+                    let answer = read(name, budget).unwrap();
+                    assert!(answer.incomplete.is_empty());
+                    assert_eq!(answer.digest.as_bytes(), &digest);
+                    let RustInventoryRows::Occurrences(actual) = answer.rows else {
+                        panic!("occurrence inventory returned another shape");
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        });
     }
 }

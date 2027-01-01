@@ -77,6 +77,24 @@ pub(super) fn tracked_copy_sources(
     Ok(tracked)
 }
 
+/// Release the admissions [`tracked_copy_sources`] made for a closure its
+/// caller has finished with: one entry per visited value and one per copy
+/// source it scanned.
+pub(super) fn release_copy_closure(
+    sources_of: &HashMap<ValueId, Vec<ValueId>>,
+    closure: &HashSet<ValueId>,
+    budget: &mut SemanticBudget,
+) {
+    let scanned = closure
+        .iter()
+        .map(|value| sources_of.get(value).map_or(0, Vec::len))
+        .sum::<usize>();
+    budget.release_admission(crate::analyzer::semantic::SemanticWork {
+        nested_entries: closure.len() + scanned,
+        ..Default::default()
+    });
+}
+
 fn mapping_span(
     procedure: &crate::analyzer::semantic::ProcedureHandle,
     source: crate::analyzer::semantic::SourceMappingId,

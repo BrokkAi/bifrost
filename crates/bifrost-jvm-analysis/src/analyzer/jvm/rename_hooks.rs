@@ -277,6 +277,16 @@ impl JvmRenameLanguageHooks for JavaRenameHooks<'_> {
             Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled) => Err(
                 failure("cancelled", format!("native {label} rename was cancelled")),
             ),
+            Ok(brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                cause,
+                missing_count,
+            }) => Err(failure(
+                "incomplete_analysis",
+                format!(
+                    "counterfactual {label} resolution is not ready: {}",
+                    cause.files_message(missing_count)
+                ),
+            )),
             Ok(outcome) => Err(failure(
                 "incomplete_analysis",
                 format!("counterfactual {label} resolution is not ready: {outcome:?}"),

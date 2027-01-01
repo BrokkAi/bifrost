@@ -224,7 +224,28 @@ pub struct ComplexityResult {
     pub skipped_files: Vec<ComplexitySkippedFile>,
 }
 
-crate::code_quality::impl_read_completed_report!(ComplexityResult);
+crate::code_quality::impl_read_completed_report!(@read ComplexityResult);
+use super::{StopDiscardableReport, stop_reason};
+
+impl StopDiscardableReport for ComplexityResult {
+    fn discard_for_stop(&mut self, reason: SummaryIncompleteReason) {
+        self.complete = false;
+        self.incomplete_reason = Some(reason);
+        self.functions.clear();
+        self.summary = ComplexitySummary::default();
+        self.skipped_files.clear();
+        self.ambiguous_paths.clear();
+        self.incomplete_details.clear();
+        self.page = ComplexityPage::default();
+        self.report = if reason == SummaryIncompleteReason::TimeBudget {
+            "Complexity scan timed out."
+        } else {
+            "Complexity scan cancelled."
+        }
+        .into();
+        self.truncated = false;
+    }
+}
 
 /// What a scorer reads about one file before scoring it.
 pub(crate) struct FileInventory {
@@ -436,18 +457,6 @@ pub(crate) fn assess_file(
             .find_map(|issue| issue.incompleteness());
     }
     result
-}
-
-fn stop_reason(cancellation: Option<&CancellationToken>) -> Option<SummaryIncompleteReason> {
-    let token = cancellation?;
-    if !token.is_cancelled() {
-        return None;
-    }
-    Some(if token.is_timed_out() {
-        SummaryIncompleteReason::TimeBudget
-    } else {
-        SummaryIncompleteReason::Cancelled
-    })
 }
 
 struct Selection {
@@ -872,21 +881,7 @@ pub(crate) fn complexity_report(
         _ => None,
     };
     if let Some(reason) = reason {
-        result.mark_read_incomplete(reason);
-        result.incomplete_reason = Some(reason);
-        result.functions.clear();
-        result.summary = ComplexitySummary::default();
-        result.skipped_files.clear();
-        result.ambiguous_paths.clear();
-        result.incomplete_details.clear();
-        result.page = ComplexityPage::default();
-        result.report = if reason == SummaryIncompleteReason::TimeBudget {
-            "Complexity scan timed out."
-        } else {
-            "Complexity scan cancelled."
-        }
-        .into();
-        result.truncated = false;
+        result.discard_for_stop(reason);
     }
     Ok(result)
 }

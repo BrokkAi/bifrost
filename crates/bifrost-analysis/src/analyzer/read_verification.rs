@@ -658,6 +658,11 @@ pub trait WorkspaceFactIndex: Send + Sync {
         false
     }
 
+    /// Whether a hiding omission also withdrew the selected inventory.
+    fn selected_domain_hiding_omission_hidden(&self) -> bool {
+        false
+    }
+
     fn rust_named_declaration_placement_digest(&self, _name: &str) -> Option<StableDigest> {
         None
     }

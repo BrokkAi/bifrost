@@ -450,6 +450,11 @@ pub(super) fn builtin_class(
         .then_some(entry))
 }
 
+pub(super) struct ClassAttributeCandidates {
+    pub(super) first: Vec<SemanticId>,
+    pub(super) declared: Option<Vec<SemanticId>>,
+}
+
 /// Source-backed value members of the possible callee classes for an open keyword.
 /// Query results live only for this reference projection.
 pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
@@ -460,8 +465,9 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
     classes: &[SemanticId],
     label: &str,
     cancellation: &CancellationToken,
-) -> Result<Option<Vec<SemanticId>>> {
-    let lookup = class_attribute_lookup(
+) -> Result<Option<ClassAttributeCandidates>> {
+    let mut declared = Some(Vec::new());
+    let lookup = lookup_with_orders(
         ready,
         operation,
         provider,
@@ -469,8 +475,21 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
         classes,
         label,
         cancellation,
+        &mut declared,
     )?;
-    Ok(lookup.complete.then_some(lookup.targets))
+    if !lookup.complete {
+        return Ok(None);
+    }
+    if cancellation.is_cancelled() {
+        declared = None;
+    } else if let Some(ids) = &mut declared {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    Ok(Some(ClassAttributeCandidates {
+        first: lookup.targets,
+        declared,
+    }))
 }
 
 #[derive(Default)]
@@ -488,6 +507,29 @@ pub(super) fn class_attribute_lookup<P: DemandRootProvider + ?Sized>(
     classes: &[SemanticId],
     label: &str,
     cancellation: &CancellationToken,
+) -> Result<ClassAttributeLookup> {
+    lookup_with_orders(
+        ready,
+        operation,
+        provider,
+        reference,
+        classes,
+        label,
+        cancellation,
+        &mut None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_with_orders<P: DemandRootProvider + ?Sized>(
+    ready: &ReadySelectedResolution<'_, '_>,
+    operation: &mut FactResolutionOperation<'_>,
+    provider: &mut P,
+    reference: SemanticId,
+    classes: &[SemanticId],
+    label: &str,
+    cancellation: &CancellationToken,
+    declared: &mut Option<Vec<SemanticId>>,
 ) -> Result<ClassAttributeLookup> {
     let Some(ordinal) = reference.ordinal() else {
         return Ok(ClassAttributeLookup::default());
@@ -545,6 +587,18 @@ pub(super) fn class_attribute_lookup<P: DemandRootProvider + ?Sized>(
                 targets: candidates,
                 complete,
             });
+        }
+        // Dataclass constructors can retain fields shadowed by subclass writes.
+        if let Some(collected) = declared {
+            let closed = match selected.order {
+                Some(order) => operation.closed_order_member_declarations(order, class, label)?,
+                None => None,
+            };
+            if let Some(ids) = closed {
+                collected.extend(ids);
+            } else {
+                *declared = None;
+            }
         }
     }
     candidates.sort_unstable();
@@ -740,24 +794,29 @@ pub(super) fn member_rows(
     let mut dictionary_completion = read.evidence().combine(&metaclass_descriptor);
     // Interception affects both hits and misses. Fallback hooks contribute
     // only after the shared lookup has exhausted the ordinary member route.
-    if half
-        .member_values
-        .iter()
-        .any(|value| matches!(value, ResolutionSlotValue::Runtime { .. }))
+    // A builtin super proxy searches class dictionaries after the cursor.
+    // Like instance fields below, instance interception cannot shadow that lookup.
+    if (half.super_cursor.is_none() || route.selection.order.is_none())
+        && half
+            .member_values
+            .iter()
+            .any(|value| matches!(value, ResolutionSlotValue::Runtime { .. }))
     {
         dictionary_completion = dictionary_completion.combine(&hooks);
         // Interception precedes dictionary lookup, including a hit before the
         // hook's owner in C3. Inspect the whole selected order before closing.
         if let Some(order) = route.selection.order {
             let mut owners = Vec::new();
-            route.provenance.visit_order(
+            if !route.provenance.visit_order(
                 order,
-                &mut || half.rules.cancellation.is_cancelled(),
+                &mut || !half.rules.session.scope_step() || half.rules.cancellation.is_cancelled(),
                 &mut |entry| {
                     owners.push(entry.owner);
                     Ok(())
                 },
-            )?;
+            )? {
+                return Ok(Read::Cancelled(dictionary_completion));
+            }
             owners.sort_unstable();
             owners.dedup();
             for owners in owners.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
@@ -890,14 +949,16 @@ pub(super) fn member_rows(
         && let Some(order) = route.selection.order
     {
         let mut written = Vec::new();
-        route.provenance.visit_order(
+        if !route.provenance.visit_order(
             order,
-            &mut || half.rules.cancellation.is_cancelled(),
+            &mut || !half.rules.session.scope_step() || half.rules.cancellation.is_cancelled(),
             &mut |entry| {
                 written.push(authored_name(half.rules.ready, entry.owner)?);
                 Ok(())
             },
-        )?;
+        )? {
+            return Ok(Read::Cancelled(dictionary_completion));
+        }
         half.rules.observations.borrow_mut().push(format!(
             "c3 written-order={written:?} complete={} builtin-authority-gap={} exclusion=false",
             route.provenance.order_status(order).is_closed(),
@@ -905,10 +966,10 @@ pub(super) fn member_rows(
         ));
     }
     let mut receivers = Vec::new();
-    if let Some(order) = route.selection.order {
-        route.provenance.visit_order(
+    if let Some(order) = route.selection.order
+        && !route.provenance.visit_order(
             order,
-            &mut || half.rules.cancellation.is_cancelled(),
+            &mut || !half.rules.session.scope_step() || half.rules.cancellation.is_cancelled(),
             &mut |entry| {
                 if entry.owner == owner {
                     let values = half
@@ -921,7 +982,9 @@ pub(super) fn member_rows(
                 }
                 Ok(())
             },
-        )?;
+        )?
+    {
+        return Ok(Read::Cancelled(dictionary_completion));
     }
     if receivers.is_empty() {
         receivers.extend(half.member_values.iter().copied());
@@ -1102,9 +1165,38 @@ pub(super) fn member_rows(
         {
             continue;
         }
-        let keyword_parameter = keyword_label
-            && property.kind()
-                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field;
+        let field = property.kind()
+            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field;
+        let keyword_parameter = keyword_label && field;
+        let survival = if field && !instance_field && !annotation_only && !keyword_parameter {
+            let selection = &half.rules.ready.inventory;
+            let mount = selection.mount_record_by_ordinal(ordinal)?;
+            let owned;
+            let bindings = if mount.blob_id() == half.blob {
+                half.rows
+            } else {
+                let Some(loaded) = half.rules.load_binding_rows(&mount)? else {
+                    return Ok(Read::Cancelled(dictionary_completion));
+                };
+                owned = loaded;
+                &owned
+            };
+            crate::analyzer::store::python_member_rows::dataclass_field_survival(
+                selection,
+                half.rules.summary,
+                &mount,
+                owner,
+                bindings,
+                half.rules.cancellation,
+                half.rules.mutations,
+                definition,
+            )?
+        } else {
+            crate::analyzer::store::python_member_rows::DataclassFieldSurvival {
+                class_may_remove: false,
+                instance_may_be_absent: false,
+            }
+        };
         if (instance_field || annotation_only) && !keyword_parameter && half.super_cursor.is_some()
         {
             continue;
@@ -1142,6 +1234,15 @@ pub(super) fn member_rows(
             {
                 continue;
             }
+            // A class read, including `super()` in a class method, finds the
+            // class entry. An instance read, including an instance-bound
+            // `super()`, also needs the instance value when that entry is a
+            // slot descriptor, or when the entry is gone.
+            let entry_uncertain = if matches!(receiver, ResolutionSlotValue::TypeObject(..)) {
+                survival.class_may_remove
+            } else {
+                survival.instance_may_be_absent
+            };
             selected.push(PythonDeclaredMemberRow {
                 property: property.clone(),
                 keyword_parameter,
@@ -1154,7 +1255,13 @@ pub(super) fn member_rows(
                 parameter,
                 role_inputs: metadata.clone(),
                 operations: std::rc::Rc::clone(&effects),
-                completion: row_completion.clone(),
+                completion: if entry_uncertain {
+                    row_completion.combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(definition),
+                    ]))
+                } else {
+                    row_completion.clone()
+                },
             });
         }
     }
@@ -1953,7 +2060,9 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 let owner = row.property.owner_definition();
                 let visited = context.provenance.visit_order(
                     order,
-                    &mut || self.rules.cancellation.is_cancelled(),
+                    &mut || {
+                        !self.rules.session.scope_step() || self.rules.cancellation.is_cancelled()
+                    },
                     &mut |entry| {
                         if entry.root == root && path.last().copied() != Some(owner) {
                             path.push(entry.owner);
@@ -1961,7 +2070,10 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                         Ok(())
                     },
                 )?;
-                (visited && path.first() == Some(&root) && path.last() == Some(&owner)).then(|| {
+                if !visited {
+                    return Ok(AccessRowPoll::Ready(Read::Cancelled(completion)));
+                }
+                (path.first() == Some(&root) && path.last() == Some(&owner)).then(|| {
                     let route =
                         crate::analyzer::resolution::fact_resolution::FactMemberOwner::proven_route(
                             target.target.token,

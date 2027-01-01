@@ -284,6 +284,7 @@ pub enum ExplainError {
         total: usize,
     },
     ResolutionNotPrepared {
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
         missing_count: usize,
     },
     ResolutionCancelled,
@@ -411,8 +412,8 @@ impl fmt::Display for ExplainError {
             Self::ResolutionStillPreparing { .. } => {
                 formatter.write_str("resolution is still being prepared")
             }
-            Self::ResolutionNotPrepared { .. } => {
-                formatter.write_str("resolution is not prepared for this snapshot")
+            Self::ResolutionNotPrepared { cause, .. } => {
+                formatter.write_str(&cause.snapshot_message())
             }
             Self::ResolutionCancelled => {
                 formatter.write_str("resolution preparation was cancelled")

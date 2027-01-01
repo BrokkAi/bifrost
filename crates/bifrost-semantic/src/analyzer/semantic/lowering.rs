@@ -2532,6 +2532,22 @@ pub fn extend_scope_frames<T: Clone>(
     child_frames.into_boxed_slice()
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct CallableGapSource<'a> {
+    pub resolution: &'a CallableTargetResolution,
+    pub budget: Option<SemanticBudgetExceeded>,
+}
+
+impl<'a> From<&'a CallableTargetResolution> for CallableGapSource<'a> {
+    fn from(resolution: &'a CallableTargetResolution) -> Self {
+        Self {
+            resolution,
+            budget: None,
+        }
+    }
+}
+
 /// Source-anchor-aware emission state shared by every language adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchClass {
@@ -3552,6 +3568,33 @@ impl<'a> ProcedureLoweringSession<'a> {
     ) -> Result<ValueId, ProcedureLoweringError> {
         let metadata = self.add_value_mapping(builder, node)?;
         self.add_value_with_metadata(builder, metadata, kind)
+    }
+
+    /// Read the receiver for a field or element addressed through the formal.
+    /// Call projection recognizes the read end of a Receiver flow as a port.
+    /// A synthetic mapping keeps it distinct from the accessed value at this token.
+    #[doc(hidden)]
+    pub fn add_receiver_read(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        node: Node<'_>,
+        receiver: ValueId,
+    ) -> Result<ValueId, ProcedureLoweringError> {
+        let anchor = source_anchor(node, 0).map_err(ProcedureLoweringError::Invalid)?;
+        let metadata = self.add_mapping(builder, anchor, SourceMappingKind::Synthetic)?;
+        let base = self.add_value_with_metadata(builder, metadata, SemanticValueKind::Temporary)?;
+        self.append_effect_with_metadata(
+            builder,
+            point,
+            metadata,
+            SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::Receiver,
+                source: receiver,
+                target: base,
+            },
+        )?;
+        Ok(base)
     }
 
     /// Map one syntax node and add the program point that carries its effects.
@@ -4590,17 +4633,56 @@ impl<'a> ProcedureLoweringSession<'a> {
         )
     }
 
+    #[doc(hidden)]
+    pub fn add_callable_reference_gap<'r>(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        callee: ValueId,
+        source: impl Into<CallableGapSource<'r>>,
+        detail: impl Into<Box<str>>,
+    ) -> Result<Option<SemanticGapKind>, ProcedureLoweringError> {
+        let CallableGapSource { resolution, budget } = source.into();
+        if matches!(resolution, CallableTargetResolution::ExceededBudget(_)) != budget.is_some() {
+            return Err(ProcedureLoweringError::Invalid(
+                "callable resolution requires budget details exactly for ExceededBudget".into(),
+            ));
+        }
+        let kind = match resolution {
+            CallableTargetResolution::Proven(_) => return Ok(None),
+            CallableTargetResolution::Ambiguous(_) => SemanticGapKind::Ambiguous,
+            CallableTargetResolution::Unknown => SemanticGapKind::Unknown,
+            CallableTargetResolution::Unsupported => SemanticGapKind::Unsupported,
+            CallableTargetResolution::Unproven(_) => SemanticGapKind::Unproven,
+            CallableTargetResolution::ExceededBudget(_) => SemanticGapKind::ExceededBudget,
+        };
+        let subject = SemanticGapSubject::Value(callee);
+        self.add_gap_with_exact_impacts_and_discharge(
+            builder,
+            point,
+            subject,
+            SemanticCapability::CallableReferences,
+            SemanticGapImpacts::for_gap(SemanticCapability::CallableReferences, subject),
+            kind,
+            budget,
+            SemanticGapDischarge::None,
+            CallTargetDispatch::Unspecified,
+            detail,
+        )?;
+        Ok(Some(kind))
+    }
+
     /// Publish the paired value/call-site gaps for one unresolved callable
     /// target while preserving adapter-owned diagnostics.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
-    pub fn add_callable_resolution_gaps(
+    pub fn add_callable_resolution_gaps<'r>(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         point: ProgramPointId,
         callee: ValueId,
         call_site: CallSiteId,
-        resolution: &CallableTargetResolution,
+        resolution: impl Into<CallableGapSource<'r>>,
         callable_detail: impl Into<Box<str>>,
         call_detail: impl Into<Box<str>>,
     ) -> Result<(), ProcedureLoweringError> {
@@ -4619,33 +4701,23 @@ impl<'a> ProcedureLoweringSession<'a> {
     /// Publish a target obligation with source-proven invocation semantics.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
-    pub fn add_callable_resolution_gaps_with_dispatch(
+    pub fn add_callable_resolution_gaps_with_dispatch<'r>(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         point: ProgramPointId,
         callee: ValueId,
         call_site: CallSiteId,
-        resolution: &CallableTargetResolution,
+        resolution: impl Into<CallableGapSource<'r>>,
         dispatch: CallTargetDispatch,
         callable_detail: impl Into<Box<str>>,
         call_detail: impl Into<Box<str>>,
     ) -> Result<(), ProcedureLoweringError> {
-        let kind = match resolution {
-            CallableTargetResolution::Proven(_) => return Ok(()),
-            CallableTargetResolution::Ambiguous(_) => SemanticGapKind::Ambiguous,
-            CallableTargetResolution::Unknown => SemanticGapKind::Unknown,
-            CallableTargetResolution::Unsupported => SemanticGapKind::Unsupported,
-            CallableTargetResolution::Unproven(_) => SemanticGapKind::Unproven,
-            CallableTargetResolution::ExceededBudget(_) => SemanticGapKind::ExceededBudget,
+        let source = resolution.into();
+        let Some(kind) =
+            self.add_callable_reference_gap(builder, point, callee, source, callable_detail)?
+        else {
+            return Ok(());
         };
-        self.add_gap(
-            builder,
-            point,
-            SemanticGapSubject::Value(callee),
-            SemanticCapability::CallableReferences,
-            kind,
-            callable_detail,
-        )?;
         let subject = SemanticGapSubject::CallSite(call_site);
         self.add_gap_with_exact_impacts_and_discharge(
             builder,
@@ -4654,7 +4726,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             SemanticCapability::Calls,
             SemanticGapImpacts::for_gap(SemanticCapability::Calls, subject),
             kind,
-            None,
+            source.budget,
             SemanticGapDischarge::None,
             dispatch,
             call_detail,
@@ -4663,13 +4735,13 @@ impl<'a> ProcedureLoweringSession<'a> {
     }
 
     #[doc(hidden)]
-    pub fn add_dispatch_resolution_gaps(
+    pub fn add_dispatch_resolution_gaps<'r>(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         point: ProgramPointId,
         callee: ValueId,
         call_site: CallSiteId,
-        resolution: &CallableTargetResolution,
+        resolution: impl Into<CallableGapSource<'r>>,
     ) -> Result<(), ProcedureLoweringError> {
         self.add_callable_resolution_gaps(
             builder,
@@ -5600,7 +5672,15 @@ mod compatible_gap_merge_tests {
         parts: ProcedureSemanticsParts,
         capability: SemanticCapability,
     ) -> SemanticIrError {
-        let key = SemanticArtifactKey::new(
+        let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities()
+            .partial(capability)
+            .build();
+        SemanticArtifact::try_new(artifact_key(), capabilities, vec![parts])
+            .expect_err("non-merge-safe gaps must remain duplicates")
+    }
+
+    fn artifact_key() -> SemanticArtifactKey {
+        SemanticArtifactKey::new(
             WorkspaceMountId::hash_bytes(b"compatible-gap-merge-test"),
             WorkspaceRelativePath::new("fixture.py").expect("path"),
             SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Python),
@@ -5612,12 +5692,133 @@ mod compatible_gap_merge_tests {
             SemanticIrVersion::from_digest(StableDigest::sha256(b"fixture-schema")),
             ConfigurationFingerprint::hash_bytes(b"fixture"),
             DependencyFingerprint::hash_bytes(b"fixture"),
-        );
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23373: callable budget gaps lost the refusal required by artifact validation"
+    )]
+    fn callable_budget_gaps_validate() {
+        use crate::analyzer::semantic::{
+            SemanticBudgetDimension,
+            ir::{CallableReferenceKind, CallableValue},
+        };
+        let cancellation = CancellationToken::default();
+        let mut start = start(&SemanticBudget::default(), &cancellation);
+        let session = &mut start.session;
+        let builder = &mut start.builder;
+        let selector = start.entry;
+        let metadata = session.metadata(selector).unwrap();
+        let callee = session
+            .add_value(builder, selector, SemanticValueKind::Callable)
+            .unwrap();
+        let resolution = CallableTargetResolution::ExceededBudget(Box::default());
+        session
+            .append_effect(
+                builder,
+                selector,
+                SemanticEffect::CallableReference {
+                    result: callee,
+                    callable: CallableValue {
+                        kind: CallableReferenceKind::Function,
+                        targets: resolution.clone(),
+                        target_evidence: metadata.evidence,
+                        bound_receiver: None,
+                        environment: None,
+                    },
+                },
+            )
+            .unwrap();
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::CallSites, 1, 2);
+        let source = CallableGapSource {
+            resolution: &resolution,
+            budget: Some(exceeded),
+        };
+        assert!(matches!(
+            session.add_callable_reference_gap(
+                builder,
+                selector,
+                callee,
+                &resolution,
+                "missing budget"
+            ),
+            Err(ProcedureLoweringError::Invalid(_))
+        ));
+        assert!(matches!(
+            session.add_callable_reference_gap(
+                builder,
+                selector,
+                callee,
+                CallableGapSource {
+                    resolution: &CallableTargetResolution::Unknown,
+                    ..source
+                },
+                "extraneous budget"
+            ),
+            Err(ProcedureLoweringError::Invalid(_))
+        ));
+        session
+            .add_callable_reference_gap(builder, selector, callee, source, "selector budget")
+            .unwrap();
+        let invoke = session.add_point(builder, metadata, Vec::new()).unwrap();
+        session
+            .add_edge(builder, selector, invoke, ControlEdgeKind::Normal)
+            .unwrap();
+        let site = session
+            .add_call_site(
+                builder,
+                CallSiteScaffold {
+                    point: invoke,
+                    callee,
+                    receiver: None,
+                    member_selection: None,
+                    arguments: Box::default(),
+                    normal_results: Box::default(),
+                    result: None,
+                    thrown: None,
+                    declared_targets: resolution.clone(),
+                    normal_continuation: start.normal_exit,
+                    exceptional_continuation: start.exceptional_exit,
+                },
+            )
+            .unwrap();
+        session
+            .add_edge(builder, invoke, start.normal_exit, ControlEdgeKind::Normal)
+            .unwrap();
+        session
+            .add_edge(
+                builder,
+                invoke,
+                start.exceptional_exit,
+                ControlEdgeKind::Exceptional,
+            )
+            .unwrap();
+        session
+            .add_dispatch_resolution_gaps(builder, invoke, callee, site, source)
+            .unwrap();
+        let parts = finish(start, &cancellation);
+        assert_eq!(parts.gaps.len(), 3);
+        for (point, subject) in [
+            (selector, SemanticGapSubject::Value(callee)),
+            (invoke, SemanticGapSubject::Value(callee)),
+            (invoke, SemanticGapSubject::CallSite(site)),
+        ] {
+            assert!(
+                parts.gaps.iter().any(|gap| gap.point == point
+                    && gap.subject == subject
+                    && gap.kind == SemanticGapKind::ExceededBudget
+                    && gap.budget == Some(exceeded)),
+                "{:?}",
+                parts.gaps
+            );
+        }
         let capabilities = crate::analyzer::semantic::tree_sitter_adapter_capabilities()
-            .partial(capability)
+            .partial(SemanticCapability::CallableReferences)
+            .partial(SemanticCapability::Calls)
             .build();
-        SemanticArtifact::try_new(key, capabilities, vec![parts])
-            .expect_err("non-merge-safe gaps must remain duplicates")
+        SemanticArtifact::try_new(artifact_key(), capabilities, vec![parts])
+            .expect("valid callable budget gaps");
     }
 
     #[test]

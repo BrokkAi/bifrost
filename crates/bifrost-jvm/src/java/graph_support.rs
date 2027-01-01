@@ -150,6 +150,146 @@ pub fn unique_class_from_candidates<'a>(
     UniqueClassInFile::Unique(first.clone())
 }
 
+use super::graph::return_type::LexicalTypeResolution;
+use brokk_bifrost_core::analyzer::java_facts::JavaLocalTypeFact;
+use brokk_bifrost_core::retention_budget::BudgetedValue;
+
+#[derive(Clone)]
+struct JavaLocalSite {
+    identity: JavaLocalTypeFact,
+    start: usize,
+    scope: std::ops::Range<usize>,
+}
+
+/// A request-local projection of the file's canonical local declarations.
+/// Keep source-fact order and duplicate bridge rows for header lookup.
+#[derive(Default)]
+pub struct JavaLocalClassIndex {
+    sites: HashMap<CodeUnit, Vec<JavaLocalSite>>,
+    missing: Vec<JavaLocalSite>,
+}
+
+// The analyzer reads the canonical input on every hit. Building this projection
+// from that input makes no additional reads that need replay.
+impl brokk_bifrost_core::domain_memo::ReplayEntry for JavaLocalClassIndex {}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for JavaLocalClassIndex {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::hash::{map_of_vec_slot_bytes, vec_slot_bytes};
+        self.sites.keys().map(CodeUnit::allocated_bytes).fold(
+            map_of_vec_slot_bytes(&self.sites).saturating_add(vec_slot_bytes(&self.missing)),
+            usize::saturating_add,
+        )
+    }
+}
+
+impl JavaLocalClassIndex {
+    /// Both producers validate links against these source rows. Java declaration
+    /// extraction asserts them in declarations.rs and the store rejects invalid
+    /// links at decode in source_facts/java.rs. Only visit local rows here.
+    pub fn build(mounted: &super::source_facts::JavaFileSourceFacts) -> Self {
+        let mut index = Self::default();
+        for &identity in &mounted.facts.local_types {
+            debug_assert!(identity.declaration.index() < mounted.source.declaration_count());
+            debug_assert!(identity.lexical_scope.index() < mounted.source.occurrence_count());
+            let row = mounted.source.declaration(identity.declaration);
+            let decl = mounted.source.occurrence(row.occurrence).range;
+            let block = mounted.source.occurrence(identity.lexical_scope).range;
+            debug_assert!(block.contains(&decl));
+            let site = JavaLocalSite {
+                identity,
+                start: decl.start_byte,
+                scope: block.start_byte..block.end_byte,
+            };
+            let Some(units) = mounted.declaration_units.get(&identity.declaration) else {
+                // No name is persisted. A visible unbridged local can shadow any name.
+                index.missing.push(site);
+                continue;
+            };
+            for unit in units {
+                index
+                    .sites
+                    .entry(unit.clone())
+                    .or_default()
+                    .push(site.clone());
+            }
+        }
+        index
+    }
+
+    /// A tie matters only if no narrower visible scope supersedes it.
+    fn unique_narrowest<T>(sites: impl Iterator<Item = (usize, T)>) -> Result<Option<T>, ()> {
+        let mut nearest = None;
+        let mut tied = false;
+        for (width, value) in sites {
+            match nearest {
+                Some((best, _)) if best < width => {}
+                Some((best, _)) if best == width => tied = true,
+                _ => {
+                    nearest = Some((width, value));
+                    tied = false;
+                }
+            }
+        }
+        if tied {
+            Err(())
+        } else {
+            Ok(nearest.map(|(_, value)| value))
+        }
+    }
+
+    fn nearest_header_candidate(
+        &self,
+        candidates: &[CodeUnit],
+        site_start_byte: usize,
+    ) -> LexicalTypeResolution {
+        use LexicalTypeResolution::*;
+        let visible = |site: &JavaLocalSite| {
+            site.start <= site_start_byte && site.scope.contains(&site_start_byte)
+        };
+        if self.missing.iter().any(visible) {
+            return Blocked;
+        }
+        // Each child consumes the next bridge for its own unit even when that
+        // site is invisible. Distinct units cannot consume each other's rows.
+        let mut consumed = HashMap::default();
+        let mut matches = Vec::new();
+        for unit in candidates {
+            let next = consumed.entry(unit).or_insert(0);
+            let Some(site) = self.sites.get(unit).and_then(|sites| sites.get(*next)) else {
+                return Blocked;
+            };
+            *next += 1;
+            if visible(site) {
+                matches.push((site.scope.len(), unit));
+            }
+        }
+        match Self::unique_narrowest(matches.into_iter()) {
+            Err(()) => Blocked,
+            Ok(None) => NotFound,
+            Ok(Some(unit)) => Resolved(unit.clone()),
+        }
+    }
+
+    pub fn candidate_visible(&self, candidate: &CodeUnit, site_start_byte: usize) -> bool {
+        let visible = |site: &JavaLocalSite| {
+            site.start < site_start_byte && site.scope.contains(&site_start_byte)
+        };
+        if self.missing.iter().any(visible) {
+            return false;
+        }
+        let Some(sites) = self.sites.get(candidate) else {
+            return false;
+        };
+        let mut seen = HashSet::default();
+        let distinct = sites.iter().filter_map(|site| {
+            let id = site.identity;
+            (visible(site) && seen.insert((id.declaration, id.lexical_scope)))
+                .then(|| (site.scope.len(), ()))
+        });
+        matches!(Self::unique_narrowest(distinct), Ok(Some(())))
+    }
+}
+
 pub trait JavaSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProvider {
     /// Whether the current read frame has stopped on an unprepared provider.
     fn provider_not_prepared(&self) -> bool {
@@ -177,6 +317,12 @@ pub trait JavaSource: CodeUnitIndex + ImportAnalysisProvider + TypeHierarchyProv
         token: QueryToken<'_>,
         file: &ProjectFile,
     ) -> Option<Arc<crate::java::source_facts::JavaFileSourceFacts>>;
+
+    fn java_local_class_index(
+        &self,
+        token: QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<BudgetedValue<JavaLocalClassIndex>>;
 
     /// The analyzed live file set (`TreeSitterAnalyzer::all_files`).
     fn all_files(&self) -> Vec<ProjectFile>;
@@ -424,7 +570,10 @@ pub fn java_type_parameter_bounds<'tree>(parameter: Node<'tree>) -> Vec<Node<'tr
         return Vec::new();
     };
     let mut bounds = bound.walk();
-    bound.named_children(&mut bounds).collect()
+    bound
+        .named_children(&mut bounds)
+        .filter(|child| !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind()))
+        .collect()
 }
 
 /// Receiver and terminal token of a Java method or constructor reference.
@@ -460,7 +609,12 @@ pub fn java_type_argument_nodes<'tree>(type_node: Node<'tree>) -> Vec<Node<'tree
                     return Vec::new();
                 };
                 let mut cursor = arguments.walk();
-                return arguments.named_children(&mut cursor).collect();
+                return arguments
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        !brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(child.kind())
+                    })
+                    .collect();
             }
             "array_type" => match current.child_by_field_name("element") {
                 Some(element) => current = element,
@@ -529,19 +683,127 @@ pub fn resolve_java_lexical_type_name(
 
     let mut enclosing = source.parent_of(owner).filter(|unit| !unit.is_module());
     while let Some(current) = enclosing {
-        let fqn = format!("{}.{}", current.fq_name(), normalized);
-        let candidates = source
-            .forward_definition_fqn(&fqn)
-            .into_iter()
-            .filter(|unit| unit.is_class() && unit.fq_name() == fqn)
-            .collect();
-        if let Some(unit) = unique_candidate(java_same_file_candidates(candidates, owner.source()))
-        {
+        if let Some(unit) = java_member_type(source, owner, &current, normalized) {
             return Some(unit);
         }
         enclosing = source.parent_of(&current).filter(|unit| !unit.is_module());
     }
     None
+}
+
+fn java_member_type(
+    source: &dyn JavaSource,
+    owner: &CodeUnit,
+    current: &CodeUnit,
+    normalized: &str,
+) -> Option<CodeUnit> {
+    let fqn = format!("{}.{}", current.fq_name(), normalized);
+    let candidates = source
+        .forward_definition_fqn(&fqn)
+        .into_iter()
+        .filter(|unit| unit.is_class() && unit.fq_name() == fqn)
+        .collect();
+    unique_candidate(java_same_file_candidates(candidates, owner.source()))
+}
+
+/// Resolve a simple supertype at the declaration header, interleaving member
+/// scopes with locals from innermost out (JLS 6.4.1). Local L is visible at
+/// D when L.start <= D.start and scope(L) contains D.start (JLS 6.3 includes
+/// D in its own scope). The nearest scope wins. A tie, missing facts or
+/// declaration bridge, or self edge blocks fallback. Qualified anonymous
+/// creations select through their primary, never through method locals.
+///
+/// Inherited member types are not searched (#22282). A local reached only
+/// after crossing an enclosing class, named or anonymous, that writes a
+/// supertype is therefore Blocked: that supertype may declare a member type
+/// of the same name, which would hide the local. Initializer-block locals
+/// still have member-shaped names without a visibility check (#23672).
+pub fn resolve_java_header_type_name(
+    source: &dyn JavaSource,
+    token: QueryToken<'_>,
+    owner: &CodeUnit,
+    raw: &str,
+) -> super::graph::return_type::LexicalTypeResolution {
+    use super::graph::return_type::LexicalTypeResolution::*;
+    let name = raw.trim();
+    if name.is_empty() || name.contains('.') {
+        return NotFound;
+    }
+    let file = owner.source();
+    let mut crossed_supertypes = false;
+    let mut enclosing = source.parent_of(owner);
+    while let Some(scope) = enclosing.filter(|unit| !unit.is_module()) {
+        enclosing = source.parent_of(&scope);
+        if scope.is_class() {
+            if let Some(unit) = java_member_type(source, owner, &scope, name) {
+                return Resolved(unit);
+            }
+            crossed_supertypes |= !source.raw_supertypes_of(&scope).is_empty();
+            continue;
+        }
+        let candidates: Vec<_> = source
+            .direct_children_in_file(&scope)
+            .into_iter()
+            .filter(|u| u.is_class() && u.identifier() == name && u.source() == file)
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let Some(range) = source.ranges_of(owner).first().copied() else {
+            return Blocked;
+        };
+        if owner.is_synthetic() {
+            // The type field alone loses the primary in host.new Base() {}.
+            let Some(tree) = source.prepared_syntax(token, file) else {
+                return Blocked;
+            };
+            let Some(body) = tree
+                .tree()
+                .root_node()
+                .descendant_for_byte_range(range.start_byte, range.end_byte)
+            else {
+                return Blocked;
+            };
+            let Some(creation) = body
+                .parent()
+                .filter(|n| n.kind() == "object_creation_expression")
+            else {
+                continue;
+            };
+            let Some(ty) = creation.child_by_field_name("type") else {
+                return Blocked;
+            };
+            if java_object_creation_enclosing_expression(creation, ty).is_some() {
+                continue;
+            }
+        }
+        let Some(index) = source.java_local_class_index(token, file) else {
+            return Blocked;
+        };
+        match index.nearest_header_candidate(&candidates, range.start_byte) {
+            NotFound => continue,
+            Resolved(unit) if &unit == owner || crossed_supertypes => return Blocked,
+            resolution => return resolution,
+        }
+    }
+    NotFound
+}
+
+/// A written supertype: the header resolution when it is `Resolved`, `None`
+/// without the import tier when it is `Blocked`, and the import tier when no
+/// lexical scope declares the name.
+pub fn resolve_java_supertype(
+    source: &dyn JavaSource,
+    token: QueryToken<'_>,
+    owner: &CodeUnit,
+    raw: &str,
+) -> Option<CodeUnit> {
+    use super::graph::return_type::LexicalTypeResolution::*;
+    match resolve_java_header_type_name(source, token, owner, raw) {
+        Resolved(unit) => Some(unit),
+        Blocked | Stopped => None,
+        NotFound => source.resolve_imported_type_name(token, owner.source(), raw),
+    }
 }
 
 /// Narrow a candidate set to the declarations physically written in `file`,
@@ -617,44 +879,7 @@ pub fn resolve_java_usage_type_components_in(
     }
 }
 
-/// What the deciding type tier made of one written type name.
-///
-/// The frontier answers exhaustively over the workspace, so a tier either
-/// binds one declaration, binds several that no rule orders, or binds none.
-/// A caller that must not lose a reference (usage scans) reads `Ambiguous`
-/// as "any of these"; one that needs a single type reads it as unresolved.
-pub enum JavaUsageTypeResolution {
-    Unique(CodeUnit),
-    /// Distinct competing bindings of the deciding tier, one per viable
-    /// declaration; physical copies of one fq name are one binding.
-    Ambiguous(Vec<CodeUnit>),
-    Missing,
-}
-
-impl JavaUsageTypeResolution {
-    /// One tier's candidates: all one fq name is one binding, distinct names
-    /// are ambiguous, and none is missing.
-    fn from_candidates(candidates: Vec<CodeUnit>) -> Self {
-        let Some(first) = candidates.first() else {
-            return Self::Missing;
-        };
-        if candidates
-            .iter()
-            .all(|candidate| candidate.fq() == first.fq())
-        {
-            Self::Unique(first.clone())
-        } else {
-            Self::Ambiguous(candidates)
-        }
-    }
-
-    pub fn into_unique(self) -> Option<CodeUnit> {
-        match self {
-            Self::Unique(unit) => Some(unit),
-            Self::Ambiguous(_) | Self::Missing => None,
-        }
-    }
-}
+pub use crate::graph_hits::UsageTypeResolution as JavaUsageTypeResolution;
 
 /// Resolve a class by the fully qualified name an import spells. An import
 /// name is canonical: it is read from the root of the declaration index, never
@@ -819,7 +1044,7 @@ fn java_usage_type_candidates_at(
 
 /// Every workspace class whose terminal name is `terminal`: the identifier
 /// question [`java_usage_type_candidates_at`] narrows to one route.
-fn java_class_identifier_candidates(
+pub(super) fn java_class_identifier_candidates(
     definitions: &dyn RelationalDefinitionFrontier,
     terminal: &str,
 ) -> Vec<CodeUnit> {
@@ -1876,4 +2101,110 @@ pub fn java_object_creation_enclosing_expression<'tree>(
         "Java object creation has at most one leading primary expression"
     );
     enclosing
+}
+
+#[test]
+fn local_class_index_preserves_header_and_use_site_rules() {
+    use super::source_facts::JavaFileSourceFacts;
+    use LexicalTypeResolution::*;
+    use brokk_bifrost_core::analyzer::Range;
+    use brokk_bifrost_core::analyzer::model::CodeUnitType;
+    use brokk_bifrost_core::analyzer::source_facts::{
+        SourceDeclaration, SourceDeclarationId, SourceFactRows, SourceOccurrence,
+        SourceOccurrenceId, SourceOccurrenceProvenance,
+    };
+
+    let mut fq = FqName::new();
+    fq.push(segment_interner().intern("Local", SegmentKind::Type));
+    let unit = CodeUnit::from_fq(
+        ProjectFile::new(std::env::temp_dir(), "Host.java"),
+        CodeUnitType::Class,
+        fq,
+        0,
+        None,
+        false,
+    );
+    let occurrence = |start_byte, end_byte| SourceOccurrence {
+        range: Range {
+            start_byte,
+            end_byte,
+            start_line: 1,
+            end_line: 1,
+        },
+        provenance: SourceOccurrenceProvenance::PrimaryNode,
+    };
+    let id = SourceDeclarationId::new;
+    let occ = SourceOccurrenceId::new;
+    let local = |declaration, scope| JavaLocalTypeFact {
+        declaration: id(declaration),
+        lexical_scope: occ(scope),
+    };
+    let mut mounted = JavaFileSourceFacts {
+        source: SourceFactRows::new(
+            vec![
+                occurrence(0, 100),
+                occurrence(20, 60),
+                occurrence(10, 15),
+                occurrence(25, 30),
+                occurrence(35, 40),
+            ],
+            (2..=4)
+                .map(|i| SourceDeclaration {
+                    occurrence: occ(i),
+                    name: None,
+                })
+                .collect(),
+        ),
+        facts: Default::default(),
+        declaration_units: HashMap::default(),
+        retention_charge: Default::default(),
+    };
+    mounted.facts.local_types = vec![local(1, 1), local(0, 0)];
+    for i in 0..2 {
+        mounted.declaration_units.insert(id(i), vec![unit.clone()]);
+    }
+    let one = std::slice::from_ref(&unit);
+    let two = [unit.clone(), unit.clone()];
+    let index = JavaLocalClassIndex::build(&mounted);
+    // The first child consumes the currently invisible inner declaration.
+    assert!(matches!(index.nearest_header_candidate(one, 10), NotFound));
+    assert!(matches!(index.nearest_header_candidate(&two, 10), Resolved(u) if u == unit));
+    assert!(!index.candidate_visible(&unit, 10));
+    assert!(index.candidate_visible(&unit, 11));
+    assert!(matches!(
+        index.nearest_header_candidate(&two, 25),
+        Resolved(_)
+    ));
+    assert!(index.candidate_visible(&unit, 26));
+    assert!(matches!(index.nearest_header_candidate(one, 60), NotFound));
+    assert!(!index.candidate_visible(&unit, 100));
+
+    mounted.facts.local_types.push(local(2, 1));
+    let missing = JavaLocalClassIndex::build(&mounted);
+    assert!(matches!(
+        missing.nearest_header_candidate(&two, 35),
+        Blocked
+    ));
+    assert!(missing.candidate_visible(&unit, 35));
+    assert!(!missing.candidate_visible(&unit, 36));
+    assert!(missing.candidate_visible(&unit, 60));
+
+    mounted.declaration_units.insert(id(2), vec![unit.clone()]);
+    let tied = JavaLocalClassIndex::build(&mounted);
+    let three = [unit.clone(), unit.clone(), unit.clone()];
+    assert!(matches!(tied.nearest_header_candidate(&three, 36), Blocked));
+    assert!(!tied.candidate_visible(&unit, 36));
+
+    mounted.facts.local_types = vec![local(0, 0)];
+    mounted.declaration_units.insert(id(0), two.to_vec());
+    let duplicate = JavaLocalClassIndex::build(&mounted);
+    assert!(matches!(
+        duplicate.nearest_header_candidate(&two, 11),
+        Blocked
+    ));
+    assert!(matches!(
+        duplicate.nearest_header_candidate(&three, 9),
+        Blocked
+    ));
+    assert!(duplicate.candidate_visible(&unit, 11));
 }

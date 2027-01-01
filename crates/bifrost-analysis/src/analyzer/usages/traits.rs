@@ -96,10 +96,9 @@ pub trait GraphUsageAnalyzer: Send + Sync {
     /// PythonNativeUsageStrategy is the only current opt-in: its selected reverse
     /// operation owns all nominations independently of generic candidates. Java
     /// and Kotlin production strategies still consume generic discovery; explicit
-    /// native JVM test queries already bypass it. Go uses canonical per-file
-    /// hierarchy facts and Rust uses trait-directed hierarchy reads, neither the
-    /// all-declaration hydration prepass removed for Python. They retain their
-    /// existing preparation/scoping contracts rather than opt in implicitly.
+    /// native JVM test queries already bypass it. Go and Rust retain generic discovery
+    /// and augment it in prepare_usage_query. Go nominates inverse edge files
+    /// using the requested test inclusion before admission.
     fn prepare_target_usage_query(
         &self,
         _analyzer: &dyn IAnalyzer,
@@ -116,6 +115,7 @@ pub trait GraphUsageAnalyzer: Send + Sync {
         _analyzer: &dyn IAnalyzer,
         _overloads: &[CodeUnit],
         _candidate_files: &HashSet<ProjectFile>,
+        _include_tests: bool,
         _cancellation: &CancellationToken,
     ) -> Option<Box<dyn PreparedUsageQuery>> {
         None

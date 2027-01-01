@@ -281,6 +281,15 @@ impl GoSourceStorage for AnalyzerStore {
                     });
                 }
             );
+            read_rows!("SELECT ordinal, local_name, target, target_name FROM source_go_linknames WHERE blob_id = ?1 ORDER BY ordinal", row, {
+                let directive = GoLinkname { local_name: row.get(1)?, target: row.get(2)? };
+                if row.get::<_, usize>(0)? != facts.linknames.len()
+                    || row.get::<_, Option<String>>(3)?.as_deref() != directive.target_name()
+                {
+                    return Err(StoreError::corrupt("invalid Go linkname directive"));
+                }
+                facts.linknames.push(directive);
+            });
             if !facts.valid_links(&source)
                 || super::go_publication::cost(&facts) != (expected_rows, expected_bytes)
             {

@@ -2020,21 +2020,43 @@ impl RowOverlay {
         ids: impl FnOnce(&LookupOpen) -> Vec<String>,
         realm: Option<&str>,
     ) -> LookupRows {
-        if let Some(rows) = self.indexed_symbols(&lookup, realm) {
-            return rows;
+        self.filtered_symbols_for_lookup(lookup, ids, realm, |_| true)
+    }
+
+    fn filtered_symbols_for_lookup(
+        &self,
+        lookup: CompositionLookup,
+        ids: impl FnOnce(&LookupOpen) -> Vec<String>,
+        realm: Option<&str>,
+        keep: impl Fn(&SemanticModelSymbol) -> bool,
+    ) -> LookupRows {
+        if let Some((mut rows, open)) = self.indexed_symbols(&lookup, realm) {
+            rows.retain(|symbol| keep(symbol));
+            return (rows, open);
         }
         let open = LookupOpen::default();
-        if let Some(keys) = self.discovered(&lookup, realm) {
-            let rows = self.project_groups(keys.iter().cloned(), Vec::new(), &open, |_| true);
-            return (rows, open.get());
-        }
-        let (keys, orphans) = self.discover_ids(&ids(&open), &open, realm);
-        // A lookup that saw an open part is incomplete and is not retained.
-        if orphans.is_empty() && open.get().is_none() {
-            self.retain_discovery(lookup, keys.iter().cloned().collect(), realm);
-        }
-        let rows = self.project_groups(keys, orphans, &open, |_| true);
+        let (keys, orphans) = self.lookup_groups_and_orphans(lookup, ids, realm, &open);
+        let rows = self.project_groups(keys, orphans, &open, keep);
         (rows, open.get())
+    }
+
+    fn lookup_groups_and_orphans(
+        &self,
+        lookup: CompositionLookup,
+        ids: impl FnOnce(&LookupOpen) -> Vec<String>,
+        realm: Option<&str>,
+        open: &LookupOpen,
+    ) -> (Vec<CompositionGroupKey>, Vec<Arc<SemanticModelSymbol>>) {
+        if let Some(keys) = self.discovered(&lookup, realm) {
+            return (keys.to_vec(), Vec::new());
+        }
+        let (keys, orphans) = self.discover_ids(&ids(open), open, realm);
+        let keys = keys.into_iter().collect::<Vec<_>>();
+        // Only complete, unfiltered discovery can serve another lookup.
+        if orphans.is_empty() && open.get().is_none() {
+            self.retain_discovery(lookup, keys.clone(), realm);
+        }
+        (keys, orphans)
     }
 
     fn candidate_ids(
@@ -2143,95 +2165,218 @@ impl RowOverlay {
     }
 
     pub(super) fn symbols_named_scoped(&self, name: &str, realm: Option<&str>) -> LookupRows {
-        let (rows, open) = self.symbols_for_lookup(
+        self.filtered_symbols_for_lookup(
             CompositionLookup::Name(name.to_owned()),
-            |open| {
-                let reads = self.reads_for_realm(realm);
-                let mut ids = Vec::new();
-                for (label, sql) in [
-                    ("TYPE_SPELLINGS", questions::TYPE_SPELLINGS),
-                    ("MEMBER_SPELLINGS", questions::MEMBER_SPELLINGS),
-                    ("MEMBER_ALIASES", questions::MEMBER_ALIASES),
-                ] {
-                    ids.extend(self.candidate_ids_with_reads(
-                        &reads,
-                        open,
-                        label,
-                        sql,
-                        name,
-                        named_params! { ":name": name },
-                    ));
-                }
-                // One indexed equality probe per dot boundary. Joining the
-                // boundaries through `json_extract` instead kept SQLite from
-                // seeking the name and owner indexes, so every dotted lookup
-                // scanned the catalog (#10397).
-                for (owner, member) in
-                    crate::analyzer::semantic::oracle::dispatch::owner_member_splits(name)
-                {
-                    for (label, sql) in [
-                        ("MEMBERS_QUALIFIED", questions::MEMBERS_QUALIFIED),
-                        (
-                            "MEMBERS_ALIAS_QUALIFIED",
-                            questions::MEMBERS_ALIAS_QUALIFIED,
-                        ),
-                    ] {
-                        ids.extend(self.candidate_ids_with_reads(
-                            &reads,
-                            open,
-                            label,
-                            sql,
-                            (owner, member),
-                            named_params! { ":owner_name": owner, ":member": member },
-                        ));
-                    }
-                    ids.extend(self.candidate_ids_with_reads(
-                        &reads,
-                        open,
-                        "MEMBERS_BY_OWNER_NAME",
-                        questions::MEMBERS_BY_OWNER_NAME,
-                        (owner, member),
-                        named_params! { ":owner": owner, ":name": member },
-                    ));
-                }
-                // Ruby's explicit member-domain names are synthesized on the
-                // projected symbol. Discover the owner/member through existing
-                // catalog rows; the final alias filter checks the domain.
-                if let Some((owner, member, _)) =
-                    crate::analyzer::semantic::oracle::dispatch::split_ruby_member_domain(name)
-                {
-                    ids.extend(self.candidate_ids_with_reads(
-                        &reads,
-                        open,
-                        "MEMBERS_QUALIFIED",
-                        questions::MEMBERS_QUALIFIED,
-                        (owner, member),
-                        named_params! { ":owner_name": owner, ":member": member },
-                    ));
-                }
-                ids.extend(
-                    self.generated
-                        .iter()
-                        .filter(|s| {
-                            s.name == name
-                                || s.qualified_name == name
-                                || s.aliases.iter().any(|a| a == name)
-                        })
-                        .map(|s| s.id.clone()),
-                );
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            },
+            |open| self.named_candidate_ids(name, realm, open),
             realm,
+            |s| Self::matches_name(s, name),
+        )
+    }
+
+    fn matches_name(s: &SemanticModelSymbol, name: &str) -> bool {
+        s.name == name || s.qualified_name == name || s.aliases.iter().any(|a| a == name)
+    }
+
+    fn named_candidate_ids(
+        &self,
+        name: &str,
+        realm: Option<&str>,
+        open: &LookupOpen,
+    ) -> Vec<String> {
+        let reads = self.reads_for_realm(realm);
+        let mut ids = Vec::new();
+        for (label, sql) in [
+            ("TYPE_SPELLINGS", questions::TYPE_SPELLINGS),
+            ("MEMBER_SPELLINGS", questions::MEMBER_SPELLINGS),
+            ("MEMBER_ALIASES", questions::MEMBER_ALIASES),
+        ] {
+            ids.extend(self.candidate_ids_with_reads(
+                &reads,
+                open,
+                label,
+                sql,
+                name,
+                named_params! { ":name": name },
+            ));
+        }
+        // One indexed equality probe per dot boundary. Joining the
+        // boundaries through `json_extract` instead kept SQLite from
+        // seeking the name and owner indexes, so every dotted lookup
+        // scanned the catalog (#10397).
+        for (owner, member) in
+            crate::analyzer::semantic::oracle::dispatch::owner_member_splits(name)
+        {
+            for (label, sql) in [
+                ("MEMBERS_QUALIFIED", questions::MEMBERS_QUALIFIED),
+                (
+                    "MEMBERS_ALIAS_QUALIFIED",
+                    questions::MEMBERS_ALIAS_QUALIFIED,
+                ),
+            ] {
+                ids.extend(self.candidate_ids_with_reads(
+                    &reads,
+                    open,
+                    label,
+                    sql,
+                    (owner, member),
+                    named_params! { ":owner_name": owner, ":member": member },
+                ));
+            }
+            ids.extend(self.candidate_ids_with_reads(
+                &reads,
+                open,
+                "MEMBERS_BY_OWNER_NAME",
+                questions::MEMBERS_BY_OWNER_NAME,
+                (owner, member),
+                named_params! { ":owner": owner, ":name": member },
+            ));
+        }
+        // Ruby's explicit member-domain names are synthesized on the
+        // projected symbol. Discover the owner/member through existing
+        // catalog rows; the final alias filter checks the domain.
+        if let Some((owner, member, _)) =
+            crate::analyzer::semantic::oracle::dispatch::split_ruby_member_domain(name)
+        {
+            ids.extend(self.candidate_ids_with_reads(
+                &reads,
+                open,
+                "MEMBERS_QUALIFIED",
+                questions::MEMBERS_QUALIFIED,
+                (owner, member),
+                named_params! { ":owner_name": owner, ":member": member },
+            ));
+        }
+        ids.extend(
+            self.generated
+                .iter()
+                .filter(|s| Self::matches_name(s, name))
+                .map(|s| s.id.clone()),
         );
-        let rows = rows
-            .into_iter()
-            .filter(|s| {
-                s.name == name || s.qualified_name == name || s.aliases.iter().any(|a| a == name)
-            })
-            .collect();
-        (rows, open)
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub(super) fn rust_trait_candidates(
+        &self,
+        name: &str,
+        decoded_trait: impl Fn(&str) -> bool,
+    ) -> LookupRows {
+        use composition::CompositionReads as _;
+
+        let open = LookupOpen::default();
+        let realm = Some("rust");
+        let (mut keys, orphans) = self.lookup_groups_and_orphans(
+            CompositionLookup::Name(name.to_owned()),
+            |open| self.named_candidate_ids(name, realm, open),
+            realm,
+            &open,
+        );
+        if open.get().is_some() {
+            return (Vec::new(), open.get());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut survivors = Vec::new();
+        if !keys.is_empty() {
+            let anchors = self.anchor_view_scoped(&open, realm);
+            if open.get().is_some() {
+                return (Vec::new(), open.get());
+            }
+            // Keep non-Rust keys directly so they never probe Rust cache
+            // bindings or Rust-scoped closure.
+            keys.retain(|key| {
+                if key.language != "rust" {
+                    survivors.push(key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            // Already composed groups cost less to project than to prove negative.
+            // project_groups sorts the combined keys and handles intervening eviction.
+            if let (Some(cache), Some(jvm_binding)) = (&self.cache, self.jvm_retention(realm)) {
+                keys.retain(|key| {
+                    let cache_key = ComposedGroupCacheKey {
+                        jvm_binding,
+                        build: self.build_identity,
+                        selection_digest: None,
+                        group: key.clone(),
+                    };
+                    if cache.composed_group(&cache_key).is_some() {
+                        survivors.push(key.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !keys.is_empty() {
+                let reads = self.reads().for_language("rust");
+                let generated = self
+                    .generated
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect::<HashSet<_>>();
+                for chunk in keys.chunks(SEARCH_COMPOSE_CHUNK_GROUPS) {
+                    // Close aliases before excluding any owner. Composition can
+                    // redirect a member to another owner in the same group.
+                    let check = || -> Result<Vec<CompositionGroupKey>, CatalogError> {
+                        let projection = reads.projection();
+                        projection.prepare_group_names(&anchors, chunk)?;
+                        let mut keep = Vec::new();
+                        for key in chunk {
+                            let owners = projection.group_owners(&anchors, key)?;
+                            if owners.is_empty() {
+                                keep.push(key.clone());
+                                continue;
+                            }
+                            for owner in owners {
+                                if owner.kind == SemanticModelSymbolKind::Trait
+                                    || owner.provenance.ambiguous
+                                    || decoded_trait(&owner.id)
+                                    || generated.contains(owner.id.as_str())
+                                {
+                                    keep.push(key.clone());
+                                    break;
+                                }
+                                // A disconnected spelling can publish a trait under
+                                // this same ID. Inspect all providers before ranking.
+                                let types = projection.all_type_records_with_id(&owner.id)?;
+                                if types.is_empty()
+                                    || types.iter().any(|row| {
+                                        type_kind(row.record.type_kind)
+                                            == SemanticModelSymbolKind::Trait
+                                    })
+                                {
+                                    keep.push(key.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(keep)
+                    };
+                    let keep = lookup_question(
+                        &open,
+                        &reads,
+                        "GROUP_OWNER_IDS/TYPES_BY_IDS",
+                        chunk,
+                        check(),
+                    );
+                    if open.get().is_some() {
+                        return (Vec::new(), open.get());
+                    }
+                    survivors.extend(keep);
+                }
+            }
+        }
+        let rows = self.project_groups(survivors, orphans, &open, |s| {
+            s.language == "rust"
+                && s.name == name
+                && symbol_kind_is_callable(s.kind)
+                && s.owner_id.is_some()
+        });
+        (rows, open.get())
     }
 
     pub(super) fn members_of(&self, owner: &str) -> LookupRows {

@@ -148,7 +148,7 @@ impl fmt::Display for EscapedTerminalText<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyCoordinatorErrorKind {
     Other,
     InternalDispatchMismatch,
@@ -170,6 +170,7 @@ pub enum PolicyCoordinatorErrorKind {
         total: usize,
     },
     ResolutionNotPrepared {
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
         missing_count: usize,
     },
     ResolutionCancelled,
@@ -229,11 +230,17 @@ impl PolicyCoordinatorError {
     }
 
     #[doc(hidden)]
-    pub fn resolution_not_prepared(missing_count: usize) -> Self {
+    pub fn resolution_not_prepared(
+        missing_count: usize,
+        cause: brokk_bifrost_analysis::analyzer::ResolutionNotPreparedCause,
+    ) -> Self {
         Self {
             store_error: None,
-            kind: PolicyCoordinatorErrorKind::ResolutionNotPrepared { missing_count },
-            message: "resolution is not prepared for this snapshot".to_owned(),
+            message: cause.snapshot_message(),
+            kind: PolicyCoordinatorErrorKind::ResolutionNotPrepared {
+                cause,
+                missing_count,
+            },
         }
     }
 
@@ -262,8 +269,8 @@ impl PolicyCoordinatorError {
         self.store_error.as_ref()
     }
 
-    pub const fn kind(&self) -> PolicyCoordinatorErrorKind {
-        self.kind
+    pub fn kind(&self) -> PolicyCoordinatorErrorKind {
+        self.kind.clone()
     }
 }
 

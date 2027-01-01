@@ -42,7 +42,8 @@ use brokk_bifrost_core::analyzer::capabilities::{
 };
 use brokk_bifrost_jvm::intrinsics::{implicit_interface_members, overridable_method_inventory};
 use brokk_bifrost_jvm::java::graph_support::{
-    java_type_name_candidate_fqns, resolve_java_lexical_type_name,
+    java_type_name_candidate_fqns, resolve_java_header_type_name, resolve_java_lexical_type_name,
+    resolve_java_supertype,
 };
 
 fn member_family_with_provider_stop(
@@ -64,12 +65,34 @@ impl JavaAnalyzer {
     pub(crate) fn legacy_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
-        HierarchyAnswer::complete(crate::analyzer::jvm::hierarchy::memoized_ancestors(
-            &self.memo_caches.direct_ancestors,
-            self,
-            code_unit,
-            || java_direct_ancestors(self, token, code_unit),
-        ))
+        use brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason;
+        let mut answer =
+            HierarchyAnswer::complete(crate::analyzer::jvm::hierarchy::memoized_ancestors(
+                &self.memo_caches.direct_ancestors,
+                self,
+                code_unit,
+                || java_direct_ancestors(self, token, code_unit),
+            ));
+        // The shared memo retains only definite edges. Recheck blocked local
+        // header proofs at the answer boundary, including on a memo hit. A
+        // spelling no tier finds stays a dropped edge, as for any other class.
+        if self.has_local_scope(code_unit) {
+            use brokk_bifrost_jvm::java::graph::return_type::LexicalTypeResolution;
+            for raw in self.raw_supertypes_of(code_unit) {
+                if matches!(
+                    resolve_java_header_type_name(self, token, code_unit, &raw),
+                    LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped
+                ) {
+                    answer.open.push(HierarchyOpenReason::UnreadAncestor(
+                        UnreadMemberFamilyAncestor {
+                            name: raw,
+                            inventory: None,
+                        },
+                    ));
+                }
+            }
+        }
+        answer
     }
 }
 
@@ -386,8 +409,7 @@ impl JavaAnalyzer {
             }
             for ty in types {
                 let name = java_type_name_components(ty, &source)?.join(".");
-                let resolved = resolve_java_lexical_type_name(self, subtype, &name)
-                    .or_else(|| self.resolve_imported_type_name(token, subtype.source(), &name));
+                let resolved = resolve_java_supertype(self, token, subtype, &name);
                 if resolved.as_ref() == Some(supertype) {
                     named.push(ty);
                 }
@@ -688,7 +710,7 @@ impl JavaAnalyzer {
         hierarchy
             .unmatched_supertypes
             .iter()
-            .filter(|(descendant, raw)| seen.insert((descendant.source().clone(), raw.as_str())))
+            .filter(|(descendant, raw)| seen.insert((descendant.clone(), raw.as_str())))
             .find(|(descendant, raw)| {
                 self.supertype_identity(token, &packs, descendant, raw)
                     .is_none()
@@ -734,10 +756,22 @@ impl JavaAnalyzer {
             self,
             &key,
             || {
-                let identity = resolve_java_lexical_type_name(self, descendant, raw)
-                    .or_else(|| self.resolve_imported_type_name(token, descendant.source(), raw))
-                    .map(|unit| unit.fq_name())
+                use brokk_bifrost_jvm::java::graph::return_type::LexicalTypeResolution::*;
+                let (workspace_supertype, blocked) =
+                    match resolve_java_header_type_name(self, token, descendant, raw) {
+                        Resolved(unit) => (Some(unit), false),
+                        Blocked | Stopped => (None, true),
+                        NotFound => (
+                            self.resolve_imported_type_name(token, descendant.source(), raw),
+                            false,
+                        ),
+                    };
+                let identity = workspace_supertype
+                    .map(|declaration| declaration.fq_name())
                     .or_else(|| {
+                        if blocked {
+                            return None;
+                        }
                         let name = JavaTypeName::from_normalized_spelling(raw)?;
                         match self
                             .resolve_type_name_outcome_at(
@@ -891,6 +925,45 @@ impl JavaAnalyzer {
         entry.replay().clone()
     }
 
+    fn has_local_scope(&self, owner: &CodeUnit) -> bool {
+        use brokk_bifrost_core::analyzer::fq_name::{SegmentKind, segment_interner};
+        // Java named types append Type to their parent's structured path.
+        // A method, field or synthetic scope contributes a different kind.
+        // Skip ordinary type chains before parent_of hydrates a file state.
+        if owner.fq().segments()[owner.package_segment_count()..]
+            .iter()
+            .all(|&segment| segment_interner().resolve(segment).1 == SegmentKind::Type)
+        {
+            return false;
+        }
+        std::iter::successors(self.parent_of(owner), |parent| self.parent_of(parent))
+            .any(|parent| !parent.is_module() && !parent.is_class())
+    }
+
+    fn local_header_overrides(
+        &self,
+        owner: &CodeUnit,
+        names: &[String],
+    ) -> Vec<(usize, Option<CodeUnit>)> {
+        use brokk_bifrost_jvm::java::graph::return_type::LexicalTypeResolution::*;
+        if names.is_empty() || !self.has_local_scope(owner) {
+            return Vec::new();
+        }
+        let scope = AnalyzerQueryScope::new(self);
+        names
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, raw)| {
+                let target = match resolve_java_header_type_name(self, scope.token(), owner, raw) {
+                    Resolved(unit) => Some(unit),
+                    Blocked | Stopped => None,
+                    NotFound => return None,
+                };
+                Some((ordinal, target))
+            })
+            .collect()
+    }
+
     fn prepare_external_root_hierarchy_index(
         &self,
         cancellation: Option<&CancellationToken>,
@@ -908,6 +981,7 @@ impl JavaAnalyzer {
         };
         JavaExternalRootHierarchyIndex::prepare(
             candidates.into_iter().map(JvmHierarchyFact).collect(),
+            |owner, names| self.local_header_overrides(owner, names),
             |batch| {
                 self.inner
                     .hydrate_hierarchy_declaration_facts(batch)
@@ -937,6 +1011,7 @@ impl JavaAnalyzer {
         let index = build_java_direct_descendant_index(
             self,
             candidates.into_iter().map(JvmHierarchyFact).collect(),
+            |owner, names| self.local_header_overrides(owner, names),
             |batch| {
                 let complete = self
                     .inner
@@ -994,10 +1069,7 @@ impl JavaAnalyzer {
         let token = scope.token();
         let mut unread = Vec::new();
         for name in self.raw_supertypes_of(owner) {
-            if resolve_java_lexical_type_name(self, owner, &name)
-                .or_else(|| self.resolve_imported_type_name(token, owner.source(), &name))
-                .is_none()
-            {
+            if resolve_java_supertype(self, token, owner, &name).is_none() {
                 unread.push(UnreadMemberFamilyAncestor {
                     name,
                     inventory: None,

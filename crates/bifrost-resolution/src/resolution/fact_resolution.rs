@@ -2920,7 +2920,7 @@ where
     let answer = fetch()?;
     if answer != RustImplementedTraits::Cancelled {
         let payload = match &answer {
-            RustImplementedTraits::Traits(traits) => {
+            RustImplementedTraits::Traits(traits) | RustImplementedTraits::Undecided(traits) => {
                 traits.len() * std::mem::size_of::<SemanticId>()
             }
             _ => 0,
@@ -4088,8 +4088,63 @@ impl<'a> FactReadSession<'a> {
         {
             return Ok(Some(false));
         }
-        if let Some(identities) = &self.context_identities
-            && let Some((reason_name, evidence)) = identities.named_reason(boundary)
+        self.standard_trait_boundary(boundary, &routes.paths, StandardRustTrait::ItemlessMarker)
+    }
+
+    /// Whether a trait frontier names only core's `Clone`. A missing frontier
+    /// or a mixture with any other boundary cannot prove it. An import supplies
+    /// a type object, the prelude an open boundary. `None` reports cancellation.
+    fn is_standard_clone_frontier(
+        &mut self,
+        state: &TypedFrontierState,
+    ) -> StoreResult<Option<bool>> {
+        let mut found = false;
+        let mut check = |boundary| {
+            let routes = self.external_type_import_routes(boundary);
+            if routes.coverage
+                == crate::resolution::selected_type_reads::SelectedExternalRouteCoverage::Incomplete
+            {
+                return Ok(Some(false));
+            }
+            self.standard_trait_boundary(boundary, &routes.paths, StandardRustTrait::Clone)
+        };
+        for value in state.possible_values() {
+            if !matches!(value, ResolutionSlotValue::TypeObject(_, _)) {
+                return Ok(Some(false));
+            }
+            match check(value.ty().identity())? {
+                Some(true) => found = true,
+                other => return Ok(other),
+            }
+        }
+        if let ResolutionCompletion::Incomplete(reasons) = state.completion() {
+            for reason in reasons.iter() {
+                let ResolutionIncompleteReason::OpenBoundary {
+                    semantic,
+                    status: brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus::ExternalDeclaredUnindexed,
+                    ..
+                } = *reason else {
+                    return Ok(Some(false));
+                };
+                match check(semantic)? {
+                    Some(true) => found = true,
+                    other => return Ok(other),
+                }
+            }
+        }
+        Ok(Some(found))
+    }
+
+    fn standard_trait_boundary(
+        &mut self,
+        boundary: SemanticId,
+        paths: &[Vec<String>],
+        expected: StandardRustTrait,
+    ) -> StoreResult<Option<bool>> {
+        if let Some((reason_name, evidence)) = self
+            .context_identities
+            .as_ref()
+            .and_then(|identities| identities.named_reason(boundary))
         {
             if reason_name != "rust_prelude_item" {
                 return Ok(Some(false));
@@ -4107,23 +4162,27 @@ impl<'a> FactReadSession<'a> {
                 .get("namespace")
                 .and_then(serde_json::Value::as_str)
                 == Some("type");
-            let marker = standard_crate
-                && type_namespace
-                && brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(name)
-                    .is_some_and(|marker| marker.in_prelude);
-            return Ok(Some(marker));
+            return Ok(Some(
+                standard_crate
+                    && type_namespace
+                    && match expected {
+                        StandardRustTrait::Clone => name == "Clone",
+                        StandardRustTrait::ItemlessMarker => {
+                            brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(
+                                name,
+                            )
+                            .is_some_and(|marker| marker.in_prelude)
+                        }
+                    },
+            ));
         }
-        if !routes.paths.is_empty() {
-            return Ok(Some(routes.paths.iter().all(|route| {
-                let Some([crate_name, module, name]) =
-                    <&[String; 3]>::try_from(route.as_slice()).ok()
-                else {
-                    return false;
-                };
-                matches!(crate_name.as_str(), "std" | "core")
-                    && brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(name)
-                        .is_some_and(|marker| marker.module == module.as_str())
-            })));
+        if !paths.is_empty() {
+            for path in paths {
+                if Self::standard_trait_path(path, expected)? != Some(true) {
+                    return Ok(Some(false));
+                }
+            }
+            return Ok(Some(true));
         }
         let Some(route) = self.external_type_import_path(boundary)? else {
             return Ok(if self.cancellation.is_cancelled() {
@@ -4132,10 +4191,25 @@ impl<'a> FactReadSession<'a> {
                 Some(false)
             });
         };
-        let Some([crate_name, module, name]) = <&[String; 3]>::try_from(route.as_slice()).ok()
-        else {
+        Self::standard_trait_path(&route, expected)
+    }
+
+    /// Whether a `[crate, module, name]` import path names `expected` in
+    /// `std` or `core`. It reads nothing and always answers.
+    fn standard_trait_path(
+        route: &[String],
+        expected: StandardRustTrait,
+    ) -> StoreResult<Option<bool>> {
+        let [crate_name, module, name] = route else {
             return Ok(Some(false));
         };
+        if expected == StandardRustTrait::Clone {
+            return Ok(Some(
+                matches!(crate_name.as_str(), "std" | "core")
+                    && module == "clone"
+                    && name == "Clone",
+            ));
+        }
         let marker = brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(name);
         Ok(Some(
             matches!(crate_name.as_str(), "std" | "core")
@@ -8403,6 +8477,68 @@ fn uniform_sequence_element(state: &TypedFrontierState) -> bool {
     values.all(|value| shape(value) == shape(first))
 }
 
+/// A standard trait that [`FactReadSession::standard_trait_boundary`] can
+/// recognize from a prelude or import boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandardRustTrait {
+    Clone,
+    ItemlessMarker,
+}
+
+/// The receiver a Rust method lookup passed through before this `Deref`
+/// level. A derived level's value has lost the layers of earlier steps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorRustReceiver {
+    /// The lookup is at the receiver as written.
+    None,
+    /// Every earlier step was an owned value.
+    Owned,
+    /// An earlier step was a reference; `shared` when any of them was `&`.
+    Reference { shared: bool },
+}
+
+/// Whether an impl of the same trait for a reference type (`&U` or `&mut U`)
+/// could be found before the method of `impl Trait for T` taking `self` in
+/// `form`, on a receiver with `layers` over `T`.
+///
+/// rustc tries each autoderef step by value, then by `&`, then by `&mut`. T's
+/// own method is certain only when the receiver is `T`, or exactly the one
+/// borrow its `self` takes; otherwise borrowing or using the reference itself
+/// can reach a reference impl first, such as core's `Clone for &T`.
+/// `clone_trait` marks core's `Clone`, which has no impl for `&mut T`, so for
+/// its `&self` method only a shared reference outside the innermost layer, or
+/// one an earlier `Deref` step passed, can be a rival.
+fn rust_reference_impl_may_precede(
+    layers: TypeLayers,
+    form: Option<brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverForm>,
+    prior: PriorRustReceiver,
+    clone_trait: bool,
+) -> bool {
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverForm::{
+        MutableReference, Reference, Value,
+    };
+    if clone_trait && form == Some(Reference) {
+        return prior == PriorRustReceiver::Reference { shared: true }
+            || layers
+                .reference_mutability()
+                .skip(1)
+                .any(|mutable| !mutable);
+    }
+    if matches!(prior, PriorRustReceiver::Reference { .. })
+        || (prior == PriorRustReceiver::Owned && matches!(form, None | Some(Value)))
+    {
+        return true;
+    }
+    // The unadjusted probe wins for T only when its one borrow matches.
+    // Otherwise an autoref of the whole reference can win before deref.
+    !layers.is_empty()
+        && !matches!(
+            (layers, form),
+            (TypeLayers::SHARED_REFERENCE, Some(Reference))
+                | (TypeLayers::MUTABLE_REFERENCE, Some(MutableReference))
+        )
+}
+
 /// The one pointer/reference shape every value of a source state carries.
 fn uniform_indirection(state: &TypedFrontierState) -> Option<TypeLayers> {
     let mut values = state.possible_values().iter();
@@ -12255,6 +12391,7 @@ struct QualifiedReplayPlan {
 
 #[derive(Clone)]
 struct PreparedQualifiedSeed {
+    prior_receiver: PriorRustReceiver,
     /// Original seed, including qualified-reference coverage gaps, for the
     /// direct lexical answer.
     seed: ReferenceSeed,
@@ -13698,6 +13835,65 @@ impl<'a> FactResolutionOperation<'a> {
         view.order_status(order).is_closed()
     }
 
+    /// Return only a fully visited, closed order for this root.
+    pub fn closed_member_order_owners(
+        &mut self,
+        order: HierarchyOrderOutcomeId,
+        root: SemanticId,
+    ) -> StoreResult<Option<Vec<SemanticId>>> {
+        let view = HierarchyProvenanceView::new(&self.hierarchy);
+        if !view.order_status(order).is_closed() {
+            return Ok(None);
+        }
+        let mut owners = Vec::new();
+        let session = &mut self.session;
+        if !view.visit_order(
+            order,
+            &mut || !session.charge_scope_steps(1),
+            &mut |entry| {
+                if entry.root == root {
+                    owners.push(entry.owner);
+                }
+                Ok(())
+            },
+        )? || owners.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(owners))
+    }
+
+    /// Include shadowed declarations using the same owner inventory as member lookup.
+    pub fn closed_order_member_declarations(
+        &mut self,
+        order: HierarchyOrderOutcomeId,
+        root: SemanticId,
+        name: &str,
+    ) -> StoreResult<Option<Vec<SemanticId>>> {
+        let Some(owners) = self.closed_member_order_owners(order, root)? else {
+            return Ok(None);
+        };
+        // The session batches cache misses and charges for requests and rows.
+        let SessionFactRead::Exhausted {
+            rows,
+            evidence: ResolutionCompletion::Complete,
+            ..
+        } = self.session.member_owners_for_owners(&owners)?
+        else {
+            return Ok(None);
+        };
+        let mut declared = Vec::new();
+        for row in rows {
+            let property = row.get(&self.session).row();
+            if property.member_name() == name {
+                declared.push(property.definition());
+            }
+        }
+        declared.sort_unstable();
+        declared.dedup();
+        Ok((!self.session.cancellation.is_cancelled()).then_some(declared))
+    }
+
     /// A selected declaration's binding does not depend on the applicability
     /// of an intrinsic member in a later dictionary of its complete C3 order.
     /// A complete order also proves its owners' retained hierarchy traversal
@@ -13713,31 +13909,14 @@ impl<'a> FactResolutionOperation<'a> {
         let ResolutionCompletion::Incomplete(reasons) = completion else {
             return Ok(completion.clone());
         };
-        let view = HierarchyProvenanceView::new(&self.hierarchy);
-        if !view.order_status(order).is_closed() {
+        let Some(owners) = self.closed_member_order_owners(order, root)? else {
             return Ok(completion.clone());
-        }
-        let mut found = false;
+        };
+        let Some(index) = owners.iter().position(|owner| *owner == selected_owner) else {
+            return Ok(completion.clone());
+        };
         let mut suffix = HashSet::default();
-        let mut owners = Vec::new();
-        let session = &mut self.session;
-        if !view.visit_order(
-            order,
-            &mut || !session.charge_scope_steps(1),
-            &mut |entry| {
-                if entry.root == root {
-                    owners.push(entry.owner);
-                    if found {
-                        suffix.insert(entry.owner);
-                    }
-                    found |= entry.owner == selected_owner;
-                }
-                Ok(())
-            },
-        )? || !found
-        {
-            return Ok(completion.clone());
-        }
+        suffix.extend(owners[index + 1..].iter().copied());
         let mut hierarchy_reasons = HashSet::default();
         for chunk in owners.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
             let SessionFactRead::Exhausted { rows, .. } =
@@ -23854,6 +24033,34 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
         Ok(())
     }
 
+    /// Go's half of the type-or-value type-object test; see
+    /// `FactEvaluation::go_rows_lack_identity`.
+    fn go_type_object_without_member_scope(&mut self, target: SemanticId) -> StoreResult<bool> {
+        if !self.session.lexical_source.supports_go_universe() {
+            return Ok(false);
+        }
+        if self
+            .session
+            .go_universe_type_for_identity(target)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let read = self.session.underlying_types_for_definitions(&[target])?;
+        if !self
+            .accept_session_read(read)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return Ok(false);
+        }
+        let read = self.session.declaration_types_for_definitions(&[target])?;
+        let declarations = self.accept_session_read(read);
+        Ok(FactEvaluation::go_rows_lack_identity(
+            self.session,
+            declarations,
+        ))
+    }
+
     fn process_binding(
         &mut self,
         (reference, definition): (SemanticId, SemanticId),
@@ -23992,6 +24199,7 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
                             .is_some_and(|identities| {
                                 identities.external_owner_identity(definition).is_some()
                             })
+                        || self.go_type_object_without_member_scope(definition)?
                     {
                         self.add_slot_value(
                             projection.output_slot(),
@@ -26023,9 +26231,10 @@ impl DemandFactEvaluationTask<'_> {
                 environment,
             };
             if let Some(scope) = by_endpoint.get(&endpoint) {
-                if let Some(prefix) = proofs
+                for &prefix in proofs
                     .get(&endpoint)
-                    .and_then(|proof| proof.prefix_reference)
+                    .into_iter()
+                    .flat_map(|proof| proof.prefixes.keys())
                 {
                     evaluation
                         .closed_query_scopes
@@ -26074,7 +26283,7 @@ impl DemandFactEvaluationTask<'_> {
                 continue;
             };
             let owner = frame.pending_request_owner(request);
-            if let Some((prefix, prefix_discharges)) = retired.for_prefix_only() {
+            for (prefix, prefix_discharges) in retired.prefixes_only() {
                 evaluation
                     .closure_discharges
                     .entry(prefix)
@@ -30692,11 +30901,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         if let Some(scope) = provider.resolved_query_scope(
                             &DemandRelationKey::caller(request.endpoint().clone()),
                         ) {
-                            if let Some(prefix) = provider
+                            for prefix in provider
                                 .resolved_closure_discharges(&DemandRelationKey::caller(
                                     request.endpoint().clone(),
                                 ))
-                                .and_then(|proof| proof.prefix_reference)
+                                .map(|proof| proof.prefixes.into_keys())
+                                .into_iter()
+                                .flatten()
                             {
                                 self.closed_query_scopes
                                     .entry(prefix)
@@ -30712,7 +30923,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             &DemandRelationKey::caller(request.endpoint().clone()),
                         ) {
                             let owner = frame.pending_request_owner(request);
-                            if let Some((prefix, prefix_discharges)) = retired.for_prefix_only() {
+                            for (prefix, prefix_discharges) in retired.prefixes_only() {
                                 self.closure_discharges
                                     .entry(prefix)
                                     .or_default()
@@ -34205,6 +34416,52 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             answers.insert(reference, entry.refine_same_lookup(Arc::new(refined)));
         }
         Ok(true)
+    }
+
+    /// Go gives a member scope only to struct and interface types. A bound
+    /// predeclared type, or a defined type with an underlying type and no
+    /// Identity row (aliases and type parameters have one), still denotes its
+    /// own type object in a type-or-value position. Forward projection and
+    /// reverse narrowing share this proof; this is its last step, after the
+    /// underlying-type read. A cancelled read proves nothing.
+    fn go_rows_lack_identity(
+        session: &FactReadSession<'_>,
+        declarations: Option<
+            Vec<InternedFactRow<SelectedTypedRow<LoweredDeclarationTypeProperty>>>,
+        >,
+    ) -> bool {
+        declarations.is_some_and(|rows| {
+            rows.into_iter()
+                .all(|row| row.get(session).row().role() != DeclarationTypeRole::Identity)
+        })
+    }
+
+    /// Go's half of the type-or-value type-object test; see
+    /// `FactEvaluation::go_rows_lack_identity`.
+    fn go_type_object_without_member_scope(&mut self, target: SemanticId) -> StoreResult<bool> {
+        if !self.session.lexical_source.supports_go_universe() {
+            return Ok(false);
+        }
+        if self
+            .session
+            .go_universe_type_for_identity(target)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let read = self.session.underlying_types_for_definitions(&[target])?;
+        if !self
+            .accept_session_read(read)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return Ok(false);
+        }
+        let read = self.session.declaration_types_for_definitions(&[target])?;
+        let declarations = self.accept_session_read(read);
+        Ok(FactEvaluation::go_rows_lack_identity(
+            self.session,
+            declarations,
+        ))
     }
 
     /// A decided type name or qualified member retires only its own
@@ -49580,7 +49837,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 {
                     discharged_owner_kind_reasons.extend(reasons.iter().copied());
                 }
-                if !self.session.go_receiver_eligible(target, origin.value) {
+                if let Some(label) = self.session.go_receiver_lookup_gap(target, origin.value) {
                     if selected {
                         self.include_semantic_reason(
                             &mut compatibility_reasons,
@@ -49588,7 +49845,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                 canonical_service_reason(
                                     self.session,
                                     &*self.hierarchy,
-                                    brokk_bifrost_store_api::resolution::FrozenLabel::GoPointerMethodRequiresAddressableReceiver,
+                                    label,
                                     &[
                                         CanonicalIdentityPart::identity(reference),
                                         CanonicalIdentityPart::identity(target),
@@ -50026,9 +50283,89 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         Ok(Some((completion, refined)))
     }
 
+    // A block-local Rust nominal declaration has an exact lexical binder.
+    // Its own UnsupportedScopeOrBinder records a missing graph projection.
+    // That limitation cannot make this distinct owner match the receiver.
+    // Require the declaration's own gap, never a gap on the path to it.
+    fn unrelated_rust_owner_projection_gap(
+        &mut self,
+        values: &[ResolutionSlotValue],
+        receiver: SemanticId,
+        completion: &ResolutionCompletion,
+    ) -> StoreResult<Option<bool>> {
+        let [ResolutionSlotValue::TypeObject(ty, None)] = values else {
+            return Ok(Some(false));
+        };
+        let owner = ty.identity();
+        if owner == receiver || *ty != ResolutionTypeRef::new(owner, 0) {
+            return Ok(Some(false));
+        }
+        let ResolutionCompletion::Incomplete(reasons) = completion else {
+            return Ok(Some(false));
+        };
+        let mut reasons = reasons.iter();
+        let (Some(ResolutionIncompleteReason::UnsupportedSemantic(reason)), None) =
+            (reasons.next(), reasons.next())
+        else {
+            return Ok(Some(false));
+        };
+        let read = self
+            .session
+            .exact_gap_reason_provenance_for_reasons(&[*reason])?;
+        let affirmative = matches!(
+            &read,
+            SessionFactRead::Exhausted {
+                evidence: ResolutionCompletion::Complete,
+                inventory_evidence: super::TypedFactInventoryEvidence::Established(
+                    ResolutionCompletion::Complete
+                ),
+                ..
+            }
+        );
+        let Some(rows) = self.accept_session_read(read) else {
+            return Ok(None);
+        };
+        let [row] = rows.as_slice() else {
+            return Ok(Some(false));
+        };
+        let gap = row.get(self.session);
+        if !affirmative
+            || gap.origin()
+                != LoweringGapOrigin::Extracted(ResolutionGapKind::UnsupportedScopeOrBinder)
+            || super::fact_lowering::site_semantic(gap.fragment(), gap.source_site()) != owner
+        {
+            return Ok(Some(false));
+        }
+        let language = self
+            .session
+            .lexical_source
+            .semantic_language_of(owner, self.cancellation)?;
+        if self.poll_cancelled() {
+            return Ok(None);
+        }
+        if language != Some(Language::Rust) {
+            return Ok(Some(false));
+        }
+        let read = self.session.member_scopes_for_definitions(&[owner])?;
+        let Some(scopes) = self.accept_session_read(read) else {
+            return Ok(None);
+        };
+        for row in scopes {
+            if self.poll_cancelled() {
+                return Ok(None);
+            }
+            let scope = row.get(self.session).row();
+            if scope.is_type_body() && scope.source_scope_head().is_some() {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
     fn resolve_deferred_members(
         &mut self,
         reference: SemanticId,
+        prior_receiver: PriorRustReceiver,
         routes: &[SourceSelectedQualifiedRoute],
         previous_states: &StateMap,
         seed_completion: &ResolutionCompletion,
@@ -50730,6 +51067,21 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     }
                     if !owner_matches {
                         if !matches!(owner_state.completion(), ResolutionCompletion::Complete) {
+                            let Some(unrelated) = self.unrelated_rust_owner_projection_gap(
+                                owner_state.possible_values(),
+                                value.ty().identity(),
+                                owner_state.completion(),
+                            )?
+                            else {
+                                return Ok(DeferredMemberLookup::Answer(ResolutionAnswer::new(
+                                    Vec::new(),
+                                    Vec::new(),
+                                    incomplete_cancelled(),
+                                )));
+                            };
+                            if unrelated {
+                                continue;
+                            }
                             self.include_semantic_completion(
                                 &mut completion,
                                 owner_state.completion(),
@@ -50774,14 +51126,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         );
                         continue;
                     }
-                    if !self.session.go_receiver_eligible(target, value) {
+                    if let Some(label) = self.session.go_receiver_lookup_gap(target, value) {
                         self.include_semantic_reason(
                             &mut completion,
                             ResolutionIncompleteReason::UnsupportedSemantic(
                                 canonical_service_reason(
                                     self.session,
                                     &*self.hierarchy,
-                                    brokk_bifrost_store_api::resolution::FrozenLabel::GoPointerMethodRequiresAddressableReceiver,
+                                    label,
                                     &[
                                         CanonicalIdentityPart::identity(reference),
                                         CanonicalIdentityPart::identity(target),
@@ -50803,6 +51155,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     {
                         match self.session.rust_impl_item_traits(target)? {
                             RustImplementedTraits::Traits(traits) => traits,
+                            RustImplementedTraits::Undecided(_) => {
+                                unreachable!("an impl header names its traits outside any scope")
+                            }
                             RustImplementedTraits::Unplaced => Vec::new(),
                             RustImplementedTraits::Cancelled => {
                                 self.cancellation_observed = true;
@@ -50862,6 +51217,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                     nameable_traits.push(trait_definition);
                                 }
                             }
+                            // The item is reached in only some
+                            // configurations, so it is not selected and the
+                            // answer without it is not complete.
+                            RustImplementedTraits::Undecided(_) => {
+                                self.include_undecided_trait_import(
+                                    &mut completion,
+                                    reference,
+                                    trait_definition,
+                                )?;
+                            }
                             RustImplementedTraits::Unplaced => {
                                 nameable_traits.push(trait_definition)
                             }
@@ -50878,6 +51243,74 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     let row_traits = nameable_traits;
                     if had_traits && row_traits.is_empty() {
                         continue;
+                    }
+                    let layers = value.ty().layers();
+                    let mut witness_completion =
+                        qualifier.completion().combine(owner_state.completion());
+                    if category == QualifierCategory::Runtime
+                        && route.language() == Language::Rust
+                        && row.kind() == ResolutionMemberKind::Method
+                        && row.hierarchy_frontier().is_some()
+                        && row_traits.is_empty()
+                        && (layers.is_only_references()
+                            || prior_receiver != PriorRustReceiver::None)
+                    {
+                        let read = self.session.signatures_for_definitions(&[target])?;
+                        let Some(signatures) = self.accept_session_read(read) else {
+                            return Ok(DeferredMemberLookup::Answer(ResolutionAnswer::new(
+                                Vec::new(),
+                                Vec::new(),
+                                incomplete_cancelled(),
+                            )));
+                        };
+                        let form = signatures
+                            .first()
+                            .and_then(|s| s.get(self.session).row().receiver());
+                        let clone_trait = if form
+                            == Some(
+                                brokk_bifrost_core::analyzer::resolution_facts::ResolutionCallableReceiverForm::Reference,
+                            )
+                            && (layers.reference_mutability().any(|mutable| mutable)
+                                || prior_receiver
+                                    == PriorRustReceiver::Reference { shared: false })
+                            && let Some(state) = row
+                                .hierarchy_frontier()
+                                .and_then(|slot| previous_states.get(&slot))
+                        {
+                            let Some(is_clone) = self.session.is_standard_clone_frontier(state)?
+                            else {
+                                self.cancellation_observed = true;
+                                return Ok(DeferredMemberLookup::Answer(ResolutionAnswer::new(
+                                    Vec::new(),
+                                    Vec::new(),
+                                    incomplete_cancelled(),
+                                )));
+                            };
+                            is_clone
+                        } else {
+                            false
+                        };
+                        if rust_reference_impl_may_precede(
+                            layers,
+                            form,
+                            prior_receiver,
+                            clone_trait,
+                        ) {
+                            let reason = ResolutionIncompleteReason::UnsupportedSemantic(
+                                canonical_service_reason(
+                                    self.session,
+                                    &*self.hierarchy,
+                                    brokk_bifrost_store_api::resolution::FrozenLabel::RustReferenceImplRival,
+                                    &[
+                                        CanonicalIdentityPart::identity(reference),
+                                        CanonicalIdentityPart::identity(target),
+                                    ],
+                                )?,
+                            );
+                            self.include_semantic_reason(&mut completion, reason);
+                            witness_completion = witness_completion
+                                .combine(&ResolutionCompletion::incomplete([reason]));
+                        }
                     }
                     // The owner is the qualifier's own type: an implementation
                     // of it declares this member, so the lookup walked no
@@ -51003,7 +51436,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                 outcome: CandidateOutcome::Selected,
                             },
                         ],
-                        qualifier.completion().combine(owner_state.completion()),
+                        witness_completion,
                     ));
                 }
             }
@@ -52268,6 +52701,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
 
         Ok(Some(QualifiedSeedPreparation::Prepared(Box::new(
             PreparedQualifiedSeed {
+                prior_receiver: PriorRustReceiver::None,
                 seed: direct_seed,
                 route_seed,
                 direct_discharged_reasons,
@@ -52347,6 +52781,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         provider: Option<&dyn DemandRootProvider>,
     ) -> StoreResult<Option<QualifiedMemberPreparation>> {
         let PreparedQualifiedSeed {
+            prior_receiver,
             seed,
             route_seed,
             direct_discharged_reasons,
@@ -52385,6 +52820,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             .partition(|route| !route.row().requires_type_qualifier());
         let mut members = self.resolve_deferred_members(
             reference,
+            prior_receiver,
             &ordinary,
             previous_states,
             route_seed.completion(),
@@ -52411,6 +52847,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }
             members = self.resolve_deferred_members(
                 reference,
+                prior_receiver,
                 &method_values,
                 previous_states,
                 route_seed.completion(),
@@ -52427,6 +52864,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             return Ok(Some(QualifiedMemberPreparation::AwaitingHierarchy {
                 roots,
                 prepared: Box::new(PreparedQualifiedSeed {
+                    prior_receiver,
                     seed,
                     route_seed,
                     direct_discharged_reasons,
@@ -52754,6 +53192,28 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         )))
     }
 
+    fn include_undecided_trait_import(
+        &mut self,
+        completion: &mut ExactCompletionAccumulator,
+        reference: SemanticId,
+        subject: SemanticId,
+    ) -> StoreResult<()> {
+        let reason = canonical_service_reason(
+            self.session,
+            &*self.hierarchy,
+            brokk_bifrost_store_api::resolution::FrozenLabel::RustUndecidedTraitImport,
+            &[
+                CanonicalIdentityPart::identity(reference),
+                CanonicalIdentityPart::identity(subject),
+            ],
+        )?;
+        self.include_semantic_reason(
+            completion,
+            ResolutionIncompleteReason::UnsupportedSemantic(reason),
+        );
+        Ok(())
+    }
+
     /// Add, beside each callable member lookup on a type, the traits that type
     /// implements where the reference is written.
     ///
@@ -52821,6 +53281,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .rust_implemented_traits_nameable_at(owner, reference)?
             {
                 RustImplementedTraits::Traits(traits) => traits,
+                RustImplementedTraits::Undecided(traits) => {
+                    self.include_undecided_trait_import(&mut completion, reference, owner)?;
+                    traits
+                }
                 RustImplementedTraits::Unplaced => {
                     self.include_semantic_reason(
                         &mut completion,
@@ -66612,6 +67076,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         || self.session.context_identities.as_ref().is_some_and(|identities| {
                             identities.external_owner_identity(target).is_some()
                         })
+                        || self.go_type_object_without_member_scope(target)?
                     {
                         values.push(ResolutionSlotValue::type_object(ResolutionTypeRef::new(
                             target, 0,
@@ -74774,6 +75239,252 @@ pub mod tests {
             "an incomplete-import qualifier must not prove the modeled origin exact: {:?}",
             states[&exact.output_slot()]
         );
+    }
+
+    #[test]
+    #[hardwon("#21125: unknown receiver form proved membership or certified a collision")]
+    fn go_unknown_receiver_keeps_first_matching_depth_open() {
+        use super::super::fact_source::{
+            GoMemberDeclaration, GoMemberDeclarationKind, GoStructField,
+        };
+        use super::go_methods::{
+            GoMemberSearchPreparation, GoReceiverEligibility, GoSatisfactionMember,
+        };
+        use crate::resolution::go_static_members::{GoStaticMembership, go_member_membership};
+        use brokk_bifrost_store_api::resolution::FrozenLabel;
+
+        let source = "package p
+type Known struct{}
+func (Known) M() {}
+type T struct { Known; F func() }
+func (T) M() {}
+type Pair struct { T; Known }
+type I interface { M() }
+";
+        let mut fixture = parsed_go_service_fixture(source, b"go-unknown-receiver");
+        let definition = |name: &str| {
+            lowered_semantic_at(
+                &fixture.lexical,
+                positioned_site_at(
+                    &fixture.facts,
+                    source.find(name).unwrap(),
+                    ResolutionIdentifierRole::Declaration,
+                    ResolutionNamespace::Type,
+                ),
+                LoweredSemanticRole::Definition,
+            )
+        };
+        let known = definition("Known struct");
+        let t = definition("T struct");
+        let pair = definition("Pair struct");
+        let interface = definition("I interface");
+        let rows = fixture.typed.deferred_member_owners().to_vec();
+        let mut states = HashMap::default();
+        let mut bind = |slot, owner| {
+            states.insert(
+                slot,
+                TypedFrontierState::new(
+                    slot,
+                    [ResolutionSlotValue::type_object(ResolutionTypeRef::new(
+                        owner, 0,
+                    ))],
+                    ResolutionCompletion::Complete,
+                ),
+            );
+        };
+        let [value_method, unknown] = [(known, "(Known) "), (t, "(T) ")].map(|(owner, prefix)| {
+            let method = callable_definition_at(
+                &fixture.facts,
+                &fixture.lexical,
+                source.find(prefix).unwrap() + prefix.len(),
+            )
+            .1;
+            let row = rows.iter().find(|row| row.definition() == method).unwrap();
+            bind(row.owner_frontier(), owner);
+            let placement = SemanticId::for_test(prefix.as_bytes());
+            fixture
+                .service
+                .go_test_package_sources
+                .insert(method, vec![placement]);
+            fixture.service.go_test_placed_sources.insert(placement);
+            method
+        });
+        let field = |container, name: &str| {
+            fixture
+                .typed
+                .member_owners()
+                .iter()
+                .find(|row| {
+                    row.owner_definition() == container
+                        && row.kind() == ResolutionMemberKind::Field
+                        && row.member_name() == name
+                })
+                .unwrap()
+                .definition()
+        };
+        let [deeper, first, second] = [(t, "Known", known), (pair, "T", t), (pair, "Known", known)]
+            .map(|(container, name, owner)| {
+                let id = field(container, name);
+                let slot = fixture
+                    .typed
+                    .declaration_types()
+                    .iter()
+                    .find(|row| row.definition() == id && row.role() == DeclarationTypeRole::Value)
+                    .unwrap()
+                    .slot();
+                bind(slot, owner);
+                GoStructField {
+                    callable_lookup: SemanticId::for_test(name.as_bytes()),
+                    embedded: true,
+                    field: Some(id),
+                    value_type: Some(slot),
+                }
+            });
+        let states = shared_map(&states);
+        let structure = |definition, fields| GoMemberDeclaration {
+            definition,
+            kind: GoMemberDeclarationKind::Struct { fields },
+        };
+        let method = |definition, pointer_receiver| GoMemberDeclaration {
+            definition,
+            kind: GoMemberDeclarationKind::Method { pointer_receiver },
+        };
+        let pointer = SemanticId::for_test(b"pointer-method");
+        fixture.service.set_go_member_declarations([
+            structure(known, vec![]),
+            structure(t, vec![deeper]),
+            structure(pair, vec![first, second]),
+            method(unknown, None),
+            method(value_method, Some(false)),
+            method(pointer, Some(true)),
+            GoMemberDeclaration {
+                definition: interface,
+                kind: GoMemberDeclarationKind::Interface { methods: vec![] },
+            },
+        ]);
+        let cancellation = CancellationToken::new();
+        let mut session = preloaded_session(&fixture.service, &cancellation);
+        let other = SemanticId::for_test(b"non-go");
+        assert!(
+            session
+                .ensure_go_member_declarations(&[
+                    t,
+                    known,
+                    pair,
+                    interface,
+                    unknown,
+                    value_method,
+                    pointer,
+                    field(t, "F"),
+                    other,
+                ])
+                .unwrap()
+        );
+        let ty = ResolutionTypeRef::new(known, 0);
+        let object = ResolutionSlotValue::type_object;
+        let runtime = ResolutionSlotValue::runtime;
+        use GoReceiverEligibility::{Eligible, NotApplicable, Rejected, Unknown};
+        for (target, value, expected) in [
+            (value_method, object(ty), Eligible),
+            (pointer, object(ty), Rejected),
+            (pointer, runtime(ty, false), Rejected),
+            (pointer, runtime(ty, true), Eligible),
+            (pointer, object(ResolutionTypeRef::new(known, 1)), Eligible),
+            (
+                unknown,
+                object(ResolutionTypeRef::new(interface, 0)),
+                Eligible,
+            ),
+            (
+                unknown,
+                object(ResolutionTypeRef::new(interface, 1)),
+                Rejected,
+            ),
+            (
+                field(t, "F"),
+                runtime(ResolutionTypeRef::new(t, 0), false),
+                NotApplicable,
+            ),
+            (
+                other,
+                object(ResolutionTypeRef::new(other, 0)),
+                NotApplicable,
+            ),
+        ] {
+            assert_eq!(session.go_receiver_eligibility(target, value), expected);
+        }
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut evaluation = FactEvaluation::from_lexical_answer(
+            &mut session,
+            &mut hierarchy,
+            unknown,
+            ResolutionAnswer::new([unknown], [], ResolutionCompletion::Complete),
+        );
+        for depth in [0, 1] {
+            let ty = ResolutionTypeRef::new(t, depth);
+            for receiver in [
+                object(ty),
+                runtime(ty, true),
+                runtime(ty, false),
+                object(ResolutionTypeRef::new(pair, depth)),
+            ] {
+                let collision = receiver.ty().identity() == pair;
+                if !collision {
+                    assert_eq!(
+                        evaluation
+                            .session
+                            .go_receiver_eligibility(unknown, receiver),
+                        Unknown
+                    );
+                }
+                let GoMemberSearchPreparation::Ready(search) = evaluation
+                    .go_receiver_members(unknown, rows[0].lookup(), receiver, &rows, &states, None)
+                    .unwrap()
+                else {
+                    panic!("known owner frontiers must finish");
+                };
+                assert_eq!(
+                    go_member_membership(
+                        search.members.iter().map(|member| member.kind),
+                        search.rejected.iter().map(|member| member.cause),
+                        &search.search_completion,
+                    ),
+                    GoStaticMembership::Open,
+                );
+                assert!(matches!(
+                    search.method_for_satisfaction(),
+                    GoSatisfactionMember::Open(_)
+                ));
+                assert!(search.rejected.is_empty());
+                let reasons = evaluation.hierarchy.service_reasons.lock().unwrap();
+                let has_receiver_gap = |completion: &ResolutionCompletion| {
+                    reasons.iter().any(|(&id, (_, _, label))| {
+                        *label == Some(FrozenLabel::GoUnresolvedCallableReceiverType)
+                            && completion.contains_reason(
+                                ResolutionIncompleteReason::UnsupportedSemantic(id),
+                            )
+                    })
+                };
+                assert!(has_receiver_gap(&search.completion));
+                assert!(has_receiver_gap(&search.search_completion));
+                if collision {
+                    assert_eq!(search.members.len(), 2);
+                    let witness = |target| {
+                        &search
+                            .members
+                            .iter()
+                            .find(|member| member.target == target)
+                            .unwrap()
+                            .completion
+                    };
+                    assert!(has_receiver_gap(witness(unknown)));
+                    assert_eq!(witness(value_method), &ResolutionCompletion::Complete);
+                } else {
+                    // T.M still shadows Known.M even when its receiver form is lost.
+                    assert!(search.members.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
@@ -98652,6 +99363,56 @@ pub mod tests {
         assert_eq!(
             completion_without_unsupported_semantic(&completion, applicability),
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled])
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#13531: Go scalar conversions lost the type object without a member scope")]
+    fn go_scalar_conversion_projects_the_same_type_object_in_reverse() {
+        let _neutral_rules =
+            crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+                brokk_bifrost_core::analyzer::Language::Go,
+            ]);
+        let source =
+            "package p\ntype Text string\nfunc convert(s string) { x := (Text)(s); _ = x }";
+        let fixture = parsed_go_service_fixture(source, b"go-scalar-conversion");
+        let reference = go_reference_at(&fixture, source.rfind("Text").unwrap());
+        let cancellation = CancellationToken::new();
+        let answer = fixture
+            .service
+            .resolve_reference(reference, &cancellation)
+            .unwrap();
+        let &[definition] = answer.binding().targets() else {
+            panic!("expected one Text definition");
+        };
+        let slot = answer
+            .projections()
+            .iter()
+            .find(|projection| {
+                projection.kind() == BindingProjectionKind::TargetTypeOrDeclaredValueType
+            })
+            .unwrap()
+            .output_slot();
+        let frontier = answer
+            .projected_frontiers()
+            .iter()
+            .find(|f| f.slot() == slot)
+            .unwrap();
+        let value = ResolutionSlotValue::type_object(ResolutionTypeRef::new(definition, 0));
+        assert_eq!(frontier.possible_values(), &[value]);
+
+        let mut session = FactReadSession::for_preloaded_service(
+            &fixture.service,
+            &fixture.service,
+            &cancellation,
+        );
+        let mut hierarchy = HierarchyOperationArena::default();
+        let mut reverse = TypedReverseNarrowing::new(&mut session, &mut hierarchy);
+        reverse.process_binding((reference, definition)).unwrap();
+        assert_eq!(
+            reverse.slot_values_by_slot[&slot],
+            [ReverseSlotValue { slot, value }]
         );
     }
 

@@ -878,15 +878,21 @@ impl AnalyzerStore {
             {
                 continue;
             }
+            // The workspace-relative spelling of a tool path beneath the root,
+            // or `None` outside it (including through `..`) and for the root
+            // itself. Member admission and the provider digest share it.
+            let workspace_relative = |path: &Path| {
+                path.strip_prefix(&root).ok().and_then(|path| {
+                    crate::path_utils::workspace_rel_path(
+                        &crate::path_utils::workspace_relative_slash_path(path),
+                    )
+                })
+            };
             // Source availability and main-module ownership are separate roles.
             // Resolve admitted inventory once per tool member before classifying the provider.
             let mut selected_members = Vec::new();
             for (absolute, ignored) in go_tool_source_members(&package) {
-                let relative = absolute.strip_prefix(&root).ok().and_then(|path| {
-                    crate::path_utils::workspace_rel_path(
-                        &crate::path_utils::workspace_relative_slash_path(path),
-                    )
-                });
+                let relative = workspace_relative(&absolute);
                 let member = if let Some(relative) = &relative {
                     conn.prepare_cached(CANONICAL_SOURCE_SQL)?
                         .query_row(
@@ -933,7 +939,7 @@ impl AnalyzerStore {
             let provider_module_version =
                 package.module.as_ref().map(|module| module.version.clone());
             let mut gaps = Vec::new();
-            let mut dependency_gaps = Vec::new();
+            let mut non_limiting_gaps = Vec::new();
             if !source_less_provider && !package.cgo_files.is_empty() {
                 gaps.push(
                     json!({"code":"cgo_build_selection_unavailable", "evidence":package.cgo_files}),
@@ -943,7 +949,7 @@ impl AnalyzerStore {
                 gaps.push(json!({"code":"tool_package_error", "evidence":{"error":error.err,"position":error.pos,"import_stack":error.import_stack}}));
             }
             for error in &package.deps_errors {
-                dependency_gaps.push(json!({"code":"tool_dependency_error", "evidence":{"error":error.err,"position":error.pos,"import_stack":error.import_stack}}));
+                non_limiting_gaps.push(json!({"code":"tool_dependency_error", "evidence":{"error":error.err,"position":error.pos,"import_stack":error.import_stack}}));
             }
             if package.incomplete {
                 let evidence = json!({"code":"tool_incomplete", "evidence":package.import_path});
@@ -952,21 +958,39 @@ impl AnalyzerStore {
                 if package.error.is_some() || package.deps_errors.is_empty() {
                     gaps.push(evidence);
                 } else {
-                    dependency_gaps.push(evidence);
+                    non_limiting_gaps.push(evidence);
                 }
             }
             if package.name.is_empty() {
                 gaps.push(json!({"code":"missing_package_name", "evidence":package.import_path}));
             }
-            let mut provider = CanonicalHasher::new(b"bifrost-go-provider:v1");
-            provider.field("directory", package.dir.as_os_str().as_encoded_bytes());
+            // A directory inside the workspace is hashed relative to its root,
+            // so the same tree checked out elsewhere shares unit summaries. Its
+            // contents are pinned by member paths and surfaces in the summary
+            // lookup, never by the directory. A directory outside the root
+            // (module cache, GOROOT, a `../` replacement) keeps its location
+            // as its identity. Distinct labels keep the two forms apart.
+            let hash_directory = |provider: &mut CanonicalHasher, directory: &Path| {
+                if directory == root.as_path() {
+                    provider.field("workspace-directory", b"");
+                } else if let Some(relative) = workspace_relative(directory) {
+                    provider.field(
+                        "workspace-directory",
+                        crate::path_utils::workspace_relative_slash_path(&relative).as_bytes(),
+                    );
+                } else {
+                    provider.field("directory", directory.as_os_str().as_encoded_bytes());
+                }
+            };
+            let mut provider = CanonicalHasher::new(b"bifrost-go-provider:v2");
+            hash_directory(&mut provider, &package.dir);
             provider.field("standard", &[u8::from(package.standard)]);
             let mut module = package.module.as_ref();
             while let Some(current) = module {
                 provider.field("module", current.path.as_bytes());
                 provider.field("version", current.version.as_bytes());
                 provider.field("sum", current.sum.as_bytes());
-                provider.field("directory", current.dir.as_os_str().as_encoded_bytes());
+                hash_directory(&mut provider, &current.dir);
                 provider.field("main", &[u8::from(current.main)]);
                 if !source_less_provider && !current.go_mod.as_os_str().is_empty() {
                     match configuration_oid(&current.go_mod)? {
@@ -982,7 +1006,20 @@ impl AnalyzerStore {
             // instance. TestGoFiles/XTestGoFiles alone describe possible tests;
             // they do not select an internal or external test variant. Ignored
             // paths record exclusion evidence without admitting source or imports.
-            if source_less_provider {
+            // A directory replacement can contain callers even when none of its
+            // files are admitted. A module provider has no admitted member by
+            // construction, so this only records evidence and creates no files.
+            let local_replace = provider_kind == "module"
+                && package.module.as_ref().is_some_and(|module| {
+                    let Some(mut target) = module.replace.as_deref() else {
+                        return false;
+                    };
+                    while let Some(next) = target.replace.as_deref() {
+                        target = next;
+                    }
+                    target.version.is_empty()
+                });
+            if source_less_provider && !local_replace {
                 selected_members.clear();
             }
             for (absolute, ignored, relative, member) in selected_members {
@@ -1012,7 +1049,12 @@ impl AnalyzerStore {
                             .transpose()?,
                         None => None,
                     };
-                    gaps.push(match refusal {
+                    let evidence = if local_replace {
+                        &mut non_limiting_gaps
+                    } else {
+                        &mut gaps
+                    };
+                    evidence.push(match refusal {
                         Some(reason) => json!({"code":"source_admission_refused", "evidence":{
                             "path":absolute,
                             "reason":super::workspace_inputs::decode_refusal_reason(&reason)?,
@@ -1070,11 +1112,11 @@ impl AnalyzerStore {
             {
                 gaps.push(json!({"code":"missing_selected_package_source", "evidence":package.import_path}));
             }
-            // Keep dependency evidence, but consume its incompleteness only
-            // through imports of the failed providers. Unrelated declarations
-            // in this package still have complete own-source coverage.
+            // Dependency failures limit imports of the failed providers. Unread
+            // local replacement files limit reverse coverage. Neither invalidates
+            // the package itself as an import provider.
             let complete = gaps.is_empty() && context_gaps.is_empty();
-            gaps.extend(dependency_gaps);
+            gaps.extend(non_limiting_gaps);
             // `go list` reports DepsErrors in a different order on every run, and
             // the gap text is part of the publication and provider digests and of
             // every unit summary derived from it. Canonical order makes an
@@ -1093,6 +1135,14 @@ impl AnalyzerStore {
                 publication.field("provider-module-version", module_version.as_bytes());
             }
             publication.field("provider", &provider);
+            // The provider digest no longer names the checkout, but the stored
+            // `provider_directory` does. Keep the absolute directory in the
+            // publication so a context seeded from another checkout never
+            // republishes as equal and keeps that checkout's directories.
+            publication.field(
+                "provider-directory",
+                package.dir.as_os_str().as_encoded_bytes(),
+            );
             publication.field("gaps", gaps_json.as_bytes());
             publication.field("complete", &[u8::from(complete)]);
             let admitted_roles = members
@@ -2280,6 +2330,7 @@ WHERE p.provider_kind='workspace' AND f.source_role<>'ignored'
 "#
     };
 }
+pub(crate) use participating_context_files_sql;
 
 pub(crate) const CONTEXTS_FOR_FILE_SQL: &str = concat!(
     "SELECT DISTINCT c.selection_id, c.context_id, c.publication_digest, s.profile_digest ",

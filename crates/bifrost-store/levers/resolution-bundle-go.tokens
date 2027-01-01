@@ -27,3 +27,5 @@
 22617-go-generic-call-single-site
 # #22708: a file-level labeled declaration binds in a block, not in the package.
 22708-go-file-level-statement-locals
+# #23502: skip comment extras in Go resolution lowering (first_non_extra_named_child)
+23502-go-resolution-skip-comment-extras

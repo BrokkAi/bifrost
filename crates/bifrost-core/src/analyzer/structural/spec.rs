@@ -754,6 +754,31 @@ pub struct BindingSyntax {
     pub whole_match_arm_identifier: bool,
 }
 
+/// Selects the owner of a binder from its nearest scope and successive parents.
+/// The producer owns that iterative walk; the selector classifies only one
+/// candidate at a time. Unknown ownership withholds the binding and leaves
+/// intervals incomplete.
+pub trait BindingScopeSelector {
+    fn select(
+        &mut self,
+        binder: Node<'_>,
+        candidate: BindingScopeCandidate<'_>,
+    ) -> BindingScopeSelection;
+}
+
+/// The default selector: the nearest scope owns every binder.
+pub struct NearestBindingScope;
+
+impl BindingScopeSelector for NearestBindingScope {
+    fn select(
+        &mut self,
+        _binder: Node<'_>,
+        _candidate: BindingScopeCandidate<'_>,
+    ) -> BindingScopeSelection {
+        BindingScopeSelection::Use
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingCandidateVerdict {
     Binding,
@@ -1488,15 +1513,14 @@ pub trait StructuralSpec: Send + Sync + 'static {
         false
     }
 
-    /// Select the owner of a binder from its nearest scope and successive parents.
-    /// The producer owns that iterative walk; adapters classify only this candidate.
-    /// Unknown ownership withholds the binding and leaves intervals incomplete.
-    fn binding_scope_selection(
-        &self,
-        _binder: Node<'_>,
-        _candidate: BindingScopeCandidate<'_>,
-    ) -> BindingScopeSelection {
-        BindingScopeSelection::Use
+    /// The selector that picks each binder's owner while deriving one file's
+    /// lexical environment from `source`. One is made per file, so an adapter
+    /// can remember scope-wide facts it needs for many binders.
+    fn binding_scope_selector<'a>(
+        &'a self,
+        _source: &'a str,
+    ) -> Box<dyn BindingScopeSelector + 'a> {
+        Box::new(NearestBindingScope)
     }
 
     /// The declaration whose signature and body are in scope for this formal.

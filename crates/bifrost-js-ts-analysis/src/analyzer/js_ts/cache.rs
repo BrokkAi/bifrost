@@ -155,6 +155,7 @@ fn classify_ancestor_omission(
         | Reason::SymlinkToDirectory
         | Reason::DanglingSymlink
         | Reason::UnreadableSymlink
+        | Reason::SymlinkToNonRegular
         | Reason::NonRegular
         | Reason::NonUtf8Name
         | Reason::NonUtf8Directory
@@ -816,7 +817,18 @@ pub(crate) fn resolution_inputs(
                 {
                     return None;
                 }
+                // An unpopulated submodule in a revision tree: the view lists the
+                // exact entry as a gitlink and answers nothing at or below it, so
+                // every JS/TS probe there is indeterminate whatever the commit holds.
+                let opaque_gitlink = omission.reason == Reason::Unknown
+                    && !listed
+                    && kind == WorkspacePathKind::Indeterminate
+                    && omission.link_target.is_none()
+                    && omission.bounded.is_none()
+                    && omission.directory_entries.is_none()
+                    && project.proves_opaque_gitlink(&normalized);
                 match omission.reason {
+                    Reason::Unknown if opaque_gitlink => {}
                     Reason::Symlink
                         if (listed && kind == WorkspacePathKind::File)
                             || (!listed && kind == WorkspacePathKind::Refused)
@@ -831,7 +843,8 @@ pub(crate) fn resolution_inputs(
                         if !listed
                             && (kind == WorkspacePathKind::Absent
                                 || (kind == WorkspacePathKind::Refused && closed)) => {}
-                    Reason::NonRegular if !listed && kind == WorkspacePathKind::Other => {}
+                    Reason::NonRegular | Reason::SymlinkToNonRegular
+                        if !listed && kind == WorkspacePathKind::Other => {}
                     Reason::NotSupplied
                         if !listed
                             && matches!(
@@ -845,6 +858,7 @@ pub(crate) fn resolution_inputs(
                     Reason::NotSelected
                     | Reason::Symlink
                     | Reason::DanglingSymlink
+                    | Reason::SymlinkToNonRegular
                     | Reason::NonRegular
                     | Reason::NotSupplied
                     | Reason::SymlinkToDirectory
@@ -864,7 +878,11 @@ pub(crate) fn resolution_inputs(
                         &[u8::from(membership.contains_selected_source(&file)?)],
                     );
                 }
-                hasher.field("omission-kind", &observed_path_kind_digest(kind)?);
+                if opaque_gitlink {
+                    hasher.field("omission-kind", b"opaque-revision-gitlink:v1");
+                } else {
+                    hasher.field("omission-kind", &observed_path_kind_digest(kind)?);
+                }
                 hasher.field("omission-closed", &[u8::from(closed)]);
             }
         }
@@ -2828,6 +2846,7 @@ mod tests {
             (R::DanglingSymlink, "missing", true),
             (R::UnreadableSymlink, "missing", false),
             (R::NonRegular, "missing", false),
+            (R::SymlinkToNonRegular, "missing", false),
             (R::NonUtf8Name, "missing", false),
             (R::NonUtf8Directory, "missing", false),
             (R::BoundedTree, "missing", false),

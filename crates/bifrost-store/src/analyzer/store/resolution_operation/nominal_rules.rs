@@ -491,6 +491,7 @@ pub(in crate::analyzer) struct PurePackageExportProvider {
 type PackageExportMembers = for<'a, 'b> fn(
     &SelectedResolutionOperation<'a, 'b>,
     super::SelectedResolutionMountOrdinal,
+    &str,
     super::SemanticId,
     &CancellationToken,
 ) -> Result<
@@ -1150,10 +1151,11 @@ fn family_package_export_mounts() -> ImportTargetMounts {
 fn selected_package_export_members(
     operation: &SelectedResolutionOperation<'_, '_>,
     ordinal: super::SelectedResolutionMountOrdinal,
+    package: &str,
     lookup: super::SemanticId,
     cancellation: &CancellationToken,
 ) -> Result<Option<std::sync::Arc<[crate::analyzer::resolution::LoweredPackageMember]>>> {
-    match operation.jvm_package_members_for_lookup(ordinal, lookup, cancellation)? {
+    match operation.jvm_package_members_in(ordinal, package, lookup, cancellation)? {
         super::package_context::SelectedPackageRows::Ready(members) => Ok(Some(members)),
         super::package_context::SelectedPackageRows::Cancelled => Ok(None),
     }

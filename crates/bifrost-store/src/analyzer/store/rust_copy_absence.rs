@@ -178,7 +178,6 @@ impl AnalyzerStore {
             ])?;
             let mut item_free_macro = super::rust_drop_inventory::census_item_free_macro(
                 conn,
-                snapshots.get("rust"),
                 *owning_unit,
                 selected_stdlib_revision,
             );

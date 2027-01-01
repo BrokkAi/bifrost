@@ -6010,7 +6010,9 @@ fn member_owner_unnameable_at(
     for trait_definition in traits {
         match typed.rust_trait_nameable_at(trait_definition, reference, cancellation)? {
             RustImplementedTraits::Traits(nameable) if nameable.is_empty() => {}
-            RustImplementedTraits::Traits(_) | RustImplementedTraits::Unplaced => {
+            RustImplementedTraits::Traits(_)
+            | RustImplementedTraits::Undecided(_)
+            | RustImplementedTraits::Unplaced => {
                 return Ok(false);
             }
             RustImplementedTraits::Cancelled => return Ok(false),

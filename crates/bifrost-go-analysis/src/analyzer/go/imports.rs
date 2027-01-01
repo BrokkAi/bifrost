@@ -1018,7 +1018,8 @@ mod tests {
                 |project, (path, source)| project.file(*path, *source),
             )
             .build();
-        let analyzer = crate::analyzer::go::imports::GoAnalyzer::new(project.project_dyn());
+        let analyzer =
+            crate::analyzer::go::imports::GoAnalyzer::new(project.certified_project_dyn());
         (project, analyzer)
     }
 
@@ -2253,6 +2254,9 @@ mod tests {
                         std::sync::Arc::default(),
                     ),
                 )
+            }
+            fn configuration_listing_omissions_complete(&self) -> bool {
+                true
             }
             fn analyzable_files(
                 &self,

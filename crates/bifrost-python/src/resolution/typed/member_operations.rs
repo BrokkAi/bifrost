@@ -15,14 +15,29 @@ fn callee(call: Node<'_>) -> Option<Node<'_>> {
         .map(python_unwrap_parenthesized)
 }
 
-fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberApi {
+    Ordinary(PythonMemberForm),
+    Hasattr,
+    Dataclass,
+}
+
+fn named_form(node: Node<'_>, source: &str) -> Option<MemberApi> {
     let name = match node.kind() {
         "identifier" => node,
         "attribute" => node.child_by_field_name("attribute")?,
         _ => return None,
     };
-    match name.utf8_text(source.as_bytes()).ok()? {
-        "getattr" => Some(PythonMemberForm::Getattr),
+    let spelling = name.utf8_text(source.as_bytes()).ok()?;
+    // Python normalizes identifier tokens, including reflective read APIs.
+    // Keep write recognition aligned with setter_object's operand selection.
+    match brokk_bifrost_core::text_utils::nfkc_normalize(spelling).as_ref() {
+        "hasattr" => return Some(MemberApi::Hasattr),
+        "getattr" => return Some(MemberApi::Ordinary(PythonMemberForm::Getattr)),
+        _ => {}
+    }
+    match spelling {
+        "dataclass" => return Some(MemberApi::Dataclass),
         "setattr" => Some(PythonMemberForm::Setattr),
         "delattr" => Some(PythonMemberForm::Delattr),
         // The object may be an unbound type (`object.__setattr__(x, ...)`) or
@@ -49,6 +64,7 @@ fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
         }
         _ => None,
     }
+    .map(MemberApi::Ordinary)
 }
 
 /// `getattr` for the binding `g` in `from m import getattr as g`. Any module may
@@ -137,10 +153,12 @@ fn form_source<'tree>(node: Node<'tree>, source: &str) -> Option<(Node<'tree>, b
 
 /// The form that a reader selected by `form_source` takes from a name holding
 /// `form`. Of the member APIs, only `patch` has an `object` attribute that is one.
-fn taken_form(form: PythonMemberForm, through_object: bool) -> Option<PythonMemberForm> {
+fn taken_form(form: MemberApi, through_object: bool) -> Option<MemberApi> {
     match (form, through_object) {
         (form, false) => Some(form),
-        (PythonMemberForm::PatchPath, true) => Some(PythonMemberForm::PatchObject),
+        (MemberApi::Ordinary(PythonMemberForm::PatchPath), true) => {
+            Some(MemberApi::Ordinary(PythonMemberForm::PatchObject))
+        }
         (_, true) => None,
     }
 }
@@ -406,6 +424,7 @@ fn dictionary_use(node: Node<'_>, source: &str, hazards: &PythonDynamicHazards) 
             }
         }
         "dictionary_splat" | "expression_statement" | "interpolation" => DictionaryUse::Read,
+        "type" if crate::syntax::python_annotation_discards_value(parent) => DictionaryUse::Read,
         "comparison_operator" if comparison_only_reads(value, parent, source, hazards) => {
             DictionaryUse::Read
         }
@@ -617,7 +636,7 @@ pub(super) fn produce(
     }
     // Edges come only from direct assignment events. Rebinding does not prove that
     // an alias is live; all of these observations still need forward selection.
-    let mut aliases: HashMap<BoundName, Vec<PythonMemberForm>> = HashMap::default();
+    let mut aliases: HashMap<BoundName, Vec<MemberApi>> = HashMap::default();
     // Each edge holds the flag of `form_source`.
     let mut edges: HashMap<BoundName, Vec<(BoundName, bool)>> = HashMap::default();
     // The two rules of the store's `lexical_parent`: a directive redirects reads
@@ -769,7 +788,13 @@ pub(super) fn produce(
                     top_level,
                 });
         }
-        if python_node_is_in_annotation(node) {
+        // Unevaluated annotations write nothing. An evaluated annotation runs
+        // when its owner executes, like a statement. A simple name's or a
+        // def's annotation then escapes into `__annotations__`, as with
+        // `x: obj.__dict__` or `x: C.__setattr__`; any other is dropped.
+        if python_node_is_in_annotation(node)
+            && !crate::syntax::python_node_is_in_evaluated_annotation(node, t.future_annotations)
+        {
             continue;
         }
         let module =
@@ -890,11 +915,16 @@ pub(super) fn produce(
                     && comparison_only_reads(value, parent, t.p.source, hazards))
                     || (parent.kind() == "call"
                         && parent.child_by_field_name("function") == Some(value))
+                    // A dropped annotation value retains nothing.
+                    || crate::syntax::python_annotation_discards_value(parent)
             })
         {
             // A setter that is not called here can write any name later.
             observations.push((
-                named_form(node, t.p.source).expect("setter form"),
+                match named_form(node, t.p.source) {
+                    Some(MemberApi::Ordinary(form)) => form,
+                    _ => unreachable!("setter form"),
+                },
                 Some(object),
                 node,
                 PythonMemberNames::Any,
@@ -952,6 +982,79 @@ pub(super) fn produce(
                     }
                 }
             }
+            // Lower separately from ordinary setters: the class is the first
+            // positional argument, and no argument supplies the member names.
+            if forms.contains(&MemberApi::Dataclass) {
+                let args = call_arguments(node);
+                let mut receiver = actual(&args, 0, None, t.p.source);
+                // With only option keywords the call returns a factory, and the
+                // class comes from whatever applies it. Any other argument
+                // shape, such as a spread or `_cls=`, may supply the class
+                // itself, so its receiver stays unknown.
+                let options = crate::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS
+                    .iter()
+                    .find(|entry| entry.module == "dataclasses" && entry.member == "dataclass")
+                    .and_then(|entry| entry.call_keywords)
+                    .expect("dataclass call options");
+                let factory = receiver.is_none()
+                    && args.iter().all(|arg| {
+                        arg.kind() == "keyword_argument"
+                            && arg
+                                .child_by_field_name("name")
+                                .and_then(|name| name.utf8_text(t.p.source.as_bytes()).ok())
+                                .is_some_and(|name| options.contains(&name))
+                    });
+                let mut discarded = false;
+                if factory {
+                    match consumer(node) {
+                        // The decorator path owns `@dataclass(...)`, and a
+                        // dropped factory never runs.
+                        Some((_, parent))
+                            if matches!(parent.kind(), "decorator" | "expression_statement")
+                                || crate::syntax::python_annotation_discards_value(parent) =>
+                        {
+                            discarded = true;
+                        }
+                        // The factory's own parameter takes `cls=` too.
+                        Some((value, outer))
+                            if outer.kind() == "call"
+                                && outer.child_by_field_name("function") == Some(value) =>
+                        {
+                            receiver = actual(&call_arguments(outer), 0, Some("cls"), t.p.source);
+                        }
+                        _ => {}
+                    }
+                }
+                if !discarded {
+                    // An escaped factory can later decorate an unknown class.
+                    let generated = crate::intrinsics::DATACLASS_GENERATED_MEMBERS
+                        .iter()
+                        .map(|name| {
+                            t.p.facts
+                                .intern_name(&mut t.p.names, name)
+                                .expect("generated member name")
+                        })
+                        .collect();
+                    observations.push((
+                        PythonMemberForm::Setattr,
+                        receiver,
+                        node,
+                        PythonMemberNames::Exact(generated),
+                    ));
+                }
+            }
+            // Only nominate dynamic hasattr reads. Literal names have their
+            // own callee proof for builtins.getattr, which cannot prove hasattr.
+            let hasattr_only = forms.contains(&MemberApi::Hasattr)
+                && !forms.contains(&MemberApi::Ordinary(PythonMemberForm::Getattr));
+            let mut forms: Vec<_> = forms
+                .into_iter()
+                .filter_map(|api| match api {
+                    MemberApi::Ordinary(form) => Some(form),
+                    MemberApi::Hasattr if hasattr_only => Some(PythonMemberForm::Getattr),
+                    MemberApi::Hasattr | MemberApi::Dataclass => None,
+                })
+                .collect();
             forms.sort_unstable_by_key(|form| match form {
                 PythonMemberForm::Getattr => 0,
                 PythonMemberForm::Setattr => 1,
@@ -997,6 +1100,16 @@ pub(super) fn produce(
                     _ => None,
                 };
                 let name = actual(&args, usize::from(!path), name_keyword, t.p.source);
+                if form == PythonMemberForm::Getattr
+                    && hasattr_only
+                    && name.is_some_and(|name| {
+                        PYTHON_STRUCTURAL_SPEC
+                            .string_literal_value(name, t.p.source)
+                            .is_some()
+                    })
+                {
+                    continue;
+                }
                 let receiver = (!path)
                     .then(|| {
                         actual(
@@ -1051,9 +1164,23 @@ pub(super) fn produce(
             .then(|| callee(node).and_then(|callee| callee_binding_reference(t, callee)))
             .flatten();
         for (form, receiver, name, names) in observations {
+            // A named expression yields its RHS. Keep the read on that
+            // expression, never on the target it is about to bind.
+            let receiver = match receiver {
+                Some(value)
+                    if form == PythonMemberForm::Getattr
+                        && !matches!(names, PythonMemberNames::Exact(_))
+                        && value.kind() == "named_expression" =>
+                {
+                    assigned_value(value, &mut values).or(receiver)
+                }
+                _ => receiver,
+            };
+            // Produce the receiver first: an evaluated assignment annotation
+            // is typed only after this pass, so its reference may not exist yet.
+            let receiver_slot = receiver.map(|receiver| t.expression(receiver));
             let mut receiver_reference =
                 receiver.and_then(|receiver| reference(t, python_unwrap_parenthesized(receiver)));
-            let receiver_slot = receiver.map(|receiver| t.expression(receiver));
             let site = t.p.site(
                 operation,
                 t.scopes[&operation.id()],

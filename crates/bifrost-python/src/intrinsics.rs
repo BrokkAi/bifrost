@@ -23,6 +23,34 @@ pub struct MemberPreservingClassDecorator {
     pub preserves_bases: bool,
 }
 
+/// Members CPython dataclasses may generate or replace, including slot
+/// reconstruction and ABC updates. Field-specific defaults are excluded.
+pub const DATACLASS_GENERATED_MEMBERS: &[&str] = &[
+    "__init__",
+    "__repr__",
+    "__eq__",
+    "__lt__",
+    "__le__",
+    "__gt__",
+    "__ge__",
+    "__hash__",
+    "__setattr__",
+    "__delattr__",
+    "__match_args__",
+    "__doc__",
+    "__replace__",
+    "__dataclass_fields__",
+    "__dataclass_params__",
+    "__abstractmethods__",
+    "__slots__",
+    "__getstate__",
+    "__setstate__",
+    "__weakref__",
+    "__qualname__",
+    "__annotate__",
+    "__annotations__",
+];
+
 /// Class decorators whose admitted stdlib identity preserves existing members.
 /// The applied form must be recorded per entry; any unrecorded form is
 /// unsupported. `preserves_bases` marks the entries the hierarchy walk may use

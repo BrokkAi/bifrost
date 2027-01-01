@@ -291,6 +291,18 @@ Each correlated row has `operator: "correlate"`, `domain: "correlated"`, `relati
 
 When both queries return rows, it returns each of them as a `cross_domain` row with `operator: "require_both"` and `domain` set to `code` or `configuration`; each carries one input row (a code reference or a whole configuration fact) and no `relation` or `key`. When either query returns nothing, the answer is empty. It never pairs rows, so satisfying both predicates does not claim that any code row and configuration row are related.
 
+The `code` input of `require_both` may instead be a `dependency_evidence` query, for any ecosystem that publishes those rows:
+
+<!-- code-query-test:rql:require-both-dependency -->
+```lisp
+(require-both
+  :code (dependency-evidence :ecosystem maven :package "org.example:widget"
+          :kinds [locked] :version-range "[1.0.0,1.1.0)")
+  :configuration (configuration-facts :format properties :key "db.url"))
+```
+
+Each dependency row then has `domain: "code"`, sets `dependency_id` to the dependency row's own `id`, and has the lockfile or manifest as its `path`. The result says that the configuration fact exists and that some project in the workspace has the dependency. It does not say that this project owns the configuration file. If the dependency evidence is incomplete, the result stays incomplete.
+
 Neither operator turns a gap into a clean answer. These diagnostics have `incomplete` impact:
 
 - `cross_domain_binding_unproven`: a bound call did not resolve to its callee with proof.

@@ -699,6 +699,43 @@ nested module members, local imports, parameters, rebound names, and computed
 callees all count. A method call constrains its arguments, not its receiver, so
 `if x.is_ready()` leaves the class set of `x` unchanged.
 
+Python also applies this rule to ordinary calls nested in a tested expression,
+including wrappers like `bool(p(v))` and assignments like `(ok := p(v))`. Each
+comparison tests its two adjacent operands, even in a chain. For a recognized
+`isinstance`, `hasattr`, or exact class test, only calls inside the value being
+tested count. Even a modeled helper under a wrapper or comparison adds only
+uncertainty on both arms. It cannot narrow through the surrounding expression.
+Receivers are excluded. A spread over a literal display hands over what the
+display lists: `*` over a tuple, list or set passes its elements, `*` over a
+dict passes its keys, and `**` over a dict passes its values, including through
+spreads nested in the display, so `p(*(v,))` and `p(**{"k": v})` constrain `v`.
+For `**`, a later entry with the same plain string key replaces an earlier one.
+Any other spread, such as `p(*args)`, `p(**kw)` or `p(*xs)` after `xs = (v,)`,
+may hold any binding. It constrains every binding of the function that some path from
+the point where the call returned reaches the decision without assigning. A
+display element without an exact source counts as such a spread. The argument
+is the binding it still equals at the decision. An argument that copies from several reads, as in
+`p(v or w)` or `p(v if flag else w)`, equals no single binding there, so each
+binding it was read from is kept if some path from its read, through the point
+where the call returned, reaches the decision without assigning that binding.
+This is decided for each decision on its own. A call that runs on only some
+paths through the condition, as in `bool(p(v) if flag else True)` or a
+comprehension body that may run zero times, is covered by the same rule: the
+path must pass through the point where the call returned. `check(p(v), (v :=
+A()))` therefore leaves the new `v` alone.
+
+After `ok = p(v)`, a decision that reads `ok` in its condition may depend on
+the result of `p(v)`. The analysis follows local copies and reassignments
+statically, including reads such as `hasattr(w, ok)`. It leaves the class set
+of each possible argument (both `v` and `w` for `p(v or w)`) incomplete if
+a path from its read to the decision preserves that argument. Reassigning
+`v` ends the effect on that path. Reassigning the saved name alone does
+not end it, so the result can conservatively remain incomplete. A saved call
+with a spread the analysis cannot list, as in `ok = p(*args)`, constrains every
+binding that survives from the call's return to the decision, so `v = A()`
+between the two leaves `v` complete.
+Fields, module globals, mutable captures and calls in lambda bodies are excluded.
+
 ### Python module-global seeds and `with` suppression
 
 These rules define observable Python analyzer behavior, so they belong in this

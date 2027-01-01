@@ -78,7 +78,7 @@ pub(crate) fn symbol_tool_descriptors(render_line_numbers: bool) -> Vec<Value> {
     descriptors.push(rename_symbol_descriptor());
     descriptors.push(tool_descriptor(
         "usage_graph",
-        "Build a rooted caller->callee reference graph. With paths, declarations in those files are roots and depth bounds outbound expansion; without paths, every workspace declaration is a root and depth 1 is the complete workspace graph. This is a batch analysis, not a normal file-localization lookup. Each edge carries its reference locations as a `sites` array of {path, line} (1-based), so you can map call sites without re-scanning; the site count equals the edge weight. Optional scope_obligations lists {code, message} assumptions relative to which the graph is complete; these are not incompleteness. Edges reuse scan-usage resolution; symbols whose call sites exceed the enumeration guardrail are listed under truncated_symbols with their inbound edges omitted.",
+        "Build a rooted caller->callee reference graph. With paths, declarations in those files are roots and depth bounds outbound expansion; without paths, the whole workspace is rooted and depth 1 is the complete workspace graph. Roots and nodes are non-synthetic classes and callables plus Java module descriptors (the module-info.java file scope) only. Fields are never nodes, so complete makes no claim about field references; use scan_usages_by_location for a field. Unless include_tests is true, test files supply no outgoing references and a test file selected by paths supplies no roots; without paths, test-file declarations can still appear as nodes. Check incomplete_reasons and file_notes for files the graph left out. This is a batch analysis, not a normal file-localization lookup. Each edge carries its reference locations as a `sites` array of {path, line} (1-based), so you can map call sites without re-scanning; the site count equals the edge weight. Optional scope_obligations lists {code, message} assumptions relative to which the graph is complete; these are not incompleteness. Edges reuse scan-usage resolution; symbols whose call sites exceed the enumeration guardrail are listed under truncated_symbols with their inbound edges omitted.",
         json!({
             "type": "object",
             "properties": {
@@ -95,7 +95,7 @@ pub(crate) fn symbol_tool_descriptors(render_line_numbers: bool) -> Vec<Value> {
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional project-relative files, directories, or glob patterns whose declarations are graph roots. A directory contributes every file under it. A selector that names no workspace file or directory is reported in incomplete_reasons. Omit to make every workspace declaration a root."
+                    "description": "Optional project-relative files, directories, or glob patterns whose declarations are graph roots. A directory contributes every file under it. A selector that names no workspace file or directory is reported in incomplete_reasons. Omit to root the graph at the whole workspace; the tool description lists which declarations become roots."
                 },
                 "depth": {
                     "type": "integer",

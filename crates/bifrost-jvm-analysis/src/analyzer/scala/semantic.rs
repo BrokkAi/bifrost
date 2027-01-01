@@ -40,7 +40,7 @@ use tree_sitter::Node;
 
 use crate::analyzer::scala::case_block_is_partial_function;
 
-use crate::analyzer::scala::scalar::scala_scalar_literal_value_kind;
+use crate::analyzer::scala::scalar::{ScalaScalarShadows, scala_scalar_literal_value_kind};
 
 use crate::analyzer::scala::scalar::scala_scalar_type_for_definition;
 
@@ -99,7 +99,7 @@ use brokk_bifrost_core::analyzer::tree_walk::try_walk_named_tree_preorder;
 
 use brokk_bifrost_core::analyzer::tree_walk::first_named_child_of_kind;
 
-use brokk_bifrost_core::analyzer::tree_walk::named_children;
+use brokk_bifrost_core::analyzer::tree_walk::{named_children, non_comment_named_children};
 
 use brokk_bifrost_core::analyzer::tree_walk::subtree_contains;
 
@@ -326,11 +326,25 @@ impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
             .iter()
             .map(|spec| (spec.callable.id(), spec.id))
             .collect::<HashMap<_, _>>();
-        let adaptations = ScalaAdaptationCatalog::collect(
-            prepared.source(),
-            prepared.tree().root_node(),
+        let (shadows, adaptations) = match lowering_prepasses(
+            file,
+            prepared,
             &procedure_targets,
-        );
+            budget,
+            cancellation,
+            initial_work,
+        )?
+        .into_lowering_input()
+        {
+            ProcedureLoweringInput::Complete {
+                value,
+                initial_work: work,
+            } => {
+                initial_work = work;
+                value
+            }
+            ProcedureLoweringInput::Stopped(outcome) => return Ok(outcome),
+        };
         lower_procedure_batch(
             &specs,
             initial_work,
@@ -343,12 +357,51 @@ impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
                     staged_budget,
                     cancellation,
                     semantic_model_overlay.clone(),
+                    &shadows,
                     &adaptations,
                     &structural_node_index,
                 )
             },
         )
     }
+}
+
+/// The per-file scalar-shadow and adaptation prepasses that every procedure
+/// reads, charged one nested entry per visited node after `prior` work, and
+/// stopped on cancellation, as Kotlin's property index is.
+fn lowering_prepasses<'tree>(
+    file: &ProjectFile,
+    prepared: &'tree PreparedSyntaxTree,
+    procedure_targets: &HashMap<usize, ProcedureId>,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    prior: SemanticWork,
+) -> Result<
+    ProcedureInventoryOutcome<(ScalaScalarShadows, ScalaAdaptationCatalog<'tree>)>,
+    SemanticProviderError,
+> {
+    let root = prepared.tree().root_node();
+    let mut inventory =
+        ProcedureInventoryBuilder::new(file, prepared.dialect(), root, "scala-source", budget)?;
+    if let Err(stop) = inventory.observe_additional_work(prior) {
+        return Ok(stop.into_outcome());
+    }
+    let mut charge = || charge_prepass(&mut inventory, cancellation);
+    let collected =
+        ScalaScalarShadows::collect_charged(prepared, &mut charge).and_then(|shadows| {
+            ScalaAdaptationCatalog::collect_charged(
+                prepared.source(),
+                root,
+                procedure_targets,
+                &mut charge,
+            )
+            .map(|adaptations| (shadows, adaptations))
+        });
+    Ok(match collected {
+        Ok(value) => inventory.complete(value),
+        Err(ProcedureInventoryPrepassStop::Budget(stop)) => stop.into_outcome(),
+        Err(ProcedureInventoryPrepassStop::Cancelled) => inventory.cancelled(),
+    })
 }
 
 fn scala_capabilities() -> SemanticCapabilities {
@@ -762,6 +815,7 @@ struct LoweringContext<'tree, 'targets, 'catalog> {
     session: ProcedureLoweringSession<'targets>,
     operand_obligations: OperandObligationAccount,
     semantic_model_overlay: Option<Arc<SemanticModelOverlay>>,
+    shadows: &'catalog ScalaScalarShadows,
     adaptations: &'catalog ScalaAdaptationCatalog<'tree>,
     callable: Node<'tree>,
     procedure_kind: ProcedureKind,
@@ -995,12 +1049,14 @@ struct LocalBinding {
     runtime_class: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_procedure<'tree>(
     prepared: &'tree PreparedSyntaxTree,
     spec: &ProcedureSpec<'tree>,
     budget: &SemanticBudget,
     cancellation: &CancellationToken,
     semantic_model_overlay: Option<Arc<SemanticModelOverlay>>,
+    shadows: &ScalaScalarShadows,
     adaptations: &ScalaAdaptationCatalog<'tree>,
     structural_node_index: &StructuralNodeIndex,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), ScalaLoweringError> {
@@ -1028,6 +1084,7 @@ fn lower_procedure<'tree>(
         structural_node_index,
         session,
         semantic_model_overlay,
+        shadows,
         adaptations,
         callable: spec.callable,
         procedure_kind: spec.kind,
@@ -1380,7 +1437,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 .then(|| node.child_by_field_name("type"))
                 .flatten()
                 && let Some(scalar_type) =
-                    scala_scalar_type_for_type(self.prepared.source(), type_node)
+                    scala_scalar_type_for_type(self.shadows, self.prepared.source(), type_node)
             {
                 self.scalar_types.insert(value, scalar_type);
             }
@@ -1468,7 +1525,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                     SemanticValueKind::Local,
                 )?;
                 if let Some(scalar_type) =
-                    scala_scalar_type_for_definition(self.prepared.source(), node)
+                    scala_scalar_type_for_definition(self.shadows, self.prepared.source(), node)
                 {
                     self.scalar_types.insert(value, scalar_type);
                 }
@@ -4435,8 +4492,12 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         let source = self.prepared.source();
         if scala_constructed_type_node(initializer).is_some_and(|constructed| {
             scala_type_nodes_have_same_identity(declared, constructed, source)
-        }) || scala_literal_has_declared_identity_type(declared, initializer, source)
-        {
+        }) || scala_literal_has_declared_identity_type(
+            self.shadows,
+            declared,
+            initializer,
+            source,
+        ) {
             return true;
         }
         let Some(declared_identity) = scala_type_identity(declared, source) else {
@@ -4742,7 +4803,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
         let source = self.prepared.source();
         scala_constructed_type_node(node).is_some_and(|constructed| {
             scala_type_nodes_have_same_identity(declared, constructed, source)
-        }) || scala_literal_has_declared_identity_type(declared, node, source)
+        }) || scala_literal_has_declared_identity_type(self.shadows, declared, node, source)
             // A type parameter or a second parameter list can make the
             // declared result type depend on the application, which this
             // file-local inference does not model.
@@ -6625,7 +6686,7 @@ fn scala_constructed_type_node(node: Node<'_>) -> Option<Node<'_>> {
         _ => return None,
     };
     instance.child_by_field_name("type").or_else(|| {
-        named_children(instance).into_iter().find(|child| {
+        non_comment_named_children(instance).find(|child| {
             !matches!(
                 child.kind(),
                 "arguments" | "template_body" | "block" | "indented_block"
@@ -6679,7 +6740,7 @@ fn scala_structured_type_identity(
                         .child_by_field_name("type")
                         .or_else(|| current.child_by_field_name("function"))?;
                     let arguments = current.child_by_field_name("type_arguments")?;
-                    let argument_nodes = named_children(arguments);
+                    let argument_nodes = non_comment_named_children(arguments).collect::<Vec<_>>();
                     if argument_nodes.is_empty() {
                         return None;
                     }
@@ -6695,8 +6756,7 @@ fn scala_structured_type_identity(
                     frames.push(ScalaStructuredTypeFrame::Visit(base));
                 }
                 "annotated_type" => {
-                    let types = named_children(current)
-                        .into_iter()
+                    let types = non_comment_named_children(current)
                         .filter(|child| child.kind() != "annotation")
                         .collect::<Vec<_>>();
                     let [base] = types.as_slice() else {
@@ -6738,7 +6798,7 @@ fn scala_structured_named_type(
                 path.push(segment.to_owned());
             }
             "stable_identifier" | "stable_type_identifier" | "field_expression" => {
-                let mut children = named_children(current);
+                let mut children = non_comment_named_children(current).collect::<Vec<_>>();
                 children.reverse();
                 stack.extend(children);
             }
@@ -6770,6 +6830,7 @@ fn callable_has_simple_parameter_shape(callable: Node<'_>) -> bool {
 }
 
 fn scala_literal_has_declared_identity_type(
+    shadows: &ScalaScalarShadows,
     declared: Node<'_>,
     expression: Node<'_>,
     source: &str,
@@ -6785,7 +6846,7 @@ fn scala_literal_has_declared_identity_type(
     {
         return true;
     }
-    let Some(declared_scalar) = scala_scalar_type_for_type(source, declared) else {
+    let Some(declared_scalar) = scala_scalar_type_for_type(shadows, source, declared) else {
         return false;
     };
     let Some(literal_scalar) = scala_scalar_type_for_literal(source, expression) else {
@@ -7005,7 +7066,7 @@ fn scala_array_element_type_node<'tree>(node: Node<'tree>, source: &str) -> Opti
         return None;
     }
     let arguments = node.child_by_field_name("type_arguments")?;
-    named_children(arguments).into_iter().next()
+    non_comment_named_children(arguments).next()
 }
 
 /// The binder and its written type in a `case name: T =>` pattern.
@@ -8265,5 +8326,128 @@ mod temporary_census_tests {
             "{:?}",
             procedure.strict_temporary_census()
         );
+    }
+}
+
+#[cfg(test)]
+mod prepass_budget_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::model::LanguageDialect;
+    use brokk_bifrost_core::analyzer::prepared_syntax::{
+        PreparedSourceOrigin, PreparedSyntaxSource,
+    };
+
+    /// Both per-file prepasses charge one nested entry per visited node, and
+    /// the adaptation catalog also per import, given and class it resolves
+    /// after the walk, all after the prior lowering work. A tight limit stops them inside
+    /// either walk or those loops, and cancellation stops them before any node.
+    #[test]
+    fn lowering_prepasses_stop_on_budget_and_cancellation() {
+        const SOURCE: &str = "import scala.{Int => I}\n\
+            object Outer { object Inner { val x: I = 1 } }\n\
+            import Outer.Inner.x\n\
+            object Example {\n\
+              type Long = String\n\
+              implicit def show(value: I): String = value.toString\n\
+              implicit class Rich(val value: I) { def twice: I = value }\n\
+              class Meters(val value: I) extends AnyVal\n\
+              given Conversion[Long, I] = (s: Long) => 0\n\
+              def run(t: I): String = { val y: I = x; y.toString }\n\
+            }\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::scala::language::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(SOURCE, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let prepared = PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(SOURCE)),
+            tree,
+            brokk_bifrost_core::text_utils::compute_line_starts(SOURCE),
+            LanguageDialect::Standard(Language::Scala),
+            PreparedSourceOrigin::Disk,
+        );
+        let file = ProjectFile::new(std::env::temp_dir(), "Example.scala");
+        let targets = HashMap::default();
+        let prior = SemanticWork {
+            nested_entries: 3,
+            ..SemanticWork::default()
+        };
+        let limited = |nested_entries| {
+            SemanticBudget::new(SemanticWork {
+                nested_entries,
+                ..SemanticWork::uniform(usize::MAX)
+            })
+            .unwrap()
+        };
+        let run = |budget: &SemanticBudget, cancellation: &CancellationToken| {
+            lowering_prepasses(&file, &prepared, &targets, budget, cancellation, prior).unwrap()
+        };
+
+        let mut shadow_nodes = 0_usize;
+        let Ok(_) = ScalaScalarShadows::collect_charged(&prepared, &mut || {
+            shadow_nodes += 1;
+            Ok::<_, std::convert::Infallible>(())
+        });
+        let mut catalog_nodes = 0_usize;
+        let Ok(_) = ScalaAdaptationCatalog::collect_charged(
+            prepared.source(),
+            prepared.tree().root_node(),
+            &targets,
+            &mut || {
+                catalog_nodes += 1;
+                Ok::<_, std::convert::Infallible>(())
+            },
+        );
+        let mut walk_nodes = 0_usize;
+        brokk_bifrost_core::analyzer::tree_walk::walk_named_tree_preorder(
+            prepared.tree().root_node(),
+            true,
+            |_| {
+                walk_nodes += 1;
+                brokk_bifrost_core::analyzer::tree_walk::WalkControl::Continue
+            },
+        );
+        // After the walk the catalog charges once per item: two imports, one
+        // given, and two classes in each of its two class passes.
+        let resolution_steps = catalog_nodes - walk_nodes;
+        assert!(
+            shadow_nodes > 1 && resolution_steps == 7,
+            "shadow {shadow_nodes}, catalog {catalog_nodes}, walk {walk_nodes}"
+        );
+        let needed = prior.nested_entries + shadow_nodes + catalog_nodes;
+
+        let ProcedureInventoryOutcome::Complete { initial_work, .. } =
+            run(&SemanticBudget::producer(), &CancellationToken::default())
+        else {
+            panic!("unbounded prepasses must complete");
+        };
+        assert_eq!(initial_work.nested_entries, needed);
+        assert!(matches!(
+            run(&limited(needed), &CancellationToken::default()),
+            ProcedureInventoryOutcome::Complete { .. }
+        ));
+        // One entry short stops in the catalog's resolution passes, one
+        // past the prior inside the shadow walk, and one past the shadow walk
+        // inside the catalog walk.
+        let shadowed = prior.nested_entries + shadow_nodes;
+        for limit in [needed - 1, prior.nested_entries + 1, shadowed + 1] {
+            let ProcedureInventoryOutcome::ExceededBudget { exceeded, work } =
+                run(&limited(limit), &CancellationToken::default())
+            else {
+                panic!("limit {limit} must stop the prepasses");
+            };
+            assert_eq!(exceeded.dimension(), SemanticBudgetDimension::NestedEntries);
+            assert_eq!(work.nested_entries, limit + 1);
+        }
+
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let ProcedureInventoryOutcome::Cancelled { work } =
+            run(&SemanticBudget::producer(), &cancelled)
+        else {
+            panic!("a cancelled request must stop the prepasses");
+        };
+        assert_eq!(work.nested_entries, prior.nested_entries);
     }
 }

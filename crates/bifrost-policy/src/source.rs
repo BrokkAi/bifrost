@@ -874,13 +874,21 @@ pub(crate) fn required_policy_schema_for_selector(
     };
     let mut pending = vec![&query.plan];
     while let Some(plan) = pending.pop() {
+        // Validation admits no other file-fact rows as the code input.
+        if matches!(
+            &plan.source,
+            brokk_bifrost_rql_api::query::CodeQueryPlanSource::RequireBoth(requirement)
+                if requirement.code.source.uses_only_file_facts()
+        ) {
+            return super::schema::REQUIRE_BOTH_DEPENDENCY_SCHEMA_VERSION;
+        }
         if plan.steps.iter().any(|step| {
             matches!(
                 step,
                 brokk_bifrost_rql_api::query::QueryStep::FileTargetOwnershipOf
             )
         }) {
-            return super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION;
+            required = required.max(super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION);
         }
         if plan.steps.iter().any(|step| {
             matches!(step, brokk_bifrost_rql_api::query::QueryStep::ResolvedValue(filter) if filter.access.is_some())
@@ -893,7 +901,12 @@ pub(crate) fn required_policy_schema_for_selector(
 }
 
 pub(crate) fn selector_schema_feature(version: u32) -> (&'static str, &'static str) {
-    if version >= super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION {
+    if version >= super::schema::REQUIRE_BOTH_DEPENDENCY_SCHEMA_VERSION {
+        (
+            "require-both-dependency-schema-version",
+            "require-both dependency evidence",
+        )
+    } else if version >= super::schema::FILE_TARGET_OWNERSHIP_SCHEMA_VERSION {
         (
             "file-target-ownership-schema-version",
             "file target ownership",
@@ -9032,6 +9045,34 @@ mod tests {
     }
 
     #[test]
+    fn require_both_dependency_evidence_requires_schema_ten() {
+        let policy = |code: &str| {
+            format!(
+                r#"(policy :id "test.require-both" :name "Both" :message "M" :severity warning
+          :analysis (analysis :type assertion
+            (bind :name both :query (rql (require-both :code {code}
+              :configuration (configuration-facts :format xml))))))"#
+            )
+        };
+        assert_eq!(
+            parse(&policy("(language java (call))"))
+                .unwrap()
+                .schema_resolution()
+                .version,
+            1
+        );
+        let source = policy("(dependency-evidence :ecosystem maven :kinds [locked])");
+        assert_eq!(parse(&source).unwrap().schema_resolution().version, 10);
+        let pinned =
+            |version| source.replacen("(policy", &format!("(policy :schema-version {version}"), 1);
+        assert_eq!(
+            parse(&pinned(9)).unwrap_err().diagnostic.code,
+            "require-both-dependency-schema-version"
+        );
+        assert_eq!(parse(&pinned(10)).unwrap().schema_resolution().version, 10);
+    }
+
+    #[test]
     fn guard_operand_assumption_requires_its_schema() {
         let base = r#"(policy :id "test.text" :name "Test" :message "M" :severity warning
           :analysis (analysis :type match
@@ -10808,7 +10849,7 @@ mod tests {
                 .version,
             1
         );
-        for version in [1, 2, 3, 4, 5, 6, 7] {
+        for version in 1..=super::super::schema::POLICY_SCHEMA_VERSION {
             let pinned = accepted.replacen(
                 "(policy ",
                 &format!("(policy :schema-version {version} "),

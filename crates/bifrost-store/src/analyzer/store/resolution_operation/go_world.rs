@@ -17,9 +17,24 @@ use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static CANCEL_AFTER_ALIAS_SCAN: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
     static CANCEL_AFTER_PACKAGE_POINT: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static CANCEL_POINT: std::cell::RefCell<Option<(&'static str, CancellationToken)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cancel the token armed for `point` once, after a read and before it is classified.
+#[cfg(test)]
+pub(super) fn cancel_at(point: &str) {
+    CANCEL_POINT.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|(name, _)| *name == point) {
+            slot.take().unwrap().1.cancel();
+        }
+    });
+}
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static GO_METHOD_FAMILY_CANCEL_BOUNDARY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -334,6 +349,46 @@ impl ReadySelectedResolution<'_, '_> {
         }
         Ok(answer)
     }
+
+    pub(super) fn go_placement_version(
+        &self,
+        record: &crate::analyzer::store::resolution_selection::SelectedResolutionMountRecord,
+        cancellation: &CancellationToken,
+    ) -> GoReadResult<Option<i64>> {
+        if let Some(version) = record.file_version_id() {
+            if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+                return Err(GoReadError::Cancelled);
+            }
+            return Ok(Some(version));
+        }
+        // The selected-read dispatcher cancels younger registrations when an
+        // older one stops; a combined token keeps that from reaching the caller.
+        let cancellation = self
+            .inventory
+            .selected_read_cancellation()
+            .combined_with(cancellation);
+        self.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(&record.ordinal().get(), &cancellation)
+    }
+}
+
+impl SelectedResolutionOperation<'_, '_> {
+    pub(super) fn go_mount_for_path(
+        &self,
+        path: &str,
+        cancellation: &CancellationToken,
+    ) -> GoReadResult<Option<SelectedResolutionOperationMount>> {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(GoReadError::Cancelled);
+        }
+        let mount = self.mount_table().mount_for_path("go", path)?;
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(GoReadError::Cancelled);
+        }
+        Ok(mount)
+    }
+}
+
+impl ReadySelectedResolution<'_, '_> {
     pub(super) fn record_go_world_scope(&self) {
         if let Some(services) = self.read_services() {
             services.record_language_scope_read(Language::Go);
@@ -700,7 +755,12 @@ impl<'a, 'b> SelectedResolutionOperation<'a, 'b> {
         let Some(mount) = self.mount_table().mount_for_path("go", path)? else {
             return Ok(None);
         };
-        if self.go_context_selection(context_id, "go")?.is_none() {
+        if go_read_or!(
+            self.go_context_selection(context_id, "go", cancellation),
+            None
+        )
+        .is_none()
+        {
             return Ok(None);
         }
         struct ActivePackageGuard<'a> {
@@ -1236,7 +1296,7 @@ impl<'a, 'b> SelectedResolutionOperation<'a, 'b> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1737,5 +1797,494 @@ mod tests {
             classify_missing_test_world(&selection, &[(9, "go".into(), 10, String::new(), true)]),
             GoDeclaringPackage::Excluded
         );
+    }
+
+    pub(in super::super) fn with_go_read_fixture(
+        run: impl FnOnce(&SelectedResolutionOperation<'_, '_>),
+    ) {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens");
+        };
+
+        run(&operation);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: a zero-row alias scan could finish successfully after cancellation"
+    )]
+    fn go_cancel_after_empty_alias_scan() {
+        with_go_read_fixture(|operation| {
+            let caller = CancellationToken::new();
+            CANCEL_AFTER_ALIAS_SCAN.with(|slot| *slot.borrow_mut() = Some(caller.clone()));
+            let scan = operation
+                .go_forward_empty_interface_scan(1, "go", &caller, &ResolutionSession::unbounded())
+                .unwrap();
+            assert!(caller.is_cancelled(), "alias scan reached its end");
+            assert!(!scan.complete);
+            assert!(
+                scan.open_reasons
+                    .contains(&"forward inline interface alias scan was stopped")
+            );
+            assert!(scan.open_reasons.contains(&"hierarchy request cancelled"));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: a stopped provider read silently truncated the discovery scope"
+    )]
+    fn go_cancel_provider_scope() {
+        use super::super::demand_closure::SourceScope;
+        let caller = SelectedResolutionMountOrdinal::new(0);
+        let provider = SelectedResolutionMountOrdinal::new(1);
+        let mut reads = [Ok(Some(vec![provider])), Ok(None), Ok(Some(vec![]))].into_iter();
+        let scope =
+            super::super::go_demand::provider_scope([caller].into_iter().collect(), &mut reads)
+                .unwrap();
+        assert_eq!(reads.len(), 1);
+        assert!(matches!(scope, SourceScope::Cancelled(_)));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: selected mount misses and persisted placements ignored cancellation"
+    )]
+    fn go_cancel_mount_and_placement() {
+        with_go_read_fixture(|operation| {
+            let caller = CancellationToken::new();
+            let mount = operation
+                .go_mount_for_path("fixture.go", &caller)
+                .unwrap()
+                .unwrap();
+            let record = operation
+                .ready
+                .inventory
+                .mount_record_by_ordinal(mount.ordinal())
+                .unwrap();
+            assert!(
+                operation
+                    .ready
+                    .go_placement_version(&record, &caller)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                operation
+                    .go_mount_for_path("missing.go", &caller)
+                    .unwrap()
+                    .is_none()
+            );
+            let check = |token: &CancellationToken| {
+                assert!(matches!(
+                    operation.go_mount_for_path("missing.go", token),
+                    Err(GoReadError::Cancelled)
+                ));
+                assert!(matches!(
+                    operation.ready.go_placement_version(&record, token),
+                    Err(GoReadError::Cancelled)
+                ));
+            };
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            check(&stopped);
+            operation
+                .ready
+                .inventory
+                .selected_read_cancellation()
+                .cancel();
+            check(&caller);
+            assert!(!caller.is_cancelled());
+        });
+    }
+    struct CancelGuard;
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            CANCEL_POINT.set(None);
+        }
+    }
+    fn arm(point: &'static str, token: &CancellationToken) -> CancelGuard {
+        CANCEL_POINT.set(Some((point, token.clone())));
+        CancelGuard
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: graph exclusion reported an absent revision as unplaced after cancellation"
+    )]
+    fn go_late_stop_graph() {
+        with_go_read_fixture(|op| {
+            let token = CancellationToken::new();
+            let read = || {
+                op.go_graph_file_exclusion_for_domain(
+                    &[0; 32],
+                    "missing.go",
+                    Some(1),
+                    None,
+                    None,
+                    &token,
+                )
+            };
+            assert!(matches!(
+                read().unwrap(),
+                super::super::graph_stage::GraphFileSkipReason::Unplaced
+            ));
+            let _guard = arm("graph", &token);
+            let answer = read();
+            assert!(token.is_cancelled());
+            assert!(answer.unwrap_err().is_cancelled());
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: import batch continued to selected rows after an interrupted empty binding scan"
+    )]
+    fn go_late_stop_imports() {
+        with_go_read_fixture(|op| {
+            let token = CancellationToken::new();
+            let ordinal = op
+                .go_mount_for_path("fixture.go", &token)
+                .unwrap()
+                .unwrap()
+                .ordinal();
+            let authority =
+                super::super::go_named::GoImportAuthority::new(ordinal, 1, 1, "go", (None, None));
+            let files = [(ordinal, 1, "go", authority)];
+            let read = |token| op.load_go_import_inputs(1, &files, token).unwrap();
+            let before = op.go_import_batch_reads_for_test();
+            let _guard = arm("imports", &token);
+            let answer = read(&token);
+            assert!(token.is_cancelled());
+            assert!(!answer);
+            assert!(op.go_import_inputs.borrow().is_empty());
+            assert_eq!(before, op.go_import_batch_reads_for_test());
+            assert!(read(&CancellationToken::new()));
+            assert!(!op.go_import_inputs.borrow().is_empty());
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: subtype answers omitted a terminal stop after the last read"
+    )]
+    fn go_late_stop_hierarchy() {
+        with_go_read_fixture(|op| {
+            let token = CancellationToken::new();
+            let read = || {
+                op.go_direct_subtypes(
+                    1,
+                    "go",
+                    SemanticId::local(0, 0),
+                    &token,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap()
+            };
+            let control = read();
+            let terminal = super::super::go_hierarchy::GO_HIERARCHY_TERMINAL_STOP_REASON;
+            assert!(!control.open_reasons.contains(&terminal));
+            let _guard = arm("hierarchy", &token);
+            let answer = read();
+            assert!(token.is_cancelled());
+            assert!(answer.open_reasons.contains(&terminal));
+            assert!(answer.open_reasons.contains(&"hierarchy request cancelled"));
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: target keys reported an empty result after cancellation during hydration"
+    )]
+    fn go_late_stop_keys() {
+        use super::super::native_units::GoTargetKeys;
+        use brokk_bifrost_core::analyzer::model::{CodeUnitType, ProjectFile};
+        with_go_read_fixture(|op| {
+            let token = CancellationToken::new();
+            let ordinal = op
+                .go_mount_for_path("fixture.go", &token)
+                .unwrap()
+                .unwrap()
+                .ordinal();
+            let target = CodeUnit::new(
+                ProjectFile::new(op.ready.project.root(), "fixture.go"),
+                CodeUnitType::Function,
+                "p",
+                "missing",
+            );
+            let read = || {
+                op.ready
+                    .go_target_keys_for_test(
+                        ordinal,
+                        &target,
+                        &token,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap()
+            };
+            assert!(matches!(read(),GoTargetKeys::Keys(keys) if keys.is_empty()));
+            let _guard = arm("keys", &token);
+            let answer = read();
+            assert!(token.is_cancelled());
+            assert!(matches!(answer, GoTargetKeys::Stopped));
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: reverse placement publication miss hid a cancellation"
+    )]
+    fn go_late_stop_reverse() {
+        use crate::analyzer::store::{
+            WorkspaceFileRow,
+            resolution_publication::{ResolutionContentInput, ResolutionContentPublicationOutcome},
+            resolution_selection::{
+                SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
+                SelectedResolutionOverlayMask, tests::qualifier_completion_gap_fixture,
+            },
+        };
+        use brokk_bifrost_core::analyzer::model::{CodeUnitType, ProjectFile};
+        use brokk_bifrost_resolution::operation::go::GoReverseCandidateOutcome;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let setup = CancellationToken::new();
+        let path = "new.go";
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(
+            git2::Oid::from_str("0000000000000000000000000000000000000001").unwrap(),
+            "go",
+        );
+        let input = ResolutionContentInput::Parsed {
+            key: key.clone(),
+            semantic_language: Language::Go,
+        };
+        let ResolutionContentPublicationOutcome::Ready(receipt) = store
+            .admit_cached_selected_content(&snapshots["go"], path, &key, &input, &setup)
+            .unwrap()
+        else {
+            panic!("fixture content admits")
+        };
+        let content = SelectedResolutionContentMountRequest::new(
+            receipt.witness().clone(),
+            WorkspaceFileRow {
+                rel_path: path.to_owned(),
+                blob_oid: key.oid,
+                decision: None,
+            },
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .with_counterfactual_base_content_digest([1; 32]);
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let masks = [SelectedResolutionOverlayMask::replacement("go", path)];
+        let outcome = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project, &workspace, &snapshots, &languages, &masks,
+                )
+                .with_content_mounts(vec![content])
+                .with_go_summaries_ready(),
+                &setup,
+            )
+            .unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(op) = outcome else {
+            panic!("overlay opens {outcome:?}")
+        };
+        let target = CodeUnit::new(
+            ProjectFile::new(root.path(), path),
+            CodeUnitType::Function,
+            "p",
+            "missing",
+        );
+        let token = CancellationToken::new();
+        let read = || {
+            op.go_reverse_candidate_sites(&target, 1, false, &[0; 32], &token)
+                .unwrap()
+        };
+        assert!(matches!(read(), GoReverseCandidateOutcome::Unavailable(_)));
+        let _guard = arm("reverse", &token);
+        let answer = read();
+        assert!(token.is_cancelled());
+        assert!(matches!(answer, GoReverseCandidateOutcome::Cancelled));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go selection memoized absence after cancellation"
+    )]
+    fn go_late_stop_selection() {
+        with_go_read_fixture(|op| {
+            let token = CancellationToken::new();
+            assert!(op.go_context_selection(1, "go", &token).unwrap().is_none());
+            let _guard = arm("selection", &token);
+            assert!(matches!(
+                op.go_context_selection(2, "go", &token),
+                Err(GoReadError::Cancelled)
+            ));
+            assert!(
+                !op.go_context_selections
+                    .borrow()
+                    .contains_key(&(2, "go".into()))
+            );
+            assert!(
+                op.go_hierarchy_selection_coverage(1, "go", &token)
+                    .is_err_and(|error| error.is_cancelled())
+            );
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go definition binding memoized absence after cancellation"
+    )]
+    fn go_late_stop_bind_context() {
+        use crate::analyzer::store::resolution_typed::GoDefinitionContextBinder;
+        with_go_read_fixture(|op| {
+            op.initialize_go_base_profile(&[0; 32]);
+            let token = CancellationToken::new();
+            let ordinal = op
+                .go_mount_for_path("fixture.go", &token)
+                .unwrap()
+                .unwrap()
+                .ordinal();
+            let read = |token: &CancellationToken| {
+                op.ready.bind_context(ordinal, "fixture.go", &[], token)
+            };
+            // A cancelled lookup must leave the slot empty so a retry reaches SQL again.
+            for _ in 0..2 {
+                let stop = CancellationToken::new();
+                let _guard = arm("bind", &stop);
+                assert!(matches!(read(&stop), Err(GoReadError::Cancelled)));
+            }
+            assert!(read(&token).unwrap().is_none());
+            let _guard = arm("bind", &token);
+            assert!(read(&token).unwrap().is_none());
+            assert!(!token.is_cancelled());
+        });
+    }
+
+    fn with_go_publication(run: impl FnOnce(&SelectedResolutionOperation<'_, '_>)) {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        store.conn.execute(|conn| {
+            conn.execute(
+                "INSERT INTO go_context_selections
+                 SELECT 1, workspace_id, lang, generation, zeroblob(32), '', '', zeroblob(32), ?1
+                 FROM workspace_heads",
+                [crate::analyzer::store::go_package_context::derivation_identity()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO go_context_publications
+                 SELECT 1, 1, workspace_id, lang, generation, revision, NULL,
+                        zeroblob(32), zeroblob(32), 1, jsonb('[]')
+                 FROM workspace_heads;
+                 INSERT INTO go_package_instances(
+                     package_id, context_id, tool_import_path, package_name, for_test,
+                     provider_directory, provider_digest, complete, gaps, unit_key
+                 ) VALUES
+                     (1, 1, 'example.test/pkg', 'pkg', '', '', zeroblob(32), 1, jsonb('[]'),
+                      CAST(zeroblob(31)||x'01' AS BLOB)),
+                     (2, 1, 'example.test/empty', 'empty', '', '', zeroblob(32), 1, jsonb('[]'),
+                      CAST(zeroblob(31)||x'02' AS BLOB));
+                 INSERT INTO go_package_files VALUES(1, 'go', 'fixture.go');",
+            )
+            .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens");
+        };
+
+        run(&operation);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22521: package inventory returned after a late stop")]
+    fn go_late_stop_inventory() {
+        with_go_publication(|op| {
+            let token = CancellationToken::new();
+            let ordinal = op
+                .go_mount_for_path("fixture.go", &token)
+                .unwrap()
+                .unwrap()
+                .ordinal();
+            let record = op.ready.inventory.mount_record_by_ordinal(ordinal).unwrap();
+            let read = || {
+                op.go_package_inventory_for_selected_package(1, 2, &record, &token)
+                    .unwrap()
+            };
+            assert!(read().is_some());
+            let _guard = arm("inventory", &token);
+            assert!(read().is_none());
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22521: Go coverage and dot import reads reported finished answers after cancellation"
+    )]
+    fn go_late_stop_coverage_and_dot_targets() {
+        use super::super::go_context::{GoDotImportContext, GoHierarchySelectionCoverage};
+        with_go_publication(|op| {
+            op.initialize_go_base_profile(&[0; 32]);
+            let token = CancellationToken::new();
+            let coverage = || op.go_hierarchy_selection_coverage(1, "go", &token);
+            assert!(matches!(
+                coverage().unwrap(),
+                GoHierarchySelectionCoverage::Workspace
+            ));
+            let _guard = arm("coverage", &token);
+            assert!(coverage().is_err_and(|error| error.is_cancelled()));
+            let token = CancellationToken::new();
+            let dot = || {
+                op.go_dot_import_context(1, "fixture.go", "go", &token)
+                    .unwrap()
+            };
+            assert!(matches!(dot(), GoDotImportContext::Ready { .. }));
+            let _guard = arm("dot-targets", &token);
+            assert!(matches!(dot(), GoDotImportContext::Cancelled));
+        });
     }
 }

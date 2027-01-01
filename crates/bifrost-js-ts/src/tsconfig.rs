@@ -5403,6 +5403,188 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#21769: a root fallback array nested under a condition let a later source hide an earlier foreign target"
+    )]
+    fn nested_conditional_root_fallback_competes_only_within_its_array() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::write(root.join("first.mjs"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("fallback.ts"), "export const x = 1;").unwrap();
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let resolve = |manifest: &str| {
+            std::fs::write(root.join("package.json"), manifest).unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "local",
+                Language::TypeScript,
+                Some(&aliases),
+            )
+        };
+        // Condition keys are written in alphabetical order, which is also the
+        // order the manifest reader visits them.
+        let hidden = [
+            r#"{"name":"local","exports":{".":{"import":["./first.mjs","./fallback.ts"]}}}"#,
+            r#"{"name":"local","exports":{"import":["./first.mjs","./fallback.ts"]}}"#,
+            r#"{"name":"local","exports":{".":{"node":{"import":["./first.mjs","./fallback.ts"]}}}}"#,
+            r#"{"name":"local","exports":[{"import":["./first.mjs","./fallback.ts"]},"./late.ts"]}"#,
+            // The array occurrence of `fallback.ts` is visited first at the best
+            // rank, so it is the one selected.
+            r#"{"name":"local","exports":{"browser":["./first.mjs","./fallback.ts"],"default":"./fallback.ts"}}"#,
+            // A dropped occurrence of `first.mjs` still precedes the selected
+            // `fallback.ts` in the `import` array.
+            r#"{"name":"local","exports":{"browser":"./first.mjs","import":["./first.mjs","./fallback.ts"],"require":"./fallback.ts"}}"#,
+        ]
+        .into_iter()
+        .map(|manifest| (manifest, resolve(manifest)))
+        .filter(|(_, answer)| !matches!(answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == Path::new("first.mjs") && target.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("fallback.ts"))))
+        .collect::<Vec<_>>();
+        assert!(hidden.is_empty(), "{hidden:#?}");
+        let competing = [
+            // `first.mjs` is first in a different condition's array, so it does
+            // not precede `fallback.ts` even though its position there is lower.
+            r#"{"name":"local","exports":{".":{"import":["./missing.ts","./fallback.ts"],"require":["./first.mjs","./other.ts"]}}}"#,
+            r#"{"name":"local","exports":{"import":["./fallback.ts","./first.mjs"],"require":["./first.mjs","./fallback.ts"]}}"#,
+            // The selected occurrence of `fallback.ts` is outside the array: a
+            // better rank (`source`) or an earlier visit at the same rank
+            // (`default`) drops the array occurrence.
+            r#"{"name":"local","exports":{".":{"import":["./first.mjs","./fallback.ts"],"source":"./fallback.ts"}}}"#,
+            r#"{"name":"local","exports":{"default":"./fallback.ts","import":["./first.mjs","./fallback.ts"]}}"#,
+            r#"{"name":"local","exports":{"browser":"./first.mjs","default":"./fallback.ts","import":["./first.mjs","./fallback.ts"]}}"#,
+        ]
+        .into_iter()
+        .map(|manifest| (manifest, resolve(manifest)))
+        .filter(|(_, answer)| {
+            answer
+                != &JsTsModuleResolution::Resolved(vec![ProjectFile::new(
+                    root.clone(),
+                    "fallback.ts",
+                )])
+        })
+        .collect::<Vec<_>>();
+        assert!(competing.is_empty(), "{competing:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#21769: a set-aside foreign package hit reported fallback competition before a later source won"
+    )]
+    fn deferred_foreign_package_hit_competes_only_when_it_wins() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        for name in ["first.mjs", "second.mjs", "fallback.ts"] {
+            std::fs::write(root.join(name), "export const x = 1;").unwrap();
+        }
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"local","exports":{"browser":[{"types":"./first.mjs"},"./second.mjs"],"default":"./fallback.ts"}}"#,
+        )
+        .unwrap();
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let resolve = |mode: &str| {
+            std::fs::write(
+                root.join("tsconfig.json"),
+                if mode.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    format!(r#"{{"compilerOptions":{{"moduleResolution":"{mode}"}}}}"#)
+                },
+            )
+            .unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "local",
+                Language::TypeScript,
+                Some(&aliases),
+            )
+        };
+        let modes = ["bundler", "", "nodenext", "node10"];
+        // `second.mjs` is set aside and the later source wins, so the earlier
+        // `first.mjs` in its array does not compete.
+        let wrong = modes
+            .into_iter()
+            .map(|mode| (mode, resolve(mode)))
+            .filter(|(_, answer)| {
+                answer
+                    != &JsTsModuleResolution::Resolved(vec![ProjectFile::new(
+                        root.clone(),
+                        "fallback.ts",
+                    )])
+            })
+            .collect::<Vec<_>>();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Without the source, `second.mjs` wins and `first.mjs` precedes it.
+        std::fs::remove_file(root.join("fallback.ts")).unwrap();
+        let wrong = modes
+            .into_iter()
+            .map(|mode| (mode, resolve(mode)))
+            .filter(|(_, answer)| !matches!(answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == Path::new("first.mjs") && target.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("second.mjs"))))
+            .collect::<Vec<_>>();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#21769: an earlier fallback that substituted to the selected file hid a distinct earlier alternative"
+    )]
+    fn self_matching_earlier_fallback_does_not_hide_a_distinct_one() {
+        use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        // `./entry.mjs` names no file of its own; TypeScript substitutes the
+        // selected `entry.mts` for it.
+        std::fs::write(root.join("entry.mts"), "export const x = 1;").unwrap();
+        std::fs::write(root.join("other.mjs"), "export const x = 1;").unwrap();
+        let source = ProjectFile::new(root.clone(), "app.ts");
+        let manifests = [
+            r#"{"name":"local","exports":{"import":[{"types":"./entry.mjs"},{"types":"./other.mjs"},"./entry.mts"]}}"#,
+            r#"{"name":"local","exports":[{"types":"./entry.mjs"},{"types":"./other.mjs"},"./entry.mts"]}"#,
+        ];
+        let resolve = |manifest: &str| {
+            std::fs::write(root.join("package.json"), manifest).unwrap();
+            let project = Arc::new(FilesystemProject::new(&root).unwrap());
+            let aliases = AliasResolver::new(project.clone());
+            resolve_js_ts_binder_module(
+                project.as_ref(),
+                &source,
+                "local",
+                Language::TypeScript,
+                Some(&aliases),
+            )
+        };
+        let hidden = manifests
+            .into_iter()
+            .map(|manifest| (manifest, resolve(manifest)))
+            .filter(|(_, answer)| !matches!(answer, JsTsModuleResolution::Unanalyzed(target) if target.target.rel_path() == Path::new("other.mjs") && target.competing_source.as_ref().is_some_and(|file| file.rel_path() == Path::new("entry.mts"))))
+            .collect::<Vec<_>>();
+        assert!(hidden.is_empty(), "{hidden:#?}");
+        std::fs::remove_file(root.join("other.mjs")).unwrap();
+        let wrong = manifests
+            .into_iter()
+            .map(|manifest| (manifest, resolve(manifest)))
+            .filter(|(_, answer)| {
+                answer
+                    != &JsTsModuleResolution::Resolved(vec![ProjectFile::new(
+                        root.clone(),
+                        "entry.mts",
+                    )])
+            })
+            .collect::<Vec<_>>();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
     fn single_foreign_package_target_is_not_self_competing() {
         use crate::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
         use brokk_bifrost_core::analyzer::{Language, project::FilesystemProject};

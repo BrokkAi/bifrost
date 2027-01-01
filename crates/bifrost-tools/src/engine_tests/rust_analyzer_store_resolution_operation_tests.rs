@@ -837,6 +837,89 @@ pub mod rust_departing_root_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#20929: a hosted-mode worker panic skipped retirement, so sibling selected-queue workers drained every remaining item"
+    )]
+    fn selected_queue_hosted_panic_stops_sibling_claims() {
+        use brokk_bifrost_store::analyzer::store::resolution_operation::CapturedSelectedResolutionInput;
+        use brokk_bifrost_store::analyzer::store::worker_transport::schedule_selected_queue;
+        use std::sync::Mutex;
+
+        const CHILD: &str = "BIFROST_TEST_SELECTED_QUEUE_HOSTED_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Hosted mode is fixed once per process, so it runs in a child.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::selected_queue_hosted_panic_stops_sibling_claims",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("hosted queue child checked"),
+                "the child ran the hosted case: {output:?}"
+            );
+            return;
+        }
+        assert!(brokk_bifrost_core::hosted_resident::configure(true).unwrap());
+        let fixture = RustRootResolutionOperationFixture::new();
+        let cancellation = CancellationToken::new();
+        let input = SelectedResolutionOperationInput::new(
+            &fixture.project,
+            &fixture.workspace_id,
+            &fixture.snapshots,
+            &fixture.languages,
+            &[],
+        );
+        let captured = CapturedSelectedResolutionInput::capture(&input);
+        // One pool thread runs the two workers one after the other from the
+        // owner's yield loop: the first panics on item 0 and unwinds out of
+        // its task, then the second starts with items 1..=3 unclaimed.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let completed = Mutex::new(Vec::new());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.install(|| {
+                schedule_selected_queue(
+                    &fixture.store,
+                    &captured,
+                    &[0, 1, 2, 3],
+                    &[0, 1, 2, 3],
+                    2,
+                    &cancellation,
+                    |_, &index| {
+                        completed.lock().unwrap().push(index);
+                        if index == 0 {
+                            panic!("item 0");
+                        }
+                        Ok(SelectedResolutionOperationOutcome::Native(QueueAnswer(
+                            index,
+                        )))
+                    },
+                    |_, _| Ok(()),
+                )
+            })
+        }))
+        .expect_err("a hosted worker panic reaches the caller");
+        assert_eq!(
+            brokk_bifrost_core::panic_report::panic_payload_message(panic.as_ref()),
+            "item 0",
+            "the caller sees the worker's own panic"
+        );
+        assert_eq!(
+            completed.into_inner().unwrap(),
+            [0],
+            "the sibling claims no item after the panic"
+        );
+        println!("hosted queue child checked");
+    }
+
+    #[test]
     fn selected_queue_finish_failure_invalidates_delivered_slot() {
         use brokk_bifrost_store::analyzer::store::resolution_operation::CapturedSelectedResolutionInput;
         use brokk_bifrost_store::analyzer::store::worker_transport::schedule_selected_queue;

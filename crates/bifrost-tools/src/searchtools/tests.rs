@@ -1544,9 +1544,11 @@ impl DecoderModule {
 #[test]
 fn python_initialization_walk_stays_near_linear_in_module_size() {
     use brokk_bifrost_store::analyzer::store::python_binding_rows::{
-        take_initialization_edges_for_test, take_initialization_references_visited_for_test,
-        take_lookup_steps_for_test,
+        share_initialization_walks_for_test, take_initialization_edges_for_test,
+        take_initialization_references_visited_for_test, take_lookup_steps_for_test,
     };
+    // Measure the walk itself: every request walks the module.
+    share_initialization_walks_for_test(false);
     const SIZES: [usize; 3] = [128, 256, 512];
     let work = SIZES.map(|functions| {
         let mut module = DecoderModule::new(functions);
@@ -1598,8 +1600,13 @@ fn python_initialization_walk_stays_near_linear_in_module_size() {
 #[test]
 fn python_initialization_walk_stops_where_cancellation_lands() {
     use brokk_bifrost_core::cancellation::CancellationToken;
-    use brokk_bifrost_store::analyzer::store::python_binding_rows::take_initialization_references_visited_for_test as take_visited;
+    use brokk_bifrost_store::analyzer::store::python_binding_rows::{
+        share_initialization_walks_for_test,
+        take_initialization_references_visited_for_test as take_visited,
+    };
 
+    // Every request walks the module, so a search over budgets can meet the walk.
+    share_initialization_walks_for_test(false);
     let mut module = DecoderModule::new(200);
     let warm = module.resolve(None);
     assert!(module.resolved(&warm), "{warm:#?}");
@@ -1653,13 +1660,22 @@ fn python_initialization_walk_stops_where_cancellation_lands() {
         "{stopped:#?}"
     );
 
-    let after = module.resolve(None);
-    assert!(module.resolved(&after), "{after:#?}");
-    assert_eq!(
-        take_visited(),
-        total,
-        "a later request walks the module again"
-    );
+    // With sharing on, a cancelled walk leaves nothing behind: the next
+    // request walks the whole module, and only that complete walk is kept.
+    share_initialization_walks_for_test(true);
+    let cancelled = module.resolve(Some(&CancellationToken::cancel_after_checks_for_test(
+        reaches_walk,
+    )));
+    let partial = take_visited();
+    assert!(partial < total, "{partial} of {total}: {cancelled:#?}");
+    for (expected, message) in [
+        (total, "no cancelled walk is kept"),
+        (0, "a complete walk serves later requests"),
+    ] {
+        let after = module.resolve(None);
+        assert!(module.resolved(&after), "{after:#?}");
+        assert_eq!(take_visited(), expected, "{message}");
+    }
 }
 
 #[test]

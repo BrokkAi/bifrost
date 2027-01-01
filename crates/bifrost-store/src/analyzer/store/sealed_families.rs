@@ -175,6 +175,7 @@ pub(super) const SOURCE_FACTS: &[&str] = &[
     "source_go_callable_parameters",
     "source_go_callables",
     "source_go_embeddings",
+    "source_go_linknames",
     "source_go_fields",
     "source_go_type_children",
     "source_go_type_declarations",

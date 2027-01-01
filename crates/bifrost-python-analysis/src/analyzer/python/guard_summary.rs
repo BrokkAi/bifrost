@@ -56,9 +56,10 @@ use brokk_bifrost_semantic::analyzer::semantic::type_flow::UnknownReason;
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::external_class_identity;
 
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator;
+use brokk_bifrost_analysis::analyzer::semantic::type_flow::{CallActual, GuardCallActuals};
 use brokk_bifrost_analysis::analyzer::semantic::{
     ArgumentDomain, CallArgumentExpansion, CallInvocationMode, GuardFact, GuardPredicate,
-    ProcedureHandle, SemanticCallSite, SourceMappingKind, ValueId,
+    ProcedureHandle, ProgramPointId, SemanticCallSite, SourceMappingKind, SourceSpan, ValueId,
 };
 
 use brokk_bifrost_semantic_model::analyzer::semantic_model::csmi::CsmiConditionalTypeOutcome;
@@ -95,7 +96,9 @@ use crate::analyzer::usages::get_definition::python::PythonDefinitionBatchOperat
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
 
+use brokk_bifrost_core::analyzer::capabilities::Cancelled;
 use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::cancellation::CancellationToken;
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
@@ -118,9 +121,686 @@ pub(crate) fn call_guard_narrowing(
     guard: &GuardFact,
     atoms: &[&ClassIdentity],
     member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
+    cancellation: &CancellationToken,
 ) -> CallGuardOutcome {
-    guard_call_outcome(adapter, workspace, procedure, guard, atoms, member_lookup)
-        .unwrap_or(CallGuardOutcome::NoConstraint)
+    guard_call_outcome(
+        adapter,
+        workspace,
+        procedure,
+        guard,
+        atoms,
+        member_lookup,
+        cancellation,
+    )
+    .unwrap_or(CallGuardOutcome::NoConstraint)
+}
+
+/// Run one guard-summary hook under `cancellation`. This boundary decides
+/// whether the answer stands: it polls before the body and again after it,
+/// so a body that returns early, or whose lookup the token stopped and that
+/// then answered as if nothing were available, still reports `Cancelled`.
+/// Polls inside a body only stop work early. They sit at the top of each
+/// loop that reads syntax, the value index or another polled helper, and
+/// before each lookup outside the procedure's own facts; a pass that only
+/// compares, copies or sorts facts already in memory is not polled.
+pub(crate) fn unless_cancelled<T>(
+    cancellation: &CancellationToken,
+    body: impl FnOnce() -> Result<T, Cancelled>,
+) -> Result<T, Cancelled> {
+    poll(cancellation)?;
+    let answer = body()?;
+    poll(cancellation)?;
+    Ok(answer)
+}
+
+/// The procedure's own prepared syntax, or `None` when it is unavailable.
+fn procedure_syntax(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: &CancellationToken,
+) -> Result<Option<std::sync::Arc<PreparedSyntaxTree>>, Cancelled> {
+    poll(cancellation)?;
+    let Some(file) = file_for_locator(workspace, procedure.semantics().locator()) else {
+        return Ok(None);
+    };
+    poll(cancellation)?;
+    Ok(prepared_for_procedure(workspace, procedure, &file).ok())
+}
+
+fn poll(cancellation: &CancellationToken) -> Result<(), Cancelled> {
+    if cancellation.is_cancelled() {
+        Err(Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn ordinary_calls<'a>(
+    procedure: &'a ProcedureHandle,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(usize, usize, &'a SemanticCallSite)>, Cancelled> {
+    let semantics = procedure.semantics();
+    let locator = semantics.locator();
+    let exact_span = |source| {
+        let mapping = semantics.source_mapping(source)?;
+        (mapping.kind == SourceMappingKind::Exact && mapping.locator.path() == locator.path())
+            .then(|| mapping.locator.anchor().span())
+    };
+    let mut calls = Vec::new();
+    for call in semantics.call_sites() {
+        poll(cancellation)?;
+        if !matches!(call.invocation_mode, CallInvocationMode::Ordinary) {
+            continue;
+        }
+        let Some(span) = call
+            .result
+            .and_then(|result| exact_span(semantics.value(result)?.source))
+        else {
+            continue;
+        };
+        calls.push((span.start_byte() as usize, span.end_byte() as usize, call));
+    }
+    calls.sort_unstable_by_key(|&(start, end, _)| (start, end));
+
+    Ok(calls)
+}
+
+fn tested_extent<'a>(
+    procedure: &'a ProcedureHandle,
+    prepared: &'a PreparedSyntaxTree,
+) -> impl FnMut(&GuardFact) -> Option<(usize, usize)> + 'a {
+    let semantics = procedure.semantics();
+    let mut extent = source_extent(procedure, prepared);
+    move |guard: &GuardFact| {
+        let source = match guard.predicate {
+            GuardPredicate::InstanceOf { value, .. }
+            | GuardPredicate::HasMember { value, .. }
+            | GuardPredicate::ExactClass { value, .. } => semantics.value(value)?.source,
+            _ => guard.source,
+        };
+        extent(source)
+    }
+}
+
+fn source_extent<'a>(
+    procedure: &'a ProcedureHandle,
+    prepared: &'a PreparedSyntaxTree,
+) -> impl FnMut(brokk_bifrost_analysis::analyzer::semantic::SourceMappingId) -> Option<(usize, usize)> + 'a
+{
+    let semantics = procedure.semantics();
+    let locator = semantics.locator();
+    let exact_span = move |source| {
+        let mapping = semantics.source_mapping(source)?;
+        (mapping.kind == SourceMappingKind::Exact && mapping.locator.path() == locator.path())
+            .then(|| mapping.locator.anchor().span())
+    };
+    // The operand extents of each comparison, collected once: a chain makes
+    // one decision per adjacent operand pair.
+    let mut comparisons = HashMap::<usize, Vec<(usize, usize)>>::new();
+    move |source| {
+        let span = exact_span(source)?;
+        let start = span.start_byte() as usize;
+        let end = span.end_byte() as usize;
+        let node = node_at_span(prepared, span)?;
+        if node.kind() == "comparison_operator"
+            && node.start_byte() < start
+            && end < node.end_byte()
+        {
+            let operands = comparisons.entry(node.id()).or_insert_with(|| {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .filter(|operand| !operand.is_extra())
+                    .map(|operand| (operand.start_byte(), operand.end_byte()))
+                    .collect()
+            });
+            let right = operands.partition_point(|&(_, stop)| stop <= start);
+            let (left, _) = *operands.get(right.checked_sub(1)?)?;
+            let &(next, stop) = operands.get(right)?;
+            return (next >= end).then_some((left, stop));
+        }
+        Some((start, end))
+    }
+}
+
+pub(crate) fn saved_result_sites(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Result<
+    brokk_bifrost_analysis::analyzer::semantic::type_flow::SavedResultSites,
+    brokk_bifrost_core::analyzer::capabilities::Cancelled,
+> {
+    use brokk_bifrost_analysis::analyzer::semantic::type_flow::{
+        SavedResultRead, SavedResultRow, SavedResultSites,
+    };
+    let poll = || poll(cancellation);
+    let semantics = procedure.semantics();
+    let mut out = SavedResultSites::default();
+    if semantics.guard_facts().is_empty() {
+        return Ok(out);
+    }
+    let calls = ordinary_calls(procedure, cancellation)?;
+    if calls.is_empty() {
+        return Ok(out);
+    }
+    let Some(prepared) = procedure_syntax(workspace, procedure, cancellation)? else {
+        return Ok(out);
+    };
+    let exact_span = |source| {
+        let mapping = semantics.source_mapping(source)?;
+        (mapping.kind == SourceMappingKind::Exact
+            && mapping.locator.path() == semantics.locator().path())
+        .then(|| mapping.locator.anchor().span())
+    };
+    let value_extent = |value| {
+        let span = exact_span(semantics.value(value)?.source)?;
+        Some((span.start_byte() as usize, span.end_byte() as usize))
+    };
+    let mut reads = Vec::new();
+    let mut assignments = Vec::new();
+    for point in semantics.points() {
+        poll()?;
+        for (i, event) in point.events.iter().enumerate() {
+            poll()?;
+            if let Some((read, temp)) = SavedResultRead::at(semantics, point.id, i)
+                && let Some((start, end)) = value_extent(temp)
+            {
+                reads.push((start, end, read.binding));
+            }
+            if let brokk_bifrost_analysis::analyzer::semantic::SemanticEffect::Assignment {
+                target,
+                value,
+            } = event.effect
+                && semantics
+                    .value(target)
+                    .expect("assignment target exists")
+                    .kind
+                    .is_binding()
+            {
+                assignments.push((exact_span(point.source), target, value));
+            }
+        }
+    }
+    // Visit the first target of a chain first. Cache all target extents,
+    // including those of nested assignment nodes, in one descent.
+    assignments.sort_unstable_by_key(|(span, _, _)| span.map(|s| s.start_byte()));
+    let mut inputs = HashMap::new();
+    let mut by_extent = HashMap::new();
+    for (span, target, value) in assignments {
+        poll()?;
+        let mut rhs = None;
+        let mut augmented = false;
+        if let Some(span) = span {
+            let key = (span.start_byte() as usize, span.end_byte() as usize);
+            if let Some(&cached) = inputs.get(&key) {
+                (rhs, augmented) = cached;
+            } else if let Some(mut node) = node_at_span(&prepared, span) {
+                while matches!(
+                    node.kind(),
+                    "identifier"
+                        | "pattern_list"
+                        | "tuple_pattern"
+                        | "list_pattern"
+                        | "list_splat_pattern"
+                        | "parenthesized_expression"
+                        | "tuple"
+                        | "list"
+                ) {
+                    let Some(parent) = node.parent() else {
+                        break;
+                    };
+                    node = parent;
+                }
+                augmented = node.kind() == "augmented_assignment";
+                match node.kind() {
+                    "assignment" | "augmented_assignment" => {
+                        let (targets, input) =
+                            brokk_bifrost_python::imports::python_assignment_chain(node);
+                        rhs = input.map(|n| (n.start_byte(), n.end_byte()));
+                        for left in targets {
+                            poll()?;
+                            inputs.insert((left.start_byte(), left.end_byte()), (rhs, augmented));
+                            inputs.insert((left.start_byte(), node.end_byte()), (rhs, augmented));
+                        }
+                    }
+                    "named_expression" => {
+                        rhs = node
+                            .child_by_field_name("value")
+                            .map(|n| (n.start_byte(), n.end_byte()))
+                    }
+                    _ => {}
+                }
+                inputs.insert(key, (rhs, augmented));
+            }
+        }
+        let extent = value_extent(value)
+            .filter(|&(start, end)| rhs.is_none_or(|(left, right)| left <= start && end <= right))
+            .or(rhs);
+        let i = *by_extent.entry(extent).or_insert_with(|| {
+            out.rows.push(SavedResultRow {
+                unlocated: extent.is_none(),
+                ..Default::default()
+            });
+            out.rows.len() - 1
+        });
+        out.rows[i].targets.push(target);
+        if augmented {
+            out.rows[i].reads.push(target);
+        }
+    }
+    if out.rows.is_empty() {
+        return Ok(out);
+    }
+    // Process enclosing expressions before their contents. Only the nearest
+    // row owns a call or read. Its parent depends on its targets instead.
+    enum Item<'a> {
+        Row(usize),
+        Read(ValueId),
+        Call(&'a SemanticCallSite),
+    }
+    let mut items = Vec::new();
+    for (&extent, &i) in &by_extent {
+        if let Some((start, end)) = extent {
+            items.push((start, end, Item::Row(i)));
+        }
+    }
+    reads.sort_unstable();
+    for &(start, end, binding) in &reads {
+        items.push((start, end, Item::Read(binding)));
+    }
+    for (start, end, call) in calls {
+        items.push((start, end, Item::Call(call)));
+    }
+    items.sort_by_key(|(start, end, item)| {
+        (
+            *start,
+            std::cmp::Reverse(*end),
+            !matches!(item, Item::Row(_)),
+        )
+    });
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut values = ExtentValues::new(procedure, Some(&prepared), cancellation);
+    for (start, end, item) in items {
+        poll()?;
+        while stack
+            .last()
+            .is_some_and(|&(stop, _)| start >= stop || end > stop)
+        {
+            stack.pop();
+        }
+        let owner = stack.last().map(|&(_, i)| i);
+        match item {
+            Item::Row(i) => {
+                if let Some(parent) = owner {
+                    let targets = out.rows[i].targets.clone();
+                    out.rows[parent].reads.extend(targets);
+                }
+                stack.push((end, i));
+            }
+            Item::Read(binding) => {
+                if let Some(i) = owner {
+                    out.rows[i].reads.push(binding);
+                }
+            }
+            Item::Call(call) => {
+                if let Some(i) = owner.or_else(|| by_extent.get(&None).copied()) {
+                    let handed = handed_values(call, &mut values)?;
+                    out.rows[i].actuals.extend(handed.direct);
+                    out.rows[i].actuals.extend(handed.listed);
+                    // A call that never returns normally saves no result.
+                    if handed.open
+                        && let Some(continuation) = call.normal_continuation.target()
+                    {
+                        out.rows[i].open.push(continuation);
+                    }
+                }
+            }
+        }
+    }
+    let mut extent = source_extent(procedure, &prepared);
+    for guard in semantics.guard_facts() {
+        poll()?;
+        out.guard_reads
+            .push(extent(guard.source).map(|(start, end)| {
+                reads[reads.partition_point(|&(pos, _, _)| pos < start)..]
+                    .iter()
+                    .take_while(|&&(pos, _, _)| pos < end)
+                    .filter_map(|&(_, stop, binding)| (stop <= end).then_some(binding))
+                    .collect()
+            }));
+    }
+    Ok(out)
+}
+
+/// The call whose result an opaque decision tests, with the point where it
+/// returns. It is the call that continues into the decision. A `finally`
+/// body is lowered once per way out of its `try`, so the result alone names
+/// every copy of the call.
+fn tested_call<'a>(
+    procedure: &'a ProcedureHandle,
+    guard: &GuardFact,
+) -> Option<(&'a SemanticCallSite, ProgramPointId)> {
+    let semantics = procedure.semantics();
+    let subject = guard.subject?;
+    let (call, continuation) = semantics
+        .predecessor_edges(guard.point)
+        .find_map(|(_, edge)| {
+            Some((
+                semantics.call_result_site_ids(subject, edge.source_point)?,
+                edge.source_point,
+            ))
+        })?;
+    let [call] = call else {
+        panic!("one call produces a result at one continuation");
+    };
+    let call = semantics
+        .call_site(*call)
+        .expect("the call-result index names a live call site");
+    matches!(call.invocation_mode, CallInvocationMode::Ordinary).then_some((call, continuation))
+}
+
+/// The values the procedure maps exactly to a source extent in its own file,
+/// indexed on first use. Only a spread written as a literal display needs
+/// the index.
+struct ExtentValues<'a> {
+    procedure: &'a ProcedureHandle,
+    prepared: Option<&'a PreparedSyntaxTree>,
+    cancellation: &'a CancellationToken,
+    index: Option<HashMap<(usize, usize), Vec<ValueId>>>,
+}
+
+impl<'a> ExtentValues<'a> {
+    fn new(
+        procedure: &'a ProcedureHandle,
+        prepared: Option<&'a PreparedSyntaxTree>,
+        cancellation: &'a CancellationToken,
+    ) -> Self {
+        Self {
+            procedure,
+            prepared,
+            cancellation,
+            index: None,
+        }
+    }
+
+    fn span(&self, value: ValueId) -> Option<SourceSpan> {
+        let semantics = self.procedure.semantics();
+        let mapping = semantics.source_mapping(semantics.value(value)?.source)?;
+        (mapping.kind == SourceMappingKind::Exact
+            && mapping.locator.path() == semantics.locator().path())
+        .then(|| mapping.locator.anchor().span())
+    }
+
+    /// The syntax node a value maps to exactly.
+    fn node(&self, value: ValueId) -> Option<Node<'a>> {
+        let span = self.span(value)?;
+        node_at_span(self.prepared?, span).filter(|node| {
+            node.start_byte() == span.start_byte() as usize
+                && node.end_byte() == span.end_byte() as usize
+        })
+    }
+
+    /// The values, other than bindings, that evaluate exactly `node`.
+    fn values_of(&mut self, node: Node<'_>) -> Result<&[ValueId], Cancelled> {
+        if self.index.is_none() {
+            let mut index = HashMap::<(usize, usize), Vec<ValueId>>::new();
+            for value in self.procedure.semantics().values() {
+                poll(self.cancellation)?;
+                if value.kind.is_binding() {
+                    continue;
+                }
+                if let Some(span) = self.span(value.id) {
+                    index
+                        .entry((span.start_byte() as usize, span.end_byte() as usize))
+                        .or_default()
+                        .push(value.id);
+                }
+            }
+            self.index = Some(index);
+        }
+        Ok(self
+            .index
+            .as_ref()
+            .expect("the index was just built")
+            .get(&(node.start_byte(), node.end_byte()))
+            .map_or(&[], Vec::as_slice))
+    }
+}
+
+/// The values one call was handed: its direct arguments, the contents its
+/// spreads list, and whether a spread hands over contents the syntax cannot
+/// list.
+#[derive(Default)]
+struct Handed {
+    direct: Vec<ValueId>,
+    listed: Vec<ValueId>,
+    open: bool,
+}
+
+/// The values a call was handed: each direct argument, and the contents of
+/// each spread written as a literal display. `*` over a tuple, list or set
+/// display hands over its elements and over a dict display its keys; `**`
+/// over a dict display hands over its values. A spread nested in such a
+/// display is unpacked the same way. Any other spread, such as `*args`, or
+/// a display element no value evaluates, leaves the call open.
+fn handed_values(
+    call: &SemanticCallSite,
+    extents: &mut ExtentValues<'_>,
+) -> Result<Handed, Cancelled> {
+    let mut handed = Handed::default();
+    let mut leaves = Vec::new();
+    for argument in &call.arguments {
+        poll(extents.cancellation)?;
+        match argument.expansion {
+            CallArgumentExpansion::Direct(_) => handed.direct.push(argument.value),
+            CallArgumentExpansion::Spread(ref domain) => {
+                let listed = match (extents.node(argument.value), extents.prepared) {
+                    (Some(operand), Some(prepared)) => display_contents(
+                        operand,
+                        domain.clone(),
+                        prepared.source(),
+                        &mut leaves,
+                        extents.cancellation,
+                    )?,
+                    _ => false,
+                };
+                handed.open |= !listed;
+            }
+            CallArgumentExpansion::Unclassified | CallArgumentExpansion::LastFormal => {
+                handed.open = true;
+            }
+        }
+    }
+    for leaf in leaves {
+        poll(extents.cancellation)?;
+        let values = extents.values_of(leaf)?;
+        handed.open |= values.is_empty();
+        handed.listed.extend_from_slice(values);
+    }
+    Ok(handed)
+}
+
+/// Add the expressions one spread over `operand` hands over to `leaves`, or
+/// return false when the operand is not a literal display. A display can be
+/// as large as the file, so the walk polls `cancellation`. Walks nested
+/// spreads in source order with an explicit stack, so that for `**` a later
+/// entry with the same plain string key replaces an earlier one, as in
+/// `**{"k": v, **{"k": w}}`. Any other key may or may not collide, so the
+/// earlier value is kept.
+fn display_contents<'tree, 'source>(
+    operand: Node<'tree>,
+    domain: ArgumentDomain,
+    source: &'source str,
+    leaves: &mut Vec<Node<'tree>>,
+    cancellation: &CancellationToken,
+) -> Result<bool, Cancelled> {
+    enum Work<'tree> {
+        /// The operand of a spread, which must be a literal display.
+        Display(Node<'tree>, ArgumentDomain),
+        /// An element of a tuple, list or set display.
+        Element(Node<'tree>),
+        /// An entry of a dict display.
+        Entry(Node<'tree>, ArgumentDomain),
+    }
+    let splat_operand = |splat: Node<'tree>| {
+        let mut cursor = splat.walk();
+        splat
+            .named_children(&mut cursor)
+            .find(|child| child.kind() != "comment")
+    };
+    // A flat display can hold as many entries as the file, so listing them
+    // polls too.
+    let runtime_children = |node: Node<'tree>| {
+        let mut cursor = node.walk();
+        let mut children = Vec::new();
+        for child in node.named_children(&mut cursor) {
+            poll(cancellation)?;
+            if child.kind() != "comment" {
+                children.push(child);
+            }
+        }
+        Ok::<_, Cancelled>(children)
+    };
+    // The values a `**` spread passes, with their plain string keys.
+    // A replaced value leaves `None` in its slot; `latest` indexes the slot
+    // of each plain string key's current value.
+    let mut keyword_values = Vec::<Option<Node<'tree>>>::new();
+    let mut latest = HashMap::<&'source str, usize>::new();
+    let mut stack = vec![Work::Display(operand, domain)];
+    while let Some(work) = stack.pop() {
+        poll(cancellation)?;
+        match work {
+            Work::Display(node, domain) => {
+                let node = brokk_bifrost_python::structural::python_unwrap_parenthesized(node);
+                match (node.kind(), &domain) {
+                    ("tuple" | "list" | "set", ArgumentDomain::Positional) => {
+                        stack.extend(runtime_children(node)?.into_iter().rev().map(Work::Element))
+                    }
+                    ("dictionary", ArgumentDomain::Positional | ArgumentDomain::Keyword) => stack
+                        .extend(
+                            runtime_children(node)?
+                                .into_iter()
+                                .rev()
+                                .map(|child| Work::Entry(child, domain.clone())),
+                        ),
+                    _ => return Ok(false),
+                }
+            }
+            Work::Element(node) => match node.kind() {
+                "list_splat" => match splat_operand(node) {
+                    Some(inner) => stack.push(Work::Display(inner, ArgumentDomain::Positional)),
+                    None => return Ok(false),
+                },
+                _ => leaves.push(node),
+            },
+            Work::Entry(node, domain) => match (node.kind(), &domain) {
+                ("pair", ArgumentDomain::Keyword) => {
+                    let Some(value) = node.child_by_field_name("value") else {
+                        return Ok(false);
+                    };
+                    let key = node.child_by_field_name("key").and_then(|key| {
+                        python_plain_string_literal(
+                            brokk_bifrost_python::structural::python_unwrap_parenthesized(key),
+                            source,
+                        )
+                    });
+                    if let Some(key) = key
+                        && let Some(earlier) = latest.insert(key, keyword_values.len())
+                    {
+                        keyword_values[earlier] = None;
+                    }
+                    keyword_values.push(Some(value));
+                }
+                ("pair", _) => match node.child_by_field_name("key") {
+                    Some(key) => leaves.push(key),
+                    None => return Ok(false),
+                },
+                ("dictionary_splat", _) => match splat_operand(node) {
+                    Some(inner) => stack.push(Work::Display(inner, domain)),
+                    None => return Ok(false),
+                },
+                _ => return Ok(false),
+            },
+        }
+    }
+    leaves.extend(keyword_values.into_iter().flatten());
+    Ok(true)
+}
+
+/// The values handed to the ordinary calls nested in each decision's tested
+/// expression, each with the point where its call returns, and those handed
+/// to the call the decision tests directly. Every call copy counts, including
+/// each lowering of a finally block.
+pub(crate) fn condition_actuals(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: &CancellationToken,
+) -> Result<Vec<GuardCallActuals>, Cancelled> {
+    let semantics = procedure.semantics();
+    if semantics.guard_facts().is_empty() || semantics.call_sites().is_empty() {
+        return Ok(Vec::new());
+    }
+    let calls = ordinary_calls(procedure, cancellation)?;
+    // Python assigns exact node sources to truth tests and operator sources
+    // to comparisons. Without matching syntax retain the original guard
+    // behavior: this hook adds uncertainty only and never proves a class.
+    let prepared = procedure_syntax(workspace, procedure, cancellation)?;
+    let mut extent = prepared
+        .as_ref()
+        .map(|prepared| tested_extent(procedure, prepared));
+    let mut values = ExtentValues::new(procedure, prepared.as_deref(), cancellation);
+    semantics
+        .guard_facts()
+        .iter()
+        .map(|guard| {
+            poll(cancellation)?;
+            let mut handed = GuardCallActuals::default();
+            if matches!(guard.predicate, GuardPredicate::Opaque { .. })
+                && let Some((call, continuation)) = tested_call(procedure, guard)
+            {
+                let call = handed_values(call, &mut values)?;
+                let actual = |value| CallActual {
+                    value,
+                    continuation: Some(continuation),
+                };
+                handed.tested = call.direct.into_iter().map(actual).collect();
+                handed.tested_spread = call.listed.into_iter().map(actual).collect();
+                handed.tested_open = call.open.then_some(continuation);
+            }
+            if let Some((start, end)) = extent.as_mut().and_then(|extent| extent(guard)) {
+                let first = calls.partition_point(|&(pos, _, _)| pos < start);
+                for &(_, stop, call) in calls[first..].iter().take_while(|&&(pos, _, _)| pos < end)
+                {
+                    // One tested expression can hold any number of calls.
+                    poll(cancellation)?;
+                    // The direct opaque call belongs to call_guard_narrowing.
+                    if stop > end
+                        || (matches!(guard.predicate, GuardPredicate::Opaque { .. })
+                            && call.result == guard.subject)
+                    {
+                        continue;
+                    }
+                    let continuation = call.normal_continuation.target();
+                    let call = handed_values(call, &mut values)?;
+                    handed
+                        .nested
+                        .extend(call.direct.into_iter().chain(call.listed).map(|value| {
+                            CallActual {
+                                value,
+                                continuation,
+                            }
+                        }));
+                    // A call that never returns normally hands nothing on.
+                    if call.open
+                        && let Some(continuation) = continuation
+                    {
+                        handed.nested_open.push(continuation);
+                    }
+                }
+            }
+            Ok(handed)
+        })
+        .collect()
 }
 
 /// `None` here is `NoConstraint`: the condition is not a predicate call on a
@@ -132,6 +812,7 @@ fn guard_call_outcome(
     guard: &GuardFact,
     atoms: &[&ClassIdentity],
     member_lookup: &dyn Fn(&ClassIdentity, &str) -> MemberLookup,
+    cancellation: &CancellationToken,
 ) -> Option<CallGuardOutcome> {
     if !matches!(guard.predicate, GuardPredicate::Opaque { .. }) {
         return None;
@@ -149,31 +830,23 @@ fn guard_call_outcome(
     if call_node.kind() != "call" {
         return None;
     }
-    // The call whose result this decision tests is the one that continues into
-    // it. A `finally` body is lowered once per way out of its `try`, so the
-    // result alone names every copy of the call.
-    let [call] = semantics
-        .predecessor_edges(guard.point)
-        .find_map(|(_, edge)| semantics.call_result_site_ids(subject, edge.source_point))?
-    else {
-        panic!("one call produces a result at one continuation");
-    };
-    let call = semantics
-        .call_site(*call)
-        .expect("the call-result index names a live call site");
-    if !matches!(call.invocation_mode, CallInvocationMode::Ordinary) {
-        return None;
-    }
+    let (call, _) = tested_call(procedure, guard)?;
     // A call the engine cannot model constrains each value it was handed, so
-    // every directly passed argument is a subject. A spread hands over a
-    // container, not the value, and names nothing the engine can bind.
+    // every directly passed argument is a subject. What a spread hands over
+    // reaches the engine through `condition_actuals` instead, which lists it
+    // once per procedure.
     let values = call
         .arguments
         .iter()
         .filter(|argument| matches!(argument.expansion, CallArgumentExpansion::Direct(_)))
         .map(|argument| argument.value)
         .collect::<Vec<_>>();
-    if values.is_empty() {
+    if values.is_empty()
+        && call
+            .arguments
+            .iter()
+            .all(|argument| matches!(argument.expansion, CallArgumentExpansion::Direct(_)))
+    {
         return None;
     }
     // A modeled predicate classifies its first argument, which must be the
@@ -190,8 +863,15 @@ fn guard_call_outcome(
     // One native operation serves every lookup this guard needs: the callee,
     // and the annotation head of a workspace helper in another file.
     let python = python_analyzer(workspace);
-    let _scope = AnalyzerQueryScope::new(python);
-    let mut operation = PythonDefinitionBatchOperation::new(python);
+    let _scope = AnalyzerQueryScope::with_cancellation(python, cancellation);
+    let mut operation =
+        PythonDefinitionBatchOperation::new(python).with_cancellation(Some(cancellation.clone()));
+    // Resolving the callee scans bindings before the operation first checks
+    // its token. A stopped request answers anything here; the hook boundary
+    // reports it as cancelled.
+    if cancellation.is_cancelled() {
+        return None;
+    }
     match exact_callee(workspace, &mut operation, &file, &prepared, function) {
         GuardCallee::Unmodeled => return Some(CallGuardOutcome::Unmodeled { values }),
         GuardCallee::Workspace(target) => {

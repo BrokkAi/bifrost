@@ -804,7 +804,7 @@ pub(crate) fn build_cpp_edges<Output, F>(
     visibility: &VisibilityIndex<'_>,
     domain: EdgeNodeDomain<'_>,
     keep_file: F,
-) -> Output
+) -> Option<Output>
 where
     Output: UsageEdgeBuildOutput<String>,
     F: Fn(&ProjectFile) -> bool + Sync,
@@ -813,7 +813,7 @@ where
     let dispatch = CppDispatch::new(analyzer, token);
     let cancellation = analyzer.active_query_cancellation();
     prewarm_project_using_index(visibility);
-    build_edge_output(files, keep_file, |file| {
+    build_edge_output(files, cancellation.as_ref(), keep_file, |file| {
         parse_and_collect_with_domain(
             analyzer,
             file,
@@ -830,6 +830,7 @@ where
             },
         )
     })
+    .ok()
 }
 
 pub(crate) struct CppEdgeResolver<'a> {
@@ -854,7 +855,7 @@ impl<'a> CppEdgeResolver<'a> {
         domain: EdgeNodeDomain<'_>,
         keep_file: F,
         finish: impl FnOnce(Output, &CppDispatch<'_>, &VisibilityIndex<'_>) -> R,
-    ) -> R
+    ) -> Option<R>
     where
         Output: UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
@@ -875,8 +876,8 @@ impl<'a> CppEdgeResolver<'a> {
             &dispatch.source(),
             &roots,
         );
-        let output = build_cpp_edges(analyzer, token, &self.files, &visibility, domain, keep_file);
-        finish(output, &dispatch, &visibility)
+        let output = build_cpp_edges(analyzer, token, &self.files, &visibility, domain, keep_file)?;
+        Some(finish(output, &dispatch, &visibility))
     }
 
     fn build_edges_for_domain<Output, F>(
@@ -884,7 +885,7 @@ impl<'a> CppEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         domain: EdgeNodeDomain<'_>,
         keep_file: F,
-    ) -> Output
+    ) -> Option<Output>
     where
         Output: UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
@@ -897,7 +898,7 @@ impl<'a> CppEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         nodes: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdges
+    ) -> Option<UsageEdges>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -910,7 +911,7 @@ impl<'a> CppEdgeResolver<'a> {
         callers: &HashSet<String>,
         keep_file: F,
         finish: impl FnOnce(RootedUsageEdges, &CppDispatch<'_>, &VisibilityIndex<'_>) -> R,
-    ) -> R
+    ) -> Option<R>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
@@ -922,11 +923,11 @@ impl<'a> CppEdgeResolver<'a> {
         analyzer: &dyn IAnalyzer,
         nodes: &HashSet<String>,
         keep_file: F,
-    ) -> UsageEdgeWeights
+    ) -> Option<UsageEdgeWeights>
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_edges_for_domain(analyzer, EdgeNodeDomain::Closed(nodes), keep_file)
+        self.build_edges_for_domain(analyzer, EdgeNodeDomain::Graph(nodes), keep_file)
     }
 }
 

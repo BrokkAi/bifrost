@@ -374,8 +374,20 @@ impl PythonAnalyzer {
             Ok(LocatedSemantic::Missing) => {
                 return NativeHierarchy::Unavailable(PythonHierarchyReason::UnresolvedBase);
             }
-            Ok(LocatedSemantic::Cancelled) => {
+            // The crosswalk also answers Cancelled for a stopped session whose
+            // token is live, such as one stopped by a request store failure.
+            Ok(LocatedSemantic::Cancelled) if cancellation.is_cancelled() => {
                 return NativeHierarchy::Stopped(PythonHierarchyReason::Cancelled);
+            }
+            Ok(LocatedSemantic::Cancelled) => {
+                return NativeHierarchy::Stopped(match session.finish(()) {
+                    BoundedResolution::Cancelled { .. } => PythonHierarchyReason::Cancelled,
+                    BoundedResolution::Exceeded { .. } => PythonHierarchyReason::VisitLimit,
+                    BoundedResolution::Unavailable { .. } => {
+                        PythonHierarchyReason::UnknownMemberSurface
+                    }
+                    BoundedResolution::Complete { .. } => PythonHierarchyReason::UnresolvedBase,
+                });
             }
             Err(error) => {
                 self.record_query_failure(error);
@@ -3180,6 +3192,57 @@ mod secondary_stop_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#5658: PEP 695 aliases have no class crosswalk; that content gap must not become an error or an operational hierarchy stop"
+    )]
+    fn pep695_alias_ancestors_stay_open_without_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Bound: pass\ntype Alias[V: Bound] = list[V]\nclass Owner:\n    type Nested = int\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let units = python.get_all_declarations();
+        for name in ["Alias", "Nested"] {
+            let alias = units
+                .iter()
+                .find(|unit| unit.identifier() == name)
+                .unwrap_or_else(|| panic!("{name} in {units:?}"));
+            for direct in [true, false] {
+                let scope = AnalyzerQueryScope::capturing_read_incompleteness(&python);
+                let answer = if direct {
+                    python.get_direct_ancestors(alias)
+                } else {
+                    python.get_ancestors(alias)
+                };
+                let captured = scope.captured_read_incompleteness();
+                drop(scope);
+                assert!(answer.edges.is_empty(), "{name} direct={direct} {answer:?}");
+                assert!(
+                    !answer.keeps_indexed_edges_exact(),
+                    "{name} direct={direct} {answer:?}"
+                );
+                let names_alias = |reason: &HierarchyOpenReason| {
+                    matches!(
+                        reason,
+                        HierarchyOpenReason::UnreadAncestor(unread)
+                            if unread.name == alias.fq_name() && unread.inventory.is_none()
+                    )
+                };
+                assert!(
+                    answer.open.iter().any(names_alias),
+                    "{name} direct={direct} {answer:?}"
+                );
+                assert!(captured.is_empty(), "{name} direct={direct} {captured:?}");
+            }
+        }
+    }
+
+    #[test]
     fn stopped_index_aborts_remaining_reads_with_original_cause() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3876,6 +3939,176 @@ mod crosswalk_reuse_tests {
             outcome,
             SelectedResolutionOperationOutcome::Cancelled(_)
         ));
+    }
+
+    #[test]
+    #[hardwon("#21369: store failure recorded mid-session reported as hierarchy cancellation")]
+    fn mid_session_request_failure_is_a_provider_stop() {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            HierarchyStop, ResolutionIncompleteReason,
+        };
+        use brokk_bifrost_analysis::analyzer::store::StoreError;
+
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "src/models.py",
+                "class Base:\n    pass\n\nclass Child(Base):\n    pass\n",
+            )
+            .build();
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
+        let context = store_context_from_store(
+            fixture.project_dyn().as_ref(),
+            std::sync::Arc::new(store),
+            false,
+        );
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            fixture.project_dyn(),
+            Default::default(),
+            context,
+        )
+        .unwrap();
+        crate::prepare_python_workspace_for_test(&workspace);
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let class = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.is_class() && unit.fq_name().to_string().ends_with("Child"))
+            .expect("child class");
+
+        // The failure arrives after the session exists, so the crosswalk still
+        // locates the class and the hierarchy walk is the first to observe it.
+        for through_consumer in [false, true] {
+            for warm in [false, true] {
+                let scope = AnalyzerQueryScope::new(python);
+                let cancellation = CancellationToken::new();
+                let mut request = python.open_hierarchy_request(&cancellation).unwrap();
+                if warm {
+                    (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                        .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                            assert!(matches!(
+                                read(&class).unwrap(),
+                                PythonHierarchyRead::Ready(_)
+                            ));
+                        })
+                        .unwrap();
+                }
+                let case = format!("warm={warm} consumer={through_consumer}");
+                let outcome = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                    .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                        python.record_query_failure(StoreError::new("mid-session failure"));
+                        if through_consumer {
+                            match python.direct_ancestors_through(&class, read) {
+                                DirectRead::Truncated(reason) => {
+                                    assert!(
+                                        reason == operational_hierarchy_stop(),
+                                        "{case}: {reason:?}"
+                                    )
+                                }
+                                other => panic!("{case}: {other:?}"),
+                            }
+                        } else {
+                            match read(&class).unwrap() {
+                                // The walk ran: a provider stop keeps the
+                                // walk's evidence without a cancellation.
+                                PythonHierarchyRead::Stopped {
+                                    stop: HierarchyStop::Provider(evidence),
+                                    hierarchy: Some(hierarchy),
+                                } => {
+                                    let cancelled = ResolutionIncompleteReason::Cancelled;
+                                    assert!(!evidence.contains_reason(cancelled), "{case}");
+                                    assert!(
+                                        !hierarchy.projection.completion.contains_reason(cancelled),
+                                        "{case}: {:?}",
+                                        hierarchy.projection.completion
+                                    );
+                                }
+                                PythonHierarchyRead::Stopped { stop, .. } => {
+                                    panic!("{case}: {stop:?}")
+                                }
+                                PythonHierarchyRead::Ready(_) => panic!("{case}: ready"),
+                                PythonHierarchyRead::Unavailable => panic!("{case}: unavailable"),
+                            }
+                        }
+                    })
+                    .unwrap();
+                assert!(!cancellation.is_cancelled());
+                assert!(matches!(
+                    outcome,
+                    SelectedResolutionOperationOutcome::Native(())
+                ));
+                assert!(
+                    scope
+                        .request_store_error()
+                        .expect("original request receipt")
+                        .to_string()
+                        .contains("mid-session failure")
+                );
+                assert!(
+                    scope.read_completion() != Err(QueryReadIncomplete::Cancelled),
+                    "{case}: {:?}",
+                    scope.read_completion()
+                );
+            }
+        }
+
+        // Real cancellation during the walk is still cancellation.
+        for warm in [false, true] {
+            let _scope = AnalyzerQueryScope::new(python);
+            let cancellation = CancellationToken::new();
+            let mut request = python.open_hierarchy_request(&cancellation).unwrap();
+            if warm {
+                (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                    .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                        assert!(matches!(
+                            read(&class).unwrap(),
+                            PythonHierarchyRead::Ready(_)
+                        ));
+                    })
+                    .unwrap();
+            }
+            let outcome = (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
+                .with_python_direct_bases(&request.environment, &cancellation, |read| {
+                    cancellation.cancel();
+                    match read(&class).unwrap() {
+                        PythonHierarchyRead::Stopped {
+                            stop: HierarchyStop::Cancelled(completion),
+                            ..
+                        } => assert!(
+                            completion.contains_reason(ResolutionIncompleteReason::Cancelled)
+                        ),
+                        _ => panic!("warm={warm}: not cancelled"),
+                    }
+                })
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                SelectedResolutionOperationOutcome::Cancelled(_)
+            ));
+        }
+
+        // A full hierarchy on a request that already failed locates its class
+        // on a stopped session; with a live token that is not cancellation.
+        {
+            let scope = AnalyzerQueryScope::new(python);
+            let live = CancellationToken::new();
+            python.record_query_failure(StoreError::new("failed request"));
+            let answer = PythonClassHierarchyProvider::class_hierarchy(python, &class, Some(&live));
+            assert_eq!(answer.outcome, PythonHierarchyOutcome::Incomplete);
+            assert_eq!(
+                answer.reason,
+                Some(PythonHierarchyReason::UnknownMemberSurface)
+            );
+            assert!(scope.request_store_error().is_some());
+        }
+        {
+            let _scope = AnalyzerQueryScope::new(python);
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let answer =
+                PythonClassHierarchyProvider::class_hierarchy(python, &class, Some(&cancelled));
+            assert_eq!(answer.reason, Some(PythonHierarchyReason::Cancelled));
+        }
     }
 
     #[test]

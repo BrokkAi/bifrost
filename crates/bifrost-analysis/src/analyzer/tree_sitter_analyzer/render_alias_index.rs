@@ -115,6 +115,7 @@ impl RenderAliasIndex {
                 omission.reason,
                 WorkspaceFileOmissionReason::DanglingSymlink
                     | WorkspaceFileOmissionReason::NonRegular
+                    | WorkspaceFileOmissionReason::SymlinkToNonRegular
                     | WorkspaceFileOmissionReason::NonUtf8Name
             ) || omission.path.is_absolute()
                 || omission.path.as_os_str().is_empty()
@@ -177,6 +178,7 @@ impl RenderAliasIndex {
                 omission.reason,
                 WorkspaceFileOmissionReason::DanglingSymlink
                     | WorkspaceFileOmissionReason::NonRegular
+                    | WorkspaceFileOmissionReason::SymlinkToNonRegular
                     | WorkspaceFileOmissionReason::NonUtf8Name
             ) {
                 continue;

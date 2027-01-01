@@ -32,7 +32,7 @@ use brokk_bifrost_core::analyzer::common::{
     node_source_text_trimmed as node_text_trimmed,
 };
 use brokk_bifrost_core::analyzer::fq_name::{
-    FqName, SegmentKind, joined_segments, segment_interner,
+    FqName, SegmentKind, joined_segments, normalize_joined, segment_interner,
 };
 use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 use brokk_bifrost_core::analyzer::model::{
@@ -99,8 +99,14 @@ pub fn parse_kotlin_file(file: &ProjectFile, source: &str, tree: &Tree) -> Parse
     parsed
 }
 
+/// The joined package name, normalized with [`normalize_joined`] so it agrees
+/// with the [`FqName`] that [`kotlin_package_fq`] re-splits from it. A
+/// backtick-quoted segment may contain a dot (`` package a.`x..y` ``, invalid
+/// on the JVM but accepted by the grammar); without the normalization the
+/// doubled dot survives here and is dropped there (#23448).
 pub fn kotlin_package_name(root: Node<'_>, source: &str) -> String {
-    kotlin_package_components(root, source).join(".")
+    let joined = kotlin_package_components(root, source).join(".");
+    normalize_joined(&joined, ".").into_owned()
 }
 
 pub fn kotlin_package_components(root: Node<'_>, source: &str) -> Vec<String> {
@@ -536,7 +542,7 @@ impl<'a> KotlinVisitor<'a> {
         // than leaving the arity unread (#1651).
         self.add_metadata(
             code_unit.clone(),
-            kotlin_class_like_metadata(node, self.source),
+            kotlin_class_like_metadata(node, self.source, parent.is_some()),
         );
         self.record_supertypes(&code_unit, node);
 
@@ -588,7 +594,7 @@ impl<'a> KotlinVisitor<'a> {
         // An `object` writes no type parameters, so this is always a recorded
         // zero; reading the list rather than assuming it keeps one rule for
         // every Kotlin type declaration.
-        let metadata = kotlin_class_like_metadata(node, self.source);
+        let metadata = kotlin_class_like_metadata(node, self.source, parent.is_some());
         if companion {
             // Companion-ness is not derivable from the indexed identity: a
             // companion and an ordinary nested `object` are both nested classes,
@@ -672,10 +678,7 @@ impl<'a> KotlinVisitor<'a> {
         // reporting "nobody looked" (#3453); the same gate is why JavaScript,
         // TypeScript (#2597), PHP, Ruby (#2912) and Python (#3451) record it.
         let metadata = kotlin_callable_signature_metadata(signature, facts, node, self.source)
-            .with_declaration_only(
-                kotlin_has_modifier(node, "external")
-                    && first_named_child(node, "function_body").is_none(),
-            )
+            .with_declaration_only(first_named_child(node, "function_body").is_none())
             .with_callable_modifiers(
                 parent.is_some_and(|owner| self.singleton_owners.contains(owner)),
                 false,
@@ -1184,9 +1187,28 @@ fn kotlin_class_signature(node: Node<'_>, source: &str) -> String {
     )
 }
 
-fn kotlin_class_like_metadata(node: Node<'_>, source: &str) -> SignatureMetadata {
+/// `nested` is whether the declaration has an owning class-like declaration.
+/// The declaration walk indexes class-like declarations only at top level and
+/// in class-like bodies, never in function bodies, so a nested declaration is
+/// always a member.
+fn kotlin_class_like_metadata(node: Node<'_>, source: &str, nested: bool) -> SignatureMetadata {
+    // Only an `inner class` holds the enclosing instance. Every other nested
+    // class-like declaration, including every `object` and `companion object`,
+    // compiles to a JVM static nested class and does not see the enclosing
+    // class's type parameters. Published-signature consumers read this instead
+    // of re-parsing the declaring file to find that boundary.
+    let holds_no_enclosing_instance = nested && !kotlin_has_modifier(node, "inner");
+    // Interface-ness follows the JVM shape Java records: an `interface`, a
+    // `fun interface` and an `annotation class` all compile to interfaces.
+    let is_interface = matches!(
+        kotlin_class_like_kind(node),
+        Some(KotlinClassLikeKind::Interface | KotlinClassLikeKind::Annotation)
+    );
     SignatureMetadata::new(kotlin_class_signature(node, source), Vec::new())
         .with_recorded_type_parameters(kotlin_declared_type_parameter_names(node, source))
+        .with_class_like_static(holds_no_enclosing_instance)
+        .with_source_declared_visibility(kotlin_callable_declared_visibility(node, source))
+        .with_class_like_interface(is_interface)
 }
 
 /// Callable signature: the function header (modifiers, `fun`, receiver, name,
@@ -2052,6 +2074,93 @@ println(shoutGreeting())
         // The trailing println statement is script code, not a declaration.
         assert!(!names.iter().any(|name| name.contains("println")));
     }
+
+    /// Published-signature consumers stop an enclosing type-parameter walk at
+    /// a declaration that holds no enclosing instance, and tell an `inner
+    /// class` from a nested one, without re-parsing the declaring file. The
+    /// local class and the anonymous object are not declarations, so they
+    /// publish no flag that a consumer could misread.
+    #[test]
+    fn nested_class_likes_publish_whether_they_hold_an_enclosing_instance() {
+        let source = r#"
+package p
+
+class Outer<T> {
+    class Nested
+    inner class Inner {
+        class NestedInInner
+        inner class InnerInInner
+    }
+    private inner class PrivateInner
+    object Singleton {
+        class InSingleton
+    }
+    companion object {
+        class InCompanion
+    }
+    interface Port {
+        class InPort
+    }
+    enum class Mode {
+        ON;
+        class InMode
+    }
+    annotation class Marker
+    data class Row(val v: Int)
+    value class Id(val raw: Int)
+    sealed class Shape
+    fun local() {
+        class Local
+        object : Port {}
+    }
+}
+
+object TopLevelObject
+interface TopLevelPort
+"#;
+        let (_, parsed) = parse(source);
+        let mut flags: Vec<(String, bool)> = parsed
+            .declarations()
+            .iter()
+            .filter(|unit| unit.is_class())
+            .map(|unit| {
+                let [metadata] = parsed.signature_metadata[unit].as_slice() else {
+                    panic!("{unit:?} has one metadata row");
+                };
+                (
+                    unit.short_name().to_string(),
+                    metadata.class_like_is_static(),
+                )
+            })
+            .collect();
+        flags.sort();
+        let expected: Vec<(String, bool)> = [
+            ("Outer", false),
+            ("Outer.Companion", true),
+            ("Outer.Companion.InCompanion", true),
+            ("Outer.Id", true),
+            ("Outer.Inner", false),
+            ("Outer.Inner.InnerInInner", false),
+            ("Outer.Inner.NestedInInner", true),
+            ("Outer.Marker", true),
+            ("Outer.Mode", true),
+            ("Outer.Mode.InMode", true),
+            ("Outer.Nested", true),
+            ("Outer.Port", true),
+            ("Outer.Port.InPort", true),
+            ("Outer.PrivateInner", false),
+            ("Outer.Row", true),
+            ("Outer.Shape", true),
+            ("Outer.Singleton", true),
+            ("Outer.Singleton.InSingleton", true),
+            ("TopLevelObject", false),
+            ("TopLevelPort", false),
+        ]
+        .into_iter()
+        .map(|(name, flag)| (name.to_string(), flag))
+        .collect();
+        assert_eq!(flags, expected);
+    }
 }
 
 #[cfg(test)]
@@ -2096,6 +2205,85 @@ fun <T> identity(value: T): T = value
                 ("Registry", 0),
                 ("Rows", 1),
             ],
+        );
+    }
+}
+
+#[cfg(test)]
+mod class_like_visibility_tests {
+    use super::*;
+    use tree_sitter::Parser;
+
+    /// Java's member-type and wildcard-import lookups read a Kotlin type's
+    /// declared visibility and interface-ness from its published signature.
+    /// The visibility is the type's own modifier, never its constructor's, and
+    /// `fun interface` and `annotation class` are JVM interfaces as in Java.
+    #[test]
+    fn class_like_visibility_and_interface_kind() {
+        use DeclaredVisibility::*;
+
+        let source = r#"package pkg
+class Host {
+    protected class Nested
+    private inner class Inner
+    private companion object {}
+}
+internal class Module
+private class Hidden
+internal object Registry {}
+interface Contract
+fun interface Action { fun run() }
+annotation class Marker
+enum class Color { RED }
+sealed interface Closed
+data class Record(val x: Int)
+class C private constructor(x: Int)
+"#;
+        let file = ProjectFile::new(
+            std::env::temp_dir().join("kotlin-class-like-visibility-tests"),
+            "sample/Sample.kt",
+        );
+        let mut parser = Parser::new();
+        parser
+            .set_language(&crate::kotlin::language::LANGUAGE.into())
+            .expect("load Kotlin grammar");
+        let tree = parser.parse(source, None).expect("parse Kotlin source");
+        let parsed = parse_kotlin_file(&file, source, &tree);
+
+        let mut actual = parsed
+            .declarations()
+            .iter()
+            .filter(|unit| unit.is_class())
+            .map(|unit| {
+                let [metadata] = parsed.signature_metadata[unit].as_slice() else {
+                    panic!("{unit:?} has one metadata row");
+                };
+                (
+                    unit.short_name(),
+                    metadata.callable_declared_visibility(),
+                    metadata.class_like_is_interface(),
+                )
+            })
+            .collect::<Vec<_>>();
+        actual.sort_unstable_by_key(|row| row.0);
+        assert_eq!(
+            actual,
+            [
+                ("Action", Some(Public), true),
+                ("C", Some(Public), false),
+                ("Closed", Some(Public), true),
+                ("Color", Some(Public), false),
+                ("Contract", Some(Public), true),
+                ("Hidden", Some(Private), false),
+                ("Host", Some(Public), false),
+                ("Host.Companion", Some(Private), false),
+                ("Host.Inner", Some(Private), false),
+                ("Host.Nested", Some(Protected), false),
+                ("Marker", Some(Public), true),
+                ("Module", Some(Internal), false),
+                ("Record", Some(Public), false),
+                ("Registry", Some(Internal), false),
+            ]
         );
     }
 }

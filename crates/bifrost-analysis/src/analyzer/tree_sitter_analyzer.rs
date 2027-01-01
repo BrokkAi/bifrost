@@ -3661,6 +3661,20 @@ pub(crate) fn listing_may_withdraw_proof(
     )
 }
 
+pub(crate) fn listing_has_selected_domain_hiding_omission(
+    project: &dyn Project,
+    listing: Option<&SharedWorkspaceFileListing>,
+    language: Language,
+) -> Result<bool, StoreError> {
+    Ok(ListingWithdrawal::observed(
+        current_listing_omissions(project, listing)?
+            .as_deref()
+            .map(Vec::as_slice),
+        language,
+    )
+    .contains(ListingWithdrawal::SELECTED_DOMAIN_HIDING_OMISSION))
+}
+
 /// The current listing's omissions: the project's cached listing when it has
 /// one, else the listing the enclosing update already read. The withdrawal
 /// decision and the update's observed-listing fact both read this, so they
@@ -5752,6 +5766,7 @@ struct SelectedConfiguration {
     /// Paths a language that opts in could neither read nor prove absent,
     /// sorted by path. Empty for every other language.
     unavailable: Box<[UnavailableConfigurationInput]>,
+    listing_omissions: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for SelectedConfiguration {
@@ -5771,6 +5786,7 @@ impl SelectedConfiguration {
         let mut ordered = inputs.iter().collect::<Vec<_>>();
         ordered.sort_by_key(|input| input.relative_path());
         Self {
+            listing_omissions: capture.listing_omissions.clone(),
             unavailable: capture.unavailable.clone().into_boxed_slice(),
             rust_cargo_external_reads: capture.rust_cargo_external_reads_arc(),
             rust_cargo_acquisition_complete: capture
@@ -5779,21 +5795,24 @@ impl SelectedConfiguration {
             rust_cargo_effective_digest: capture
                 .rust_cargo_acquisition()
                 .map(|view| view.effective_digest()),
-            digest: crate::analyzer::store::bind_unavailable_configuration_digest(
-                crate::analyzer::store::bind_acquired_configuration_digest(
-                    crate::analyzer::store::configuration_digest(ordered.iter().map(|input| {
-                        (
-                            input.relative_path(),
-                            input.content_oid(),
-                            Some(input.file_present),
-                        )
-                    })),
-                    capture.rust_cargo_acquisition().map(|view| view.digest()),
+            digest: brokk_bifrost_store_api::workspace_inputs::bind_listing_omissions(
+                crate::analyzer::store::bind_unavailable_configuration_digest(
+                    crate::analyzer::store::bind_acquired_configuration_digest(
+                        crate::analyzer::store::configuration_digest(ordered.iter().map(|input| {
+                            (
+                                input.relative_path(),
+                                input.content_oid(),
+                                Some(input.file_present),
+                            )
+                        })),
+                        capture.rust_cargo_acquisition().map(|view| view.digest()),
+                    ),
+                    capture
+                        .unavailable
+                        .iter()
+                        .map(|gap| (gap.rel_path.as_str(), gap.cause.as_str())),
                 ),
-                capture
-                    .unavailable
-                    .iter()
-                    .map(|gap| (gap.rel_path.as_str(), gap.cause.as_str())),
+                &capture.listing_omissions,
             ),
             absent_paths: inputs
                 .iter()
@@ -5815,6 +5834,45 @@ impl SelectedConfiguration {
                 .unavailable
                 .binary_search_by(|gap| gap.rel_path.as_str().cmp(path))
                 .is_ok()
+    }
+
+    /// Cold capture uses the exact listing, even for sources that never
+    /// reached the index. Check only affected subtrees with a retained,
+    /// unlisted input. A separate build inventory can still select it, so
+    /// ask the capture owner to rebuild instead of deleting rows directly.
+    fn lost_ancestor_probe(
+        &self,
+        domain: crate::analyzer::store::AncestorMetadata,
+        root: &std::path::Path,
+        changed: &BTreeSet<ProjectFile>,
+        listed: &BTreeSet<ProjectFile>,
+    ) -> bool {
+        use crate::analyzer::store::workspace_inputs::metadata_ancestor_directories;
+        let source = |file: &ProjectFile| {
+            (domain.is_source)(file.rel_path())
+                && brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_some()
+        };
+        let mut removed = changed
+            .iter()
+            .filter(|file| !listed.contains(*file) && source(file))
+            .peekable();
+        if removed.peek().is_none() {
+            return false;
+        }
+        metadata_ancestor_directories(removed)
+            .into_iter()
+            .any(|directory| {
+                !directory.as_os_str().is_empty()
+                    && domain.names.iter().any(|name| {
+                        let file = ProjectFile::new(root, directory.join(name));
+                        !listed.contains(&file)
+                            && self.contains_input(&crate::path_utils::rel_path_string(&file))
+                    })
+                    && !listed
+                        .range(ProjectFile::new(root, &directory)..)
+                        .take_while(|file| file.rel_path().starts_with(&directory))
+                        .any(source)
+            })
     }
 
     /// The selection after one present input was republished in place.
@@ -6738,6 +6796,32 @@ impl ListingWithdrawal {
     const READ_FAILURE: Self = Self(2);
     /// A listed source whose stat or content identity no longer validates.
     const VALIDATION_FAILURE: Self = Self(4);
+    /// Source may be missing even within the caller's selected domain.
+    const SELECTED_DOMAIN_HIDING_OMISSION: Self = Self(8);
+
+    fn observed(
+        omissions: Option<&[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission]>,
+        language: Language,
+    ) -> Self {
+        let both = Self::HIDING_OMISSION.union(Self::SELECTED_DOMAIN_HIDING_OMISSION);
+        let Some(omissions) = omissions else {
+            return both;
+        };
+        let mut observed = Self::NONE;
+        for omission in omissions {
+            if !omission_hides_source(language, omission) {
+                continue;
+            }
+            if !crate::analyzer::i_analyzer::is_scoped_selection_boundary(
+                &omission.path,
+                omission.reason,
+            ) {
+                return both;
+            }
+            observed = Self::HIDING_OMISSION;
+        }
+        observed
+    }
 
     fn contains(self, cause: Self) -> bool {
         self.0 & cause.0 == cause.0
@@ -6761,6 +6845,11 @@ impl WorkspaceInventoryCompleteness {
 
     fn has_hiding_omission(&self) -> bool {
         self.withdrawal.contains(ListingWithdrawal::HIDING_OMISSION)
+    }
+
+    fn has_selected_domain_hiding_omission(&self) -> bool {
+        self.withdrawal
+            .contains(ListingWithdrawal::SELECTED_DOMAIN_HIDING_OMISSION)
     }
 
     fn mark_incomplete(&mut self) {
@@ -6799,14 +6888,9 @@ impl WorkspaceInventoryCompleteness {
         omissions: Option<&[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission]>,
         language: Language,
     ) {
-        let hidden = omissions.is_none_or(|omissions| {
-            omissions
-                .iter()
-                .any(|omission| omission_hides_source(language, omission))
-        });
-        if hidden {
-            self.withdrawal = self.withdrawal.union(ListingWithdrawal::HIDING_OMISSION);
-        }
+        self.withdrawal = self
+            .withdrawal
+            .union(ListingWithdrawal::observed(omissions, language));
     }
 
     fn require(&mut self, condition: bool) {
@@ -7708,6 +7792,32 @@ impl RetainedBytes for ParseabilityDecision {
     }
 }
 
+/// The repository that supplies `file`'s generation blob `oid` (#22535).
+///
+/// The owning checkout, chosen by the project's own ownership rule
+/// ([`Project::workspace_root_for_file`]), comes first, so a blob held by an
+/// enrolled checkout under a non-repository anchor is found. It is the answer
+/// when it is the workspace root or its object database holds `oid`.
+/// Otherwise the workspace root's repository, the only one consulted before,
+/// is the answer, and the owner's repository only when the root has none. The
+/// OID is the blob's content address, so either supplies the selected bytes.
+pub(crate) fn discover_generation_odb_for_file(
+    project: &dyn Project,
+    file: &ProjectFile,
+    oid: Oid,
+) -> Option<git2::Repository> {
+    let owner = project.workspace_root_for_file(file);
+    let owned = gitblob::discover(&owner);
+    if owner == project.root()
+        || owned
+            .as_ref()
+            .is_some_and(|repo| repo.odb().is_ok_and(|odb| odb.read_header(oid).is_ok()))
+    {
+        return owned;
+    }
+    gitblob::discover(project.root()).or(owned)
+}
+
 fn source_bytes_for_oid(project: &dyn Project, file: &ProjectFile, oid: Oid) -> Option<Vec<u8>> {
     if let Ok(snapshot) = project.read_source_snapshot(file)
         && snapshot.oid() == oid
@@ -7719,7 +7829,7 @@ fn source_bytes_for_oid(project: &dyn Project, file: &ProjectFile, oid: Oid) -> 
     {
         return Some(bytes);
     }
-    let repo = gitblob::discover(project.root())?;
+    let repo = discover_generation_odb_for_file(project, file, oid)?;
     gitblob::read_blob(&repo, &oid.to_string()).ok()
 }
 
@@ -9158,9 +9268,18 @@ domain_memo_set! {
 use crate::analyzer::store::declaration_placements::{
     DeclarationPlacementOverlay, DeclarationPlacementProvider, FileDeclarationPlacementRead,
     FileDeclarationPlacements, OverlayPlacementSource, PlacementMemoIdentity,
+    SourceDeclarationPlacements, SourceFileTestScope,
 };
 
 type DeclarationPlacements = Arc<dyn FileDeclarationPlacements>;
+
+/// The source placement reader a request got from its provider, kept until the
+/// request ends: the provider builds it once for the request even when its own
+/// retention keeps nothing.
+type SourceDeclarationPlacementMemo = KeyedPoolSafeMemo<
+    brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+    Arc<dyn SourceDeclarationPlacements>,
+>;
 type DeclarationPlacementMemo = KeyedPoolSafeMemo<
     (
         brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
@@ -9301,6 +9420,7 @@ pub struct QueryReadCache {
         Arc<KeyedPoolSafeMemo<IdentifierCandidateLookupKey, IdentifierCandidateMemoEntry>>,
     declaration_placements: Arc<DeclarationPlacementMemo>,
     declaration_placement_overlays: Arc<DeclarationPlacementOverlayMemo>,
+    source_declaration_placements: Arc<SourceDeclarationPlacementMemo>,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub identifier_candidate_query_executions: Arc<AtomicUsize>,
@@ -9520,6 +9640,26 @@ impl<'a> ReadKeySink<'a> {
         crate::analyzer::i_analyzer::record_read_on_active_ledgers(self.contexts, key);
     }
 
+    /// Record a declaration read bounded to the files its caller requested.
+    ///
+    /// The read reports each requested file it cannot answer by path, so a
+    /// source missing elsewhere in the inventory cannot hide one of its
+    /// declarations, and it does not select the inventory obligation. A
+    /// requested file can still hide declarations in an unseen C# branch, so
+    /// that obligation stays (#23815).
+    fn push_requested_files(&mut self, key: crate::analyzer::read_ledger::ReadKey) {
+        debug_assert!(
+            matches!(&key, ReadKey::Scope { .. }),
+            "a requested-files read is a language scope key, got {key:?}"
+        );
+        if matches!(&key, ReadKey::Scope { languages, .. } if languages.contains(&Language::CSharp))
+            && self.csharp_scope_key.is_none()
+        {
+            self.csharp_scope_key = Some(key.clone());
+        }
+        crate::analyzer::i_analyzer::record_read_on_active_ledgers(self.contexts, key);
+    }
+
     /// Record a file-membership input without the declaration/compilation
     /// obligations [`Self::push`] selects.
     ///
@@ -9549,11 +9689,16 @@ fn rust_placement_memo_retires_at_request_reset() {
     let mut cache = QueryReadCache::new(1024);
     let before = Arc::clone(&cache.declaration_placements);
     let before_overlays = Arc::clone(&cache.declaration_placement_overlays);
+    let before_sources = Arc::clone(&cache.source_declaration_placements);
     cache.reset_request_caches();
     assert!(!Arc::ptr_eq(&before, &cache.declaration_placements));
     assert!(!Arc::ptr_eq(
         &before_overlays,
         &cache.declaration_placement_overlays
+    ));
+    assert!(!Arc::ptr_eq(
+        &before_sources,
+        &cache.source_declaration_placements
     ));
 }
 
@@ -9623,6 +9768,7 @@ impl QueryReadCache {
             identifier_candidate_units: Arc::new(KeyedPoolSafeMemo::new()),
             declaration_placements: Arc::new(KeyedPoolSafeMemo::new()),
             declaration_placement_overlays: Arc::new(KeyedPoolSafeMemo::new()),
+            source_declaration_placements: Arc::new(KeyedPoolSafeMemo::new()),
             #[cfg(any(test, feature = "test-support"))]
             identifier_candidate_query_executions: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -9732,6 +9878,7 @@ impl QueryReadCache {
         self.identifier_candidate_units = Arc::new(KeyedPoolSafeMemo::new());
         self.declaration_placements = Arc::new(KeyedPoolSafeMemo::new());
         self.declaration_placement_overlays = Arc::new(KeyedPoolSafeMemo::new());
+        self.source_declaration_placements = Arc::new(KeyedPoolSafeMemo::new());
         #[cfg(any(test, feature = "test-support"))]
         {
             self.identifier_candidate_query_executions = Arc::new(AtomicUsize::new(0));
@@ -10344,7 +10491,12 @@ impl PinnedSourceBytes {
                 .pinned_git_probes
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let repo = gitblob::discover(file.root())?;
+        let repo = match &self.resolver {
+            Some(resolver) if file.root() == resolver.project.root() => {
+                discover_generation_odb_for_file(resolver.project.as_ref(), file, oid)
+            }
+            _ => gitblob::discover(file.root()),
+        }?;
         let length = {
             let odb = repo.odb().ok()?;
             let (length, kind) = odb.read_header(oid).ok()?;
@@ -15592,6 +15744,9 @@ impl TreeSitterAnalyzerCore {
                 files,
                 captured,
                 unavailable,
+                // Only C# derives a parse configuration, and it records no
+                // listing omissions.
+                &[],
                 acquired,
                 store_context,
                 &decisions,
@@ -16297,6 +16452,7 @@ impl TreeSitterAnalyzerCore {
                     &indexed_files,
                     &configuration,
                     &unavailable,
+                    &capture.listing_omissions,
                     acquired.as_ref(),
                     store_context,
                     &HashMap::default(),
@@ -16615,6 +16771,25 @@ impl TreeSitterAnalyzerCore {
         if !Self::captures_workspace_configuration(adapter.language()) {
             return Ok((WorkspaceConfigurationCapture::default(), Vec::new()));
         }
+        let selector = crate::analyzer::store::store_language_support_for_hook(
+            adapter.language(),
+            "configuration_listing_selector",
+        )
+        .and_then(|support| support.configuration_listing_selector());
+        if let Some(select) = selector {
+            let listing = match workspace_snapshot {
+                Some(snapshot) => snapshot.shared_listing(),
+                None => project.all_files_with_omissions()?,
+            };
+            let (mut capture, refusals) =
+                Self::workspace_configuration_inputs_for_files_with_refusals(
+                    project,
+                    adapter,
+                    listing.files(),
+                )?;
+            capture.listing_omissions = select(project, &listing);
+            return Ok((capture, refusals));
+        }
         let files = match workspace_snapshot {
             Some(snapshot) => Cow::Borrowed(snapshot.files()),
             None => Cow::Owned((*project.all_files_shared()?).clone()),
@@ -16632,53 +16807,35 @@ impl TreeSitterAnalyzerCore {
         captures_unavailable: bool,
         file: &ProjectFile,
     ) -> std::io::Result<Result<WorkspaceConfigurationInput, UnavailableConfigurationCause>> {
-        // Python roots and marker evidence are selected from the
-        // project snapshot, including unsaved configuration. Retain
-        // those exact inputs with the existing workspace relation. The
-        // owner is the one every other metadata read uses: a source
-        // scope refuses reads outside its membership, so its configuration
-        // is read through the separately approved build provider, and
-        // through the view itself only where it holds an unsaved buffer.
-        let bytes = match support.and_then(|s| s.configuration_input_max_bytes(file.rel_path())) {
-            Some(max_bytes) => match read_generation_input_limited(project, file, max_bytes) {
-                Ok(Some(bytes)) => Ok(bytes),
-                Ok(None) if captures_unavailable => {
-                    return Ok(Err(UnavailableConfigurationCause::Oversized));
-                }
-                Ok(None) => {
-                    return Err(std::io::Error::other(format!(
-                        "reading {}: configuration input exceeds {max_bytes} bytes",
-                        file.rel_path().display()
-                    )));
-                }
-                Err(error) => Err(error),
-            },
-            None => read_generation_input(project, file),
-        };
-        match bytes {
-            Ok(bytes) => Ok(Ok(WorkspaceConfigurationInput::new(
+        use crate::analyzer::store::{ConfigurationInputRead, read_configuration_snapshot};
+
+        let read = ConfigurationInputRead::classify(support, file, |max| {
+            without_project_reads(|| {
+                let owner = crate::analyzer::store::workspace_inputs::metadata_project(
+                    project,
+                    file.rel_path(),
+                );
+                read_configuration_snapshot(owner, file, max)
+            })
+        });
+        match read {
+            ConfigurationInputRead::Present(snapshot) => Ok(Ok(WorkspaceConfigurationInput::new(
                 crate::path_utils::rel_path_string(file),
-                bytes.into_boxed_slice(),
+                snapshot.into_bytes().into_boxed_slice(),
             ))),
             // Retained absence has its own presence bit; a later empty
             // file changes the configuration digest without changing its OID.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && support.is_some_and(|support| {
-                        support.retains_absent_configuration_input(file.rel_path())
-                    }) =>
-            {
-                Ok(Ok(WorkspaceConfigurationInput::absent(
-                    crate::path_utils::rel_path_string(file),
-                )))
+            ConfigurationInputRead::Absent => Ok(Ok(WorkspaceConfigurationInput::absent(
+                crate::path_utils::rel_path_string(file),
+            ))),
+            ConfigurationInputRead::Oversized(_) if captures_unavailable => {
+                Ok(Err(UnavailableConfigurationCause::Oversized))
             }
-            // Only a proven `NotFound` is absence. A contained-read
-            // refusal or a nonregular file keeps its type so a consumer
-            // can leave its proof incomplete rather than read it as absent.
-            // A language that opts in records the path as unavailable
-            // evidence instead of failing the whole capture.
-            Err(error) => {
-                let cause = UnavailableConfigurationCause::from_io_error(&error);
+            ConfigurationInputRead::Oversized(max_bytes) => Err(std::io::Error::other(format!(
+                "reading {}: configuration input exceeds {max_bytes} bytes",
+                file.rel_path().display()
+            ))),
+            ConfigurationInputRead::Failed(cause, error) => {
                 if captures_unavailable {
                     Ok(Err(cause))
                 } else if cause == UnavailableConfigurationCause::ReadUnavailable {
@@ -16812,6 +16969,7 @@ impl TreeSitterAnalyzerCore {
                 .into_iter()
                 .map(|(rel_path, cause)| UnavailableConfigurationInput { rel_path, cause })
                 .collect(),
+            listing_omissions: Vec::new(),
             rust_cargo: None,
         };
         if let Some(support) = support {
@@ -17671,6 +17829,7 @@ impl TreeSitterAnalyzerCore {
         files: &[ProjectFile],
         configuration: &[WorkspaceConfigurationInput],
         unavailable: &[UnavailableConfigurationInput],
+        listing_omissions: &[(String, String)],
         acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
         store_context: &AnalyzerStoreContext,
         decisions: &HashMap<ProjectFile, crate::analyzer::store::FileVersionDecision>,
@@ -18061,6 +18220,7 @@ impl TreeSitterAnalyzerCore {
                     &anchors,
                     &configuration.iter().map(|input| input as &dyn brokk_bifrost_resolution_api::store_rust_go_types::WorkspaceConfigurationInputView).collect::<Vec<_>>(),
                     unavailable,
+                    Some(listing_omissions),
                     &foreign_source_paths[&lang],
                     &refusals_by_language[&lang],
                     &inventories,
@@ -19540,7 +19700,7 @@ impl TreeSitterAnalyzerCore {
                 Err(error) => Some(error),
             }
         };
-        let lookup = gitblob::discover(self.project.root())
+        let lookup = discover_generation_odb_for_file(self.project.as_ref(), file, oid)
             .map_or(PinnedSourceLookup::Unavailable, |repo| {
                 self.odb_source_record_limited(&repo, oid, limit)
             });
@@ -21729,6 +21889,44 @@ impl TreeSitterAnalyzerCore {
             .or_else(|| self.prepared_syntax_store_get(key))
     }
 
+    /// Borrow ordinary indexed syntax without resolving a source, replaying reads or
+    /// admitting a tree. A miss leaves parsing to the definition hook.
+    #[doc(hidden)]
+    pub fn resident_indexed_prepared_syntax(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+    ) -> Option<Arc<PreparedSyntaxTree>> {
+        let language = file.language();
+        if language != Language::Rust
+            || language != self.adapter.language()
+            || language.uses_configured_parse_variants()
+        {
+            return None;
+        }
+        let oid = self.indexed_live_snapshot.oid_for_path(file)?;
+        let key = PreparedSyntaxCacheKey {
+            file_state: Self::transient_cache_key(oid, file),
+            origin: PreparedSourceOrigin::Disk,
+            flavor: PreparedSyntaxCacheFlavor::Indexed,
+        };
+        let prepared = self.prepared_syntax_store_get(&key)?;
+        if prepared.source() != source
+            || prepared.source_oid() != oid
+            || prepared.parse_variant() != key.file_state.variant
+            || prepared.dialect() != LanguageDialect::Standard(language)
+            || prepared.preprocessor().is_some()
+            || *prepared.tree().language() != self.adapter.parser_language_for_file(file)
+        {
+            return None;
+        }
+        matches!(
+            prepared.tree().included_ranges().as_slice(),
+            [range] if range.start_byte == 0 && range.end_byte >= source.len()
+        )
+        .then_some(prepared)
+    }
+
     fn prepared_syntax_store_get(
         &self,
         key: &PreparedSyntaxCacheKey,
@@ -22491,24 +22689,23 @@ impl TreeSitterAnalyzerCore {
     }
 
     fn finish_record_reads(&self, sink: ReadKeySink<'_>) {
-        if self.adapter.language() == Language::CSharp {
-            for key in &sink.csharp_file_keys {
-                self.adapter.record_read_obligation(self, key);
-            }
+        if self.adapter.language() != Language::CSharp {
+            return;
         }
-        if (sink.csharp_enumeration || sink.membership)
-            && self.adapter.language() == Language::CSharp
-        {
-            // A file-path listing still depends on the selected source
-            // inventory: a source it cannot account for may be missing from
-            // the file list entirely, so the listing is incomplete. Only a
-            // declaration/compilation read selects the unseen-branch gap.
+        for key in &sink.csharp_file_keys {
+            self.adapter.record_read_obligation(self, key);
+        }
+        // A file-path listing still depends on the selected source
+        // inventory: a source it cannot account for may be missing from
+        // the file list entirely, so the listing is incomplete. Only a
+        // declaration/compilation read selects the unseen-branch gap.
+        if sink.csharp_enumeration || sink.membership {
             self.record_csharp_inventory_obligation();
-            if let Some(key) = &sink.csharp_scope_key {
-                self.adapter.record_read_obligation(self, key);
-            } else if sink.csharp_index {
-                self.record_csharp_unseen_branch_obligation(None);
-            }
+        }
+        if let Some(key) = &sink.csharp_scope_key {
+            self.adapter.record_read_obligation(self, key);
+        } else if sink.csharp_index {
+            self.record_csharp_unseen_branch_obligation(None);
         }
     }
 
@@ -22518,8 +22715,16 @@ impl TreeSitterAnalyzerCore {
     /// A source-admission refusal is a recorded exclusion, not missing
     /// evidence (`record_refusal`): it leaves `indexed` false but keeps
     /// `accounted`, so it must not make an enumeration incomplete.
+    /// A hiding omission within the selected domain matters even when every listed
+    /// source is accounted for. Check it before a rebuild adds a live OID
+    /// refusal for the omitted path.
     fn record_csharp_inventory_obligation(&self) {
-        if !self.workspace_inventory_accounted() {
+        if !self.workspace_inventory_accounted()
+            || self
+                .state
+                .workspace_inventory
+                .has_selected_domain_hiding_omission()
+        {
             self.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
                 "selected C# source inventory has unpublished or incomplete facts".into(),
             ));
@@ -24770,53 +24975,6 @@ impl TreeSitterAnalyzerCore {
         true
     }
 
-    /// Source bytes for the plan key's selected snapshot identity.
-    ///
-    /// Lazy resolution preparation publishes rows for the source identity the
-    /// plan selected, never for whatever the working tree currently contains.
-    /// A pinned view resolves verified source through its shared cache or an
-    /// immutable Git object. A live fill that no longer matches fails closed.
-    fn resolution_source_for_snapshot_oid(
-        &self,
-        file: &ProjectFile,
-        oid: Oid,
-        max_source_bytes: usize,
-    ) -> Option<String> {
-        if self.pinned_no_live_disk_fallback {
-            let resolved = self
-                .pinned_source_bytes
-                .as_ref()
-                .map(|pinned| pinned.resolve(file, oid, Some(max_source_bytes)));
-            return match resolved {
-                Some(Ok(PinnedResolve::Loaded(record))) => {
-                    Some(record.snapshot.source().to_owned())
-                }
-                Some(Ok(PinnedResolve::Exceeded)) => None,
-                Some(Ok(PinnedResolve::Binary(_))) => {
-                    self.record_admission_refusal(file, SourceAdmissionRefusal::Binary);
-                    None
-                }
-                Some(Ok(PinnedResolve::Unavailable)) | Some(Err(_)) | None => {
-                    self.record_generation_source_unavailable(file);
-                    None
-                }
-            };
-        }
-        let repo = gitblob::discover(self.project.root())?;
-        match self.odb_source_record_limited(&repo, oid, Some(max_source_bytes)) {
-            PinnedSourceLookup::Loaded(snapshot, _) if snapshot.oid() == oid => {
-                Some(snapshot.source().to_owned())
-            }
-            PinnedSourceLookup::Binary => {
-                self.record_admission_refusal(file, SourceAdmissionRefusal::Binary);
-                None
-            }
-            PinnedSourceLookup::Loaded(_, _)
-            | PinnedSourceLookup::Exceeded
-            | PinnedSourceLookup::Unavailable => None,
-        }
-    }
-
     fn parse_and_store_transient(
         &self,
         file: &ProjectFile,
@@ -25620,7 +25778,7 @@ impl TreeSitterAnalyzerCore {
         // A configured-parse language selects each file's variant from a
         // project view that overlays and the store both move; its listing is
         // re-derived each request. A snapshot that stat-revalidates or holds an
-        // overlay path answers from the filesystem or an unsaved buffer. Full
+        // overlay path answers from the filesystem or a live overlay. Full
         // read-path integrity puts a stronger predicate on the read path than
         // a fence can afford. A dirty file state is an in-memory source of
         // membership the store cannot confirm.
@@ -26045,6 +26203,100 @@ impl TreeSitterAnalyzerCore {
         self.declaration_placements_or_stop(provider, file).ok()
     }
 
+    /// Whether this request reads `provider`'s placements from its source
+    /// reader: the request asked for source placements and no overlay file
+    /// differs from the selected revision. An overlay file can change the
+    /// module routes, and the overlay delta is derived from published
+    /// topology, so such a request reads the published placements.
+    fn reads_source_declaration_placements(
+        &self,
+        provider: &'static dyn DeclarationPlacementProvider,
+    ) -> bool {
+        crate::analyzer::i_analyzer::source_declaration_placement_requested()
+            && self
+                .declaration_placement_overlay_inputs(provider.snapshot_key())
+                .is_some_and(|(_, files)| files.is_empty())
+    }
+
+    /// `provider`'s source placement reader for a request that reads source
+    /// placements (see `reads_source_declaration_placements`), or `None` when
+    /// the provider has none. The request keeps the reader until it ends, so
+    /// every read of the request uses one reader, and a provider whose
+    /// retention is refused still builds it once for the request.
+    fn source_declaration_placements(
+        &self,
+        provider: &'static dyn DeclarationPlacementProvider,
+        snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+    ) -> brokk_bifrost_store_api::error::Result<Option<Arc<dyn SourceDeclarationPlacements>>> {
+        let cancellation = self.active_query_cancellation().unwrap_or_default();
+        // A reader the request already holds answers nothing after
+        // cancellation, as the provider would not, and a wait for another
+        // thread's build ends with it.
+        let cancelled = || {
+            brokk_bifrost_store_api::error::StoreError::cancelled(
+                "source declaration placement read cancelled",
+            )
+        };
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        let read = || {
+            provider.source_placements(self.store_context.store.as_ref(), snapshots, &cancellation)
+        };
+        let (Some(snapshot), Some(memo)) = (
+            snapshots.get(provider.snapshot_key()),
+            self.active_query_cache_handle(|cache| &cache.source_declaration_placements),
+        ) else {
+            return read();
+        };
+        let reader = memo
+            .cell(snapshot)
+            .get_or_try_build_pool_independent_while(&|| !cancellation.is_cancelled(), read)?;
+        if reader.is_none() && cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        Ok(reader.map(|reader| Arc::clone(&*reader)))
+    }
+
+    /// The test scope of `file` from the placement provider's source reader.
+    /// `None` when this request does not read source placements (see
+    /// `reads_source_declaration_placements`) or the provider has no source
+    /// reader; the caller then uses its published evidence.
+    #[doc(hidden)]
+    pub fn source_file_test_scope(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<Result<SourceFileTestScope, QueryReadIncomplete>> {
+        let provider = self.declaration_placement_provider()?;
+        if !self.reads_source_declaration_placements(provider) {
+            return None;
+        }
+        let Ok(snapshots) = self.placement_workspace_snapshots() else {
+            return Some(Err(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                format!("no pinned selection for the test scope of `{file}`").into(),
+            )));
+        };
+        let reader = self.source_declaration_placements(provider, &snapshots);
+        match self.store_query_or_record(
+            // Any file of the crate can mount `file`, so the verdict depends
+            // on the whole language scope, on a memo hit too.
+            |sink| sink.push(self.scope_read_key()),
+            reader,
+            format!("reading the source test scope of `{file}`"),
+        ) {
+            Some(reader) => reader.map(|reader| Ok(reader.file_test_scope(file.rel_path()))),
+            None if self
+                .active_query_cancellation()
+                .is_some_and(|cancellation| cancellation.is_cancelled()) =>
+            {
+                Some(Err(QueryReadIncomplete::Cancelled))
+            }
+            None => Some(Err(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                format!("the source test scope of `{file}` is unavailable").into(),
+            ))),
+        }
+    }
+
     fn declaration_placements_or_stop(
         &self,
         provider: &'static dyn DeclarationPlacementProvider,
@@ -26054,41 +26306,69 @@ impl TreeSitterAnalyzerCore {
         Option<brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop>,
     > {
         let snapshots = self.placement_workspace_snapshots().map_err(|_| None)?;
-        let (overlay_digest, overlay) = self
-            .declaration_placement_overlay_for_provider(provider, &snapshots)
-            .ok_or(None)?;
-        let read = || {
-            provider.placements_for_file_with_overlay(
-                self.store_context.store.as_ref(),
-                &snapshots,
-                file.rel_path(),
-                overlay.as_deref(),
-            )
-        };
-        let placements = if let (Some(snapshot), Some(memo)) = (
-            snapshots.get(provider.snapshot_key()),
-            self.active_query_cache_handle(|cache| &cache.declaration_placements),
-        ) {
-            let mut gap = None;
-            let result = memo
-                .cell(&(snapshot.clone(), overlay_digest, file.clone()))
-                .get_or_try_build_pool_independent_while(&|| true, || {
-                    let value = read()?;
-                    match value {
-                        Some(FileDeclarationPlacementRead::Gap { reason }) => {
-                            gap = Some(reason);
-                            Ok(None)
+        type Read = brokk_bifrost_store_api::error::Result<Option<FileDeclarationPlacementRead>>;
+        let memoized = |overlay_digest: StableDigest, read: &dyn Fn() -> Read| {
+            if let (Some(snapshot), Some(memo)) = (
+                snapshots.get(provider.snapshot_key()),
+                self.active_query_cache_handle(|cache| &cache.declaration_placements),
+            ) {
+                let mut gap = None;
+                let result = memo
+                    .cell(&(snapshot.clone(), overlay_digest, file.clone()))
+                    .get_or_try_build_pool_independent_while(&|| true, || {
+                        let value = read()?;
+                        match value {
+                            Some(FileDeclarationPlacementRead::Gap { reason }) => {
+                                gap = Some(reason);
+                                Ok(None)
+                            }
+                            other => Ok(other),
                         }
-                        other => Ok(other),
-                    }
-                });
-            result.map(|value| {
-                value.or_else(|| {
-                    gap.map(|reason| Arc::new(FileDeclarationPlacementRead::Gap { reason }))
+                    });
+                result.map(|value| {
+                    value.or_else(|| {
+                        gap.map(|reason| Arc::new(FileDeclarationPlacementRead::Gap { reason }))
+                    })
                 })
-            })
+            } else {
+                read().map(|placements| placements.map(Arc::new))
+            }
+        };
+        // The source reader needs no published topology, so nothing here
+        // checks or waits for it.
+        let source = if self.reads_source_declaration_placements(provider) {
+            // Asking for the request's reader first stops a cancelled request
+            // before a memoized file answer can.
+            match self.source_declaration_placements(provider, &snapshots) {
+                Err(error) => Some(Err(error)),
+                Ok(None) => None,
+                // The memo key's overlay slot separates these answers from
+                // the published ones of the same request.
+                Ok(Some(reader)) => memoized(
+                    StableDigest::sha256(b"source-declaration-placement"),
+                    &|| Ok(Some(reader.placements_for_file(file.rel_path()))),
+                )
+                .transpose(),
+            }
         } else {
-            read().map(|placements| placements.map(Arc::new))
+            None
+        };
+        let placements = match source {
+            Some(placements) => placements.map(Some),
+            // No source request, or the provider has no source reader.
+            None => {
+                let (overlay_digest, overlay) = self
+                    .declaration_placement_overlay_for_provider(provider, &snapshots)
+                    .ok_or(None)?;
+                memoized(overlay_digest, &|| {
+                    provider.placements_for_file_with_overlay(
+                        self.store_context.store.as_ref(),
+                        &snapshots,
+                        file.rel_path(),
+                        overlay.as_deref(),
+                    )
+                })
+            }
         };
         let placements = self
             .store_query_or_record(
@@ -29102,7 +29382,7 @@ impl TreeSitterAnalyzerCore {
             refused.dedup();
             Ok(brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory { units, refused })
         };
-        self.record_reads(|sink| sink.push(self.scope_read_key()));
+        self.record_reads(|sink| sink.push_requested_files(self.scope_read_key()));
         match read() {
             Ok(units) => Some(units),
             Err(error) => {
@@ -29347,6 +29627,28 @@ impl TreeSitterAnalyzerCore {
                 }
             })
             .collect()
+    }
+
+    pub fn configuration_listing_changed(
+        &self,
+        listing: Option<&SharedWorkspaceFileListing>,
+    ) -> bool {
+        let Some(select) = crate::analyzer::store::store_language_support_for_hook(
+            self.adapter.language(),
+            "configuration_listing_selector",
+        )
+        .and_then(|support| support.configuration_listing_selector()) else {
+            return false;
+        };
+        // Without a selected configuration nothing was published to keep in
+        // step; without a listing the omissions are unknown.
+        let Some(held) = self.state.selected_configuration.as_ref() else {
+            return false;
+        };
+        let Some(listing) = listing else {
+            return true;
+        };
+        select(self.project.as_ref(), listing) != held.listing_omissions
     }
 
     /// Compare the current omission proof with the prior selected certificate.
@@ -29602,7 +29904,8 @@ impl TreeSitterAnalyzerCore {
     }
 
     /// Return the identity that validates supplied text against selected live
-    /// content. A build-generation identity does not identify editor overlays.
+    /// content. A build-generation identity alone does not validate live
+    /// overlay content.
     #[doc(hidden)]
     pub fn selected_native_content_oid(&self, file: &ProjectFile, source: &str) -> Option<Oid> {
         let oid = self.content_oid_of(file, source)?;
@@ -38398,24 +38701,32 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
             } else {
                 false
             };
-            let listing_withdrawn = listing_may_withdraw_proof(
-                working.project.as_ref(),
-                listing,
-                working.adapter.language(),
-            )
-            .unwrap_or_else(|error| {
-                listing_read_error = Some(error);
-                true
-            });
+            let language = working.adapter.language();
+            let omissions = current_listing_omissions(working.project.as_ref(), listing)
+                .unwrap_or_else(|error| {
+                    listing_read_error = Some(error);
+                    None
+                });
+            let observed =
+                ListingWithdrawal::observed(omissions.as_deref().map(Vec::as_slice), language);
+            let listing_withdrawn = observed.contains(ListingWithdrawal::HIDING_OMISSION);
+            let selected_domain_hidden =
+                observed.contains(ListingWithdrawal::SELECTED_DOMAIN_HIDING_OMISSION);
             // Hard-won: #13641 and #19223: the sticky meet cannot clear an
             // incomplete inventory or a cleared hiding omission. Accounted
             // refusals need a sync only when their paths or selection inputs
             // change; unrelated edits retain their recorded exclusions.
             let inventory = &working.state.workspace_inventory;
+            let withdraws_selected_inventory = language == Language::CSharp
+                && selected_domain_hidden
+                && !inventory.has_selected_domain_hiding_omission();
             let refused = &working.state.refused_sources;
             if !inventory.accounted
                 || working.state.workspace_package_inventory_error.is_some()
                 || (inventory.has_hiding_omission() && !listing_withdrawn)
+                || (language == Language::CSharp
+                    && inventory.has_selected_domain_hiding_omission()
+                    && !selected_domain_hidden)
                 || (!inventory.indexed
                     && (refused.is_empty()
                         || changed_files.iter().any(|file| {
@@ -38483,9 +38794,14 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                     refreshed_configuration = Some(fresh);
                 }
             }
+            if working.configuration_listing_changed(listing) {
+                effects = UpdateEffects::UnboundedSources("configuration listing changed");
+                return working.update_all_with_membership(None, Arc::clone(&membership));
+            }
             // Once every proof is withdrawn, a persisting omission has nothing
             // left to withdraw, so an update with no changed file stays a no-op.
             if changed_files.is_empty()
+                && !withdraws_selected_inventory
                 && signature_changes.is_empty()
                 && working.state.update_resolution_error.is_none()
                 && !rust_listing_changed
@@ -38512,7 +38828,7 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                 Ok(configuration) => configuration.flatten(),
                 Err(error) => return self.failed_configured_update(error),
             };
-            // Only additions can introduce an uncaptured ancestor manifest.
+            // Check added Rust sources for uncaptured manifests.
             // Existing source edits keep the generation's captured configuration.
             let mut added_rust_manifest = false;
             // A directory-target main changes package ownership only when it
@@ -38661,6 +38977,18 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                 )
                 && support.captures_unavailable_configuration_inputs()
             {
+                let domain = support.ancestor_metadata();
+                if let Some(domain) = domain
+                    && configuration.lost_ancestor_probe(
+                        domain,
+                        working.project.root(),
+                        changed_files,
+                        refreshed_listing.files(),
+                    )
+                {
+                    effects = UpdateEffects::UnboundedSources("delegate source rebuild");
+                    return working.update_all_with_membership(None, Arc::clone(&membership));
+                }
                 let added_sources = changed_files
                     .iter()
                     .filter(|file| {
@@ -38688,6 +39016,20 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                         return self.failed_configured_update(StoreError::new(format!(
                             "cannot classify configuration candidates of added sources: {error}"
                         )));
+                    }
+                    // Compare in both directions. A retained row can have
+                    // disappeared without a watcher event (#22427).
+                    if let Some(domain) = domain
+                        && domain.paths(added_sources.iter()).any(|path| {
+                            let file = ProjectFile::new(working.project.root(), path);
+                            !candidates.contains(&file)
+                                && !observed.contains_key(&file)
+                                && configuration
+                                    .contains_input(&crate::path_utils::rel_path_string(&file))
+                        })
+                    {
+                        effects = UpdateEffects::UnboundedSources("delegate source rebuild");
+                        return working.update_all_with_membership(None, Arc::clone(&membership));
                     }
                     // `unavailable` is strictly sorted by unique path.
                     let held = |key: &str| {
@@ -38748,10 +39090,6 @@ impl crate::analyzer::IAnalyzer for TreeSitterAnalyzerCore {
                             .iter()
                             .any(|(key, cause)| held(key.as_str()) != Some(*cause));
                 }
-                // As for other nested configuration inputs, a source removal or
-                // an unreported disappearance of a retained unavailable ancestor
-                // does not recapture: the row keeps failing closed until the
-                // next recapture (#22427).
             }
             // A newly governing manifest or an added or removed directory-target
             // main changes package ownership. Rebuild with a fresh configuration
@@ -40368,6 +40706,12 @@ impl crate::analyzer::read_verification::WorkspaceFactIndex for TreeSitterAnalyz
         self.state.workspace_inventory.has_hiding_omission()
     }
 
+    fn selected_domain_hiding_omission_hidden(&self) -> bool {
+        self.state
+            .workspace_inventory
+            .has_selected_domain_hiding_omission()
+    }
+
     fn declaration_facts_digest(&self, declaration: &CodeUnit) -> StableDigest {
         let parent = self.structural_parent_of(declaration);
         declaration_facts_digest(declaration, parent.as_ref())
@@ -41748,12 +42092,43 @@ mod inventory_completeness_tests {
             brokk_bifrost_core::analyzer::model::Language::Java,
         );
         assert!(omission.is_listed(), "no omissions withdraw nothing");
-        omission
-            .require_observed_listing(None, brokk_bifrost_core::analyzer::model::Language::Java);
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::{
+            WorkspaceFileOmission, WorkspaceFileOmissionReason as Reason,
+        };
+
+        let row = |path: &str, reason| WorkspaceFileOmission {
+            path: path.into(),
+            reason,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let boundary = row("", Reason::NotSelected);
+        omission.require_observed_listing(Some(&[boundary]), Language::CSharp);
         assert!(!omission.is_listed() && omission.has_hiding_omission());
+        assert!(!omission.has_selected_domain_hiding_omission());
+        for hidden in [
+            row("", Reason::BoundedTree),
+            row("", Reason::Unknown),
+            row("nested", Reason::NotSelected),
+            row("link", Reason::SymlinkToDirectory),
+            row("dir", Reason::WalkError),
+        ] {
+            let mut inventory = WorkspaceInventoryCompleteness::COMPLETE;
+            let rows = [row("", Reason::NotSelected), hidden];
+            inventory.require_observed_listing(Some(&rows), Language::CSharp);
+            assert!(inventory.has_hiding_omission(), "{rows:?}");
+            assert!(inventory.has_selected_domain_hiding_omission(), "{rows:?}");
+        }
+        omission = WorkspaceInventoryCompleteness::COMPLETE;
+        omission.require_observed_listing(None, Language::CSharp);
+        assert!(omission.has_hiding_omission());
+        assert!(omission.has_selected_domain_hiding_omission());
 
         read_failure.meet(omission);
         assert!(read_failure.has_hiding_omission() && !read_failure.is_listed());
+        assert!(read_failure.has_selected_domain_hiding_omission());
         let mut both = read_failure;
         both.meet(WorkspaceInventoryCompleteness::COMPLETE);
         assert!(!both.is_listed(), "meeting a complete fact clears no cause");
@@ -44527,40 +44902,23 @@ impl crate::analyzer::resolution_backfill::ResolutionBackfillProvider for TreeSi
     ) -> Result<Option<brokk_bifrost_resolution_api::store_api::PreparedResolutionRows>, StoreError>
     {
         use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        // Projections change the storage language, never the selected source.
+        // The bounded read already tries the generation's eligible sources.
+        if cancellation.is_cancelled() || self.generation_read_oid(file) != Some(key.oid) {
+            return Ok(None);
+        }
         let scope = crate::analyzer::AnalyzerQueryScope::new(self);
-        let syntax = match self.prepared_syntax_limited_cancellable(
-            scope.token(),
-            file,
-            max_source_bytes,
-            Some(cancellation),
-        ) {
-            PreparedSyntaxLimitedOutcome::Available(oid, syntax) if oid == key.oid => syntax,
-            PreparedSyntaxLimitedOutcome::Cancelled | PreparedSyntaxLimitedOutcome::Stopped(_) => {
-                return Ok(None);
-            }
-            _ => {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
-                let Some(source) =
-                    self.resolution_source_for_snapshot_oid(file, key.oid, max_source_bytes)
-                else {
-                    return Ok(None);
-                };
-                self.record_reads(|sink| self.record_selected_file_key(sink, file, key.oid));
-                match self.prepare_exact_syntax_cancellable(
-                    file,
-                    PreparedSourceOrigin::Disk,
-                    Arc::from(source),
-                    Some(key.oid),
-                    Some(cancellation),
-                ) {
-                    Ok(PreparedSyntaxPreparation::Complete(Some(prepared))) => prepared,
-                    _ => return Ok(None),
-                }
-            }
+        let PreparedSyntaxLimitedOutcome::Available(oid, syntax) = self
+            .prepared_syntax_limited_cancellable(
+                scope.token(),
+                file,
+                max_source_bytes,
+                Some(cancellation),
+            )
+        else {
+            return Ok(None);
         };
-        if syntax.parse_variant() != key.variant {
+        if oid != key.oid || syntax.parse_variant() != key.variant {
             return Ok(None);
         }
         let parse = self.path_parse_for_source_with_oid(file, syntax.source(), Some(key.oid))?;
@@ -46342,6 +46700,9 @@ impl<A: LanguageAdapter> crate::analyzer::read_verification::WorkspaceFactIndex
     fn hiding_omission_hidden(&self) -> bool {
         <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::hiding_omission_hidden(&self.core)
     }
+    fn selected_domain_hiding_omission_hidden(&self) -> bool {
+        <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::selected_domain_hiding_omission_hidden(&self.core)
+    }
     fn declaration_facts_digest(&self, declaration: &CodeUnit) -> StableDigest {
         <TreeSitterAnalyzerCore as crate::analyzer::read_verification::WorkspaceFactIndex>::declaration_facts_digest(&self.core, declaration)
     }
@@ -47294,6 +47655,7 @@ mod rust_bounded_identity_tests {
     )]
     fn rust_bounded_identity_capture_gap_change_and_recovery() {
         let capture = |cause| WorkspaceConfigurationCapture {
+            listing_omissions: Vec::new(),
             inputs: Vec::new(),
             unavailable: vec![UnavailableConfigurationInput {
                 rel_path: "Cargo.toml".to_owned(),
@@ -47305,6 +47667,7 @@ mod rust_bounded_identity_tests {
         let same = capture(UnavailableConfigurationCause::Oversized);
         let changed = capture(UnavailableConfigurationCause::ReadUnavailable);
         let recovered = WorkspaceConfigurationCapture {
+            listing_omissions: Vec::new(),
             inputs: vec![WorkspaceConfigurationInput::new(
                 "Cargo.toml".to_owned(),
                 b"abcd".as_slice().into(),

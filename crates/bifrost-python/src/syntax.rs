@@ -497,32 +497,113 @@ pub(crate) fn python_is_identifier(node: Node<'_>) -> bool {
 /// Deferred annotation strings can name a reference without an identifier node.
 pub fn python_node_can_be_reference(node: Node<'_>) -> bool {
     python_is_identifier(node)
-        || (node.kind() == "string_content" && python_node_is_in_annotation(node))
+        || (node.kind() == "string_content" && python_node_is_in_annotation_outside_call(node))
+}
+
+fn python_annotation_field(parent: Node<'_>) -> Option<Node<'_>> {
+    match parent.kind() {
+        "function_definition" => parent.child_by_field_name("return_type"),
+        "typed_parameter" | "typed_default_parameter" | "assignment" => {
+            parent.child_by_field_name("type")
+        }
+        _ => None,
+    }
+}
+
+/// The node owning the annotation field that contains `node`, and whether a
+/// call inside that annotation contains `node` (or `node` is that call).
+fn python_annotation_owner(node: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let mut in_call = node.kind() == "call";
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if python_annotation_field(parent) == Some(current) {
+            return Some((parent, in_call));
+        }
+        in_call |= parent.kind() == "call";
+        current = parent;
+    }
+    None
 }
 
 /// Whether `node` is contained by a parser field that Python evaluates as an
 /// annotation rather than as an ordinary expression.
 pub fn python_node_is_in_annotation(node: Node<'_>) -> bool {
-    let start = node.start_byte();
-    let end = node.end_byte();
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        let annotation = match parent.kind() {
-            "function_definition" => parent.child_by_field_name("return_type"),
-            "typed_parameter" | "typed_default_parameter" | "assignment" => {
-                parent.child_by_field_name("type")
-            }
-            _ => None,
-        };
-        if let Some(annotation) = annotation
-            && annotation.start_byte() <= start
-            && end <= annotation.end_byte()
-        {
-            return true;
-        }
-        current = parent;
+    python_annotation_owner(node).is_some()
+}
+
+/// Whether `node` is a call, or lies inside a call, within an annotation. A
+/// call argument is never a type expression, so a string there is a runtime
+/// value whether or not the annotation is evaluated.
+pub fn python_node_is_in_annotation_call(node: Node<'_>) -> bool {
+    matches!(python_annotation_owner(node), Some((_, true)))
+}
+
+/// Whether `node` lies in an annotation outside every call there. Only such a
+/// string can be a deferred annotation.
+pub(crate) fn python_node_is_in_annotation_outside_call(node: Node<'_>) -> bool {
+    matches!(python_annotation_owner(node), Some((_, false)))
+}
+
+/// Whether CPython evaluates the annotation owned by `owner` when it executes,
+/// given that postponed evaluation is off.
+fn python_annotation_owner_is_evaluated(owner: Node<'_>) -> bool {
+    owner.kind() != "assignment" || python_assignment_annotation_is_evaluated(owner)
+}
+
+/// Whether `node` lies in an annotation that CPython evaluates when its owner
+/// executes (see [`python_node_is_in_evaluated_annotation_call`]). Its
+/// expressions run as in a statement.
+pub fn python_node_is_in_evaluated_annotation(node: Node<'_>, future_annotations: bool) -> bool {
+    !future_annotations
+        && python_annotation_owner(node)
+            .is_some_and(|(owner, _)| python_annotation_owner_is_evaluated(owner))
+}
+
+/// Whether `parent` is the annotation of an assignment whose target is not a
+/// simple name, such as `obj.field: T`, `d['k']: T` or `(x): T`. CPython
+/// stores only a simple name's annotation in `__annotations__`; any other is
+/// evaluated and then dropped, like an expression statement's value.
+pub(crate) fn python_annotation_discards_value(parent: Node<'_>) -> bool {
+    parent.kind() == "type"
+        && parent.parent().is_some_and(|assignment| {
+            assignment.kind() == "assignment"
+                && assignment.child_by_field_name("type") == Some(parent)
+                && assignment
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.kind() != "identifier")
+        })
+}
+
+/// Whether `node` is a call, or lies inside a call, within an annotation that
+/// CPython evaluates when its owner executes. Such a call may run (a lambda
+/// body only when called), so it is a runtime value expression even though
+/// the annotation around it is type syntax.
+///
+/// Without `from __future__ import annotations`, `def` parameter and return
+/// annotations and module or class-body assignment annotations are evaluated.
+/// Annotations of local variables in a function body never are, and type
+/// alias values and type parameter bounds are lazily evaluated.
+pub fn python_node_is_in_evaluated_annotation_call(
+    node: Node<'_>,
+    future_annotations: bool,
+) -> bool {
+    if future_annotations {
+        return false;
     }
-    false
+    let Some((owner, true)) = python_annotation_owner(node) else {
+        return false;
+    };
+    python_annotation_owner_is_evaluated(owner)
+}
+
+/// Whether CPython evaluates the annotation of `assignment` when it executes:
+/// a module or class body evaluates it, a function body never does. Error
+/// recovery may leave no `module` root.
+pub(crate) fn python_assignment_annotation_is_evaluated(assignment: Node<'_>) -> bool {
+    brokk_bifrost_core::analyzer::tree_walk::find_ancestor(assignment, |ancestor| {
+        matches!(ancestor.kind(), "function_definition" | "class_definition")
+    })
+    .is_none_or(|scope| scope.kind() == "class_definition")
 }
 
 /// Parse one exactly mapped deferred annotation and return its identifier ranges.
@@ -578,13 +659,7 @@ fn python_deferred_annotation_content<'tree>(
     string: Node<'tree>,
     source: &str,
 ) -> Option<Node<'tree>> {
-    if string.kind() != "string"
-        || string
-            .parent()
-            .is_some_and(|parent| parent.kind() == "concatenated_string")
-        || !python_node_is_in_annotation(string)
-        || python_string_is_literal_value(string, source)
-    {
+    if string.kind() != "string" || !python_string_in_type_position(string, source) {
         return None;
     }
 
@@ -664,69 +739,127 @@ pub(crate) fn python_deferred_annotation_facts(
     }
 }
 
-/// Whether `string` is a value argument of `Literal[...]`, rather than a
-/// deferred type expression merely because the whole subscript is an
-/// annotation.
-fn python_string_is_literal_value(string: Node<'_>, source: &str) -> bool {
-    let start = string.start_byte();
-    let end = string.end_byte();
-    let mut current = string;
-    while let Some(parent) = current.parent() {
+/// Every application on the path must admit this operand. In particular,
+/// a nested generic does not turn Annotated metadata into a type.
+fn python_string_in_type_position(string: Node<'_>, source: &str) -> bool {
+    let mut child = string;
+    let mut applied = false;
+    while let Some(parent) = child.parent() {
+        if python_annotation_field(parent) == Some(child) {
+            return true;
+        }
         match parent.kind() {
-            "subscript" => {
-                let Some(value) = parent.child_by_field_name("value") else {
+            "type"
+            | "parenthesized_expression"
+            | "union_type"
+            | "list"
+            | "tuple"
+            | "splat_type"
+            | "list_splat"
+            | "constrained_type" => {}
+            "binary_operator"
+                if parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| operator.kind() == "|") => {}
+            // Outer["User"].Inner and Outer["User"][T] retain the argument
+            // of Outer. A string used directly as a receiver is a value.
+            "member_type" if applied && child.kind() == "type" => {}
+            "attribute" if applied && parent.child_by_field_name("object") == Some(child) => {}
+            "type_parameter" => {
+                let Some(generic) = parent.parent().filter(|node| node.kind() == "generic_type")
+                else {
                     return false;
                 };
-                if value.start_byte() <= start && end <= value.end_byte() {
+                let Some(head) = generic.named_child(0) else {
+                    return false;
+                };
+                if !python_type_argument(head, parent, string, source) {
                     return false;
                 }
-                return python_literal_annotation_base(value, source);
+                applied = true;
+                child = generic;
+                continue;
             }
-            "generic_type" => {
-                let Some(value) = parent.named_child(0) else {
+            "subscript" => {
+                let Some(head) = parent.child_by_field_name("value") else {
                     return false;
                 };
-                return python_literal_annotation_base(value, source);
+                if head == child {
+                    if !applied {
+                        return false;
+                    }
+                } else {
+                    if !python_type_argument(head, parent, string, source) {
+                        return false;
+                    }
+                    applied = true;
+                }
             }
-            _ => current = parent,
+            _ => return false,
         }
+        child = parent;
     }
     false
 }
 
-fn python_literal_annotation_base(value: Node<'_>, source: &str) -> bool {
-    match value.kind() {
-        "identifier" => node_text(value, source) == "Literal",
-        "attribute" => {
-            let (Some(object), Some(attribute)) = (
-                value.child_by_field_name("object"),
-                value.child_by_field_name("attribute"),
-            ) else {
+fn python_type_argument(
+    head: Node<'_>,
+    arguments: Node<'_>,
+    string: Node<'_>,
+    source: &str,
+) -> bool {
+    use brokk_bifrost_core::analyzer::tree_walk::named_children_iter;
+
+    // Subscript heads are expressions. Keep parentheses transparent without
+    // treating an already applied head such as Annotated[T] as Annotated.
+    let path = if arguments.kind() == "subscript" {
+        // In tuple[*Annotated[T, meta]] the grammar puts the splat on
+        // the subscript value. Keep the original head for operand filtering.
+        let value = if head.kind() == "list_splat" {
+            let Some(value) = crate::structural::python_first_named_operand(head) else {
                 return false;
             };
-            object.kind() == "identifier"
-                && matches!(node_text(object, source), "typing" | "typing_extensions")
-                && attribute.kind() == "identifier"
-                && node_text(attribute, source) == "Literal"
+            value
+        } else {
+            head
+        };
+        python_static_attribute_path(value)
+    } else {
+        python_static_type_path(head)
+    };
+    let name = match path.as_deref() {
+        Some([name]) => name,
+        Some([module, name])
+            if matches!(node_text(*module, source), "typing" | "typing_extensions") =>
+        {
+            name
         }
-        "member_type" => {
-            let mut identifiers = Vec::new();
-            let mut stack = vec![value];
-            while let Some(node) = stack.pop() {
-                if node.kind() == "identifier" {
-                    identifiers.push(node_text(node, source));
-                    continue;
-                }
-                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
-                    node, &mut stack,
+        _ => return true,
+    };
+    match node_text(*name, source) {
+        "Literal" => false,
+        "Annotated" => {
+            let mut operands =
+                named_children_iter(arguments).filter(|node| !node.is_extra() && *node != head);
+            let Some(mut first) = operands.next() else {
+                return false;
+            };
+            // Annotated[(T, metadata)] supplies one tuple of arguments.
+            // With multiple operands a tuple in first position stays intact.
+            if operands.next().is_none() {
+                let operand = crate::structural::python_unwrap_parenthesized(
+                    crate::structural::python_unwrap_type(first),
                 );
+                if operand.kind() == "tuple" {
+                    let Some(item) = crate::structural::python_first_named_operand(operand) else {
+                        return false;
+                    };
+                    first = item;
+                }
             }
-            matches!(
-                identifiers.as_slice(),
-                ["typing", "Literal"] | ["typing_extensions", "Literal"]
-            )
+            first.start_byte() <= string.start_byte() && string.end_byte() <= first.end_byte()
         }
-        _ => false,
+        _ => true,
     }
 }
 

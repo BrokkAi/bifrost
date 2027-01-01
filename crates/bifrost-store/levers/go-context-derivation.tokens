@@ -19,5 +19,27 @@
 22254-go-downloading-stderr
 22680-go-test-only-package-sources
 14588-go-staged-outside-replace-refusal
+# #22868: Go reverse coverage reads unindexed files of a local directory replacement.
+22868-go-local-replace-unindexed-gaps
+# #17271: Go provider digests hash in-workspace directories relative to the root.
+17271-go-provider-workspace-relative-dirs
 # #22918: valid godebug, toolchain, tool and retract directives no longer fail Go domain selection.
 22918-go-build-file-directives
+# #21528: a valid go.mod ignore directive no longer refuses failed go list receipts.
+21528-go-mod-ignore-directive
+# #4519 (83a7e530031): a go list -test main whose only errors come from dependencies is dropped as synthetic, so a cold module cache no longer leaves exported Go functions without a complete reverse answer.
+4519-go-synthetic-testmain-deps-errors
+# #22757: //go:embed patterns split on Unicode white space, so staged Go workspaces include the files go list embeds.
+22757-go-embed-unicode-whitespace
+# #22631: Go joins go.work use and local replace paths to their file directory with filepath.Join and IsAbs; on Windows /x, \x and C:dir stay below the directory, unspellable targets are refused, and receipts clean before following links.
+22631-go-windows-manifest-path-join
+# #23547: //go:build tokens split only on space and tab, build tags are Unicode letters and decimal digits, overlong // +build lines and headers become unknown, and //go:embed after code on its line is staged, so build configurations and staged Go workspaces change for unchanged source.
+23547-go-build-embed-directive-rules
+# #23472 #23102 #23113: Go local replacements and module major versions follow modfile and its lexer, so go.mod and go.work files that Go rejects no longer yield Go domains or complete evidence.
+23472-go-build-file-modfile-rules
+23604-go-embed-quoted-escapes
+# #23103: godebug default changes go.work admission.
+23103-go-toolchain-version-order
+22577-special-file-symlink-provenance
+# #23547: // +build lines are read with optional white space after // and only where go/build's header keeps them, and //go:build after a block comment on its line is ignored, so constrained files change for unchanged source.
+23547-go-plus-build-placement

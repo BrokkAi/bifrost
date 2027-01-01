@@ -78,10 +78,23 @@ WITH RECURSIVE selected_members(
 ), proven_scope AS MATERIALIZED (
  SELECT blob_id FROM path_scope GROUP BY blob_id
  HAVING SUM(context_kind IN (0,1))=1
+), eligible AS MATERIALIZED (
+ -- Decode the import view once per selected blob. Retain possible blockers even
+ -- when both name and kind are unknown or owner range evidence is missing.
+ SELECT source.blob_id, source.ordinal, source.declaration_occurrence_id,
+        source.owner_start, source.owner_end, source.local_start, source.local_end,
+        source.bound_name, source.is_glob, source.cfg_condition
+ FROM (SELECT DISTINCT blob_id FROM selected_members) AS selected
+ CROSS JOIN source_rust_import_targets AS source ON source.blob_id=selected.blob_id
+ WHERE (source.bound_name=?3 OR source.is_glob=1
+        OR (source.is_glob IS NULL AND source.bound_name IS NULL))
+  AND (source.owner_start IS NULL OR source.owner_end IS NULL
+       OR (source.owner_start<=?2 AND ?2<source.owner_end
+           AND (source.local_start IS NULL OR (source.local_start<=?2 AND ?2<source.local_end))))
 ), scoped_imports AS MATERIALIZED (
  SELECT DISTINCT source.blob_id, source.ordinal
  FROM selected_members AS member
- CROSS JOIN source_rust_import_targets AS source ON source.blob_id=member.blob_id
+ CROSS JOIN eligible AS source ON +source.blob_id=member.blob_id
  CROSS JOIN source_rust_item_import_contexts AS import_context
   ON import_context.blob_id=source.blob_id
  AND import_context.declaration_occurrence_id=source.declaration_occurrence_id
@@ -190,16 +203,17 @@ WITH RECURSIVE selected_members(
         route.target_module_path, ?3,
         COALESCE(source.local_end-source.local_start, 9223372036854775807), 1
  FROM selected_members AS owner_member
+ CROSS JOIN scoped_imports AS scoped ON +scoped.blob_id=owner_member.blob_id
  CROSS JOIN source_rust_import_targets AS source
-  ON source.blob_id=owner_member.blob_id AND source.is_glob=1
+  ON source.blob_id=owner_member.blob_id AND source.ordinal=+scoped.ordinal
+ AND source.is_glob=1
  CROSS JOIN main.rust_resolution_unit_summary_glob_imports AS route
   ON route.summary_id=owner_member.summary_id
  AND route.member_ordinal=owner_member.member_ordinal
  AND route.source_import_id=source.source_import_id
  AND route.route_ordinal=source.ordinal
  AND route.binder_scope=source.native_scope
- WHERE EXISTS(SELECT 1 FROM scoped_imports AS scoped WHERE +scoped.blob_id=source.blob_id AND +scoped.ordinal=source.ordinal)
-  AND source.owner_start<=?2 AND ?2<source.owner_end
+ WHERE source.owner_start<=?2 AND ?2<source.owner_end
   AND (source.local_start IS NULL
        OR (source.local_start<=?2 AND ?2<source.local_end))
  -- Effective bindings preserve private parent imports reached through an
@@ -210,8 +224,10 @@ WITH RECURSIVE selected_members(
         binding.target_module_path, binding.target_name,
         COALESCE(source.local_end-source.local_start, 9223372036854775807), 1
  FROM selected_members AS owner_member
+ CROSS JOIN scoped_imports AS scoped ON +scoped.blob_id=owner_member.blob_id
  CROSS JOIN source_rust_import_targets AS source
-  ON source.blob_id=owner_member.blob_id AND source.is_glob=1
+  ON source.blob_id=owner_member.blob_id AND source.ordinal=+scoped.ordinal
+ AND source.is_glob=1
  CROSS JOIN main.rust_resolution_unit_summary_glob_imports AS route
   ON route.summary_id=owner_member.summary_id AND route.member_ordinal=owner_member.member_ordinal
  AND route.source_import_id=source.source_import_id AND route.route_ordinal=source.ordinal
@@ -255,8 +271,7 @@ WITH RECURSIVE selected_members(
  AND alternative.namespace='macro' AND alternative.name=?3 AND alternative.origin='glob'
  AND alternative.target_unit_key=binding.target_unit_key
  AND alternative.target_module_path=binding.target_module_path AND alternative.target_name=binding.target_name
- WHERE EXISTS(SELECT 1 FROM scoped_imports AS scoped WHERE +scoped.blob_id=source.blob_id AND +scoped.ordinal=source.ordinal)
-  AND source.owner_start<=?2 AND ?2<source.owner_end
+ WHERE source.owner_start<=?2 AND ?2<source.owner_end
   AND (source.local_start IS NULL OR (source.local_start<=?2 AND ?2<source.local_end))
  -- Local glob alternatives are published on the local owner, but are not
  -- materialized as effective bindings. Match their provider to this route.
@@ -265,8 +280,10 @@ WITH RECURSIVE selected_members(
         alternative.target_module_path, alternative.target_name,
         source.local_end-source.local_start, 1
  FROM selected_members AS owner_member
+ CROSS JOIN scoped_imports AS scoped ON +scoped.blob_id=owner_member.blob_id
  CROSS JOIN source_rust_import_targets AS source
-  ON source.blob_id=owner_member.blob_id AND source.is_glob=1 AND source.local_start IS NOT NULL
+  ON source.blob_id=owner_member.blob_id AND source.ordinal=+scoped.ordinal
+ AND source.is_glob=1 AND source.local_start IS NOT NULL
  CROSS JOIN main.rust_resolution_unit_summary_glob_imports AS route
   ON route.summary_id=owner_member.summary_id AND route.member_ordinal=owner_member.member_ordinal
  AND route.source_import_id=source.source_import_id AND route.route_ordinal=source.ordinal
@@ -305,8 +322,7 @@ WITH RECURSIVE selected_members(
  AND alternative.namespace='macro' AND alternative.name=?3 AND alternative.origin='glob'
  AND alternative.provider_form='module' AND alternative.provider_unit_key=route.target_unit_key
  AND alternative.provider_module_path=route.target_module_path
- WHERE EXISTS(SELECT 1 FROM scoped_imports AS scoped WHERE +scoped.blob_id=source.blob_id AND +scoped.ordinal=source.ordinal)
-  AND source.owner_start<=?2 AND ?2<source.owner_end
+ WHERE source.owner_start<=?2 AND ?2<source.owner_end
   AND source.local_start<=?2 AND ?2<source.local_end
 ), targets(
  workspace_id, generation, unit_key, module_path, name, local_extent, is_glob
@@ -343,7 +359,8 @@ WITH RECURSIVE selected_members(
  CROSS JOIN source_native_declaration_bridges AS bridge
   -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
   ON bridge.blob_id=member.blob_id AND bridge.source_site=(SELECT dense_id FROM temp.surface_dense WHERE blob_id=member.blob_id AND id_space=0 AND surface_ordinal=export.declaration_site_surface_ordinal)
-)
+), answers AS MATERIALIZED (
+ -- Preserve all competing ranks and order the combined result once.
 SELECT rel_path, declaration_id, local_extent, is_glob
 FROM candidates
 UNION ALL
@@ -352,8 +369,10 @@ UNION ALL
 SELECT DISTINCT NULL, NULL,
        COALESCE(source.local_end-source.local_start, 9223372036854775807), 1
 FROM selected_members AS member
+CROSS JOIN scoped_imports AS scoped ON +scoped.blob_id=member.blob_id
 CROSS JOIN source_rust_import_targets AS source
- ON source.blob_id=member.blob_id AND source.is_glob=1
+ ON source.blob_id=member.blob_id AND source.ordinal=+scoped.ordinal
+AND source.is_glob=1
 CROSS JOIN main.rust_resolution_unit_summary_glob_imports AS route
  ON route.summary_id=member.summary_id AND route.member_ordinal=member.member_ordinal
  AND route.source_import_id=source.source_import_id AND route.route_ordinal=source.ordinal
@@ -366,9 +385,7 @@ LEFT JOIN main.rust_resolution_unit_summary_binding_owners AS owner
 LEFT JOIN main.rust_resolution_unit_summary_binding_names AS certificate
  ON certificate.summary_id=owner.summary_id AND certificate.owner_handle=owner.owner_handle
  AND certificate.namespace='macro' AND certificate.name=?3
-WHERE EXISTS(SELECT 1 FROM scoped_imports AS scoped
- WHERE +scoped.blob_id=source.blob_id AND +scoped.ordinal=source.ordinal)
- AND source.owner_start<=?2 AND ?2<source.owner_end
+WHERE source.owner_start<=?2 AND ?2<source.owner_end
  AND (source.local_start IS NULL OR (source.local_start<=?2 AND ?2<source.local_end))
  AND ((source.local_start IS NOT NULL
   -- A local owner publishes certificates only for demanded or discovered
@@ -450,7 +467,7 @@ UNION ALL
 -- at any rank. A proved different module may still be excluded by its context.
 SELECT DISTINCT NULL, NULL, 0, 0
 FROM selected_members AS member
-CROSS JOIN source_rust_import_targets AS source ON source.blob_id=member.blob_id
+CROSS JOIN eligible AS source ON +source.blob_id=member.blob_id
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=member.summary_id
 WHERE (source.bound_name=?3 OR source.is_glob=1 OR (source.is_glob IS NULL AND source.bound_name IS NULL))
  AND (source.owner_start IS NULL OR source.owner_end IS NULL)
@@ -466,7 +483,7 @@ UNION ALL
 -- Missing or ambiguous invocation/import context cannot justify an endpoint.
 SELECT DISTINCT NULL, NULL, COALESCE(source.local_end-source.local_start, 9223372036854775807), source.is_glob
 FROM selected_members AS member
-CROSS JOIN source_rust_import_targets AS source ON source.blob_id=member.blob_id
+CROSS JOIN eligible AS source ON +source.blob_id=member.blob_id
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=member.summary_id
 WHERE (source.bound_name=?3 OR source.is_glob=1)
  AND source.owner_start<=?2 AND ?2<source.owner_end
@@ -514,6 +531,8 @@ WHERE json_extract(evidence.value,'$.subject_level')='binding'
      AND current_invocation.start_byte=?2
      AND current_invocation.macro_name=?3)
  )
+)
+SELECT * FROM answers
 ORDER BY local_extent, is_glob, rel_path, declaration_id
 "#;
 /// Shared SQL join fragment enforcing that a Rust import-boundary token is a
@@ -2028,7 +2047,8 @@ SELECT units.unit_key
 pub(super) const FILE_CRATES: &str = "SELECT units.unit_key, manifest.rel_path, contexts.target_kind, contexts.crate_name,
  EXISTS(SELECT 1 FROM selected_rust_unit_summaries build
  JOIN main.rust_resolution_unit_summary_contexts build_context ON build_context.summary_id=build.summary_id
- WHERE build.manifest_file_version_id=units.manifest_file_version_id AND build_context.target_kind='build')
+ WHERE build.manifest_file_version_id=units.manifest_file_version_id AND build_context.target_kind='build'),
+ contexts.extern_prelude_open
  FROM main.resolution_unit_summary_members AS members
  CROSS JOIN selected_rust_unit_summaries AS units
   ON units.summary_id=members.summary_id
@@ -2727,7 +2747,9 @@ pub(in crate::analyzer::store) const PLACEMENT_TERMINAL_NODE: &str =
     "SELECT requested.value->>0, requested.value->>1, node.local_key
      FROM json_each(?1) AS requested
      CROSS JOIN main.resolution_node_catalog AS node
-       ON node.blob_id=requested.value->>2 AND node.identity_digest=unhex(requested.value->>3)
+       ON node.blob_id=requested.value->>2
+      AND likelihood(node.identity_digest=unhex(requested.value->>3),0.000001)
+      AND node.identity_digest IS NOT NULL
      ORDER BY requested.key";
 
 pub(in crate::analyzer::store) const DERIVE_HELPER_CONDITIONS: &str = "WITH cfg_candidates(mount_ordinal, reason, cfg_condition) AS MATERIALIZED (
@@ -8402,6 +8424,16 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             8,
         ),
         (
+            "rust_point_implemented_traits_declaring",
+            super::rust_crate_rows::IMPLEMENTED_TRAITS_DECLARING,
+            5,
+        ),
+        (
+            "rust_point_undecided_import_in_scope",
+            super::rust_crate_rows::UNDECIDED_IMPORT_IN_SCOPE,
+            2,
+        ),
+        (
             "rust_point_trait_impls_visible_at",
             super::rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT,
             8,
@@ -10161,12 +10193,13 @@ pub(super) fn file_crates_and_mount(
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, bool>(4)?,
+            row.get::<_, bool>(5)?,
         ))
     })?;
     let mut keys = Vec::new();
     let mut targets = Vec::new();
     for row in rows {
-        let (key, manifest, kind, name, build_script) = row?;
+        let (key, manifest, kind, name, build_script, extern_prelude_open) = row?;
         keys.push(key.try_into().expect("crate-key schema constraint"));
         if let Some(manifest_path) = manifest {
             targets.push(RustConfigurationTarget {
@@ -10178,6 +10211,7 @@ pub(super) fn file_crates_and_mount(
                 } else {
                     RustCfgAuthority::Configuration
                 },
+                extern_prelude_open,
             });
         }
     }
@@ -10740,6 +10774,181 @@ mod persisted_boundary_tests {
         let error = classify("bad_crate").unwrap_err();
         assert!(error.is_corrupt(), "{error:?}");
         assert!(error.to_string().contains("corrupt_boundary"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod point_scopes_plan_and_parity_tests {
+    use super::SCOPES;
+    use crate::analyzer::store::{
+        AnalyzerStore, planner_statistics::pinned_plans, sealed_families,
+    };
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#22647: every candidate import repeated the inner module join")]
+    fn point_scopes_materializes_nested_bounds_in_both_statistics_states() {
+        let pin = pinned_plans::pinned_queries()
+            .into_iter()
+            .find(|query| query.name == "rust_point_scopes")
+            .unwrap();
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = sealed_families::Fixture::new(&conn);
+            state.install(&conn);
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", pin.sql))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(&pin.params), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let node = |label: &str| {
+                plan.iter()
+                    .find(|(_, _, step)| step.starts_with(label))
+                    .unwrap_or_else(|| panic!("{state:?} missing {label}: {plan:?}"))
+            };
+            let bounds = node("MATERIALIZE bounds");
+            let nested = node("MATERIALIZE nested");
+            let probe = node("CORRELATED SCALAR SUBQUERY");
+            assert_eq!(bounds.1, 0, "{state:?}: {plan:?}");
+            assert_eq!(
+                node("SEARCH inner_scope ").1,
+                nested.0,
+                "{state:?}: {plan:?}"
+            );
+            assert_eq!(node("SCAN nested").1, probe.0, "{state:?}: {plan:?}");
+            assert!(
+                node("SEARCH import_declaration ").2.contains(
+                    "source_imports_declaration_range (blob_id=? AND declaration_start_byte>? \
+                     AND declaration_start_byte<?)"
+                ),
+                "{state:?}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|(_, _, step)| step.contains("AUTOMATIC")),
+                "{state:?}: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn point_scopes_materialized_matches_legacy_semantics() {
+        // The original correlated exclusion checks every declaration for each import.
+        const LEGACY: &str = "SELECT DISTINCT imports.native_scope
+FROM source_rust_module_scopes AS scope
+CROSS JOIN source_fact_manifests AS manifest ON manifest.blob_id=scope.blob_id
+LEFT JOIN source_rust_module_declarations AS declaration
+ ON declaration.blob_id=scope.blob_id AND declaration.declaration_id=scope.declaration_id
+CROSS JOIN source_imports AS import_declaration INDEXED BY source_imports_declaration_range
+ ON import_declaration.blob_id=scope.blob_id
+ AND import_declaration.declaration_start_byte<=
+     COALESCE(declaration.body_end_byte,manifest.source_bytes)
+CROSS JOIN source_rust_import_targets AS imports
+ ON imports.blob_id=scope.blob_id
+ AND unlikely(imports.source_import_id=import_declaration.import_id)
+WHERE scope.blob_id=?1 AND scope.resolution_scope=?2 AND imports.native_scope IS NOT NULL
+ AND import_declaration.declaration_start_byte>=COALESCE(declaration.body_start_byte,0)
+ AND import_declaration.declaration_end_byte<=COALESCE(\
+        declaration.body_end_byte,manifest.source_bytes)
+ AND NOT EXISTS (
+  SELECT 1 FROM source_rust_module_scopes AS inner_scope
+  CROSS JOIN source_rust_module_declarations AS inner_declaration
+   ON inner_declaration.blob_id=inner_scope.blob_id AND \
+        inner_declaration.declaration_id=inner_scope.declaration_id
+  WHERE inner_scope.blob_id=scope.blob_id AND inner_scope.ordinal<>scope.ordinal
+   AND inner_declaration.body_start_byte>=COALESCE(declaration.body_start_byte,0)
+   AND inner_declaration.body_end_byte<=COALESCE(declaration.body_end_byte,manifest.source_bytes)
+   AND import_declaration.declaration_start_byte>=inner_declaration.body_start_byte
+   AND import_declaration.declaration_end_byte<=inner_declaration.body_end_byte
+ )
+";
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = sealed_families::Fixture::new(&conn);
+        // Omit unrelated fact families and deliberately leave two dangling references.
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO source_fact_manifests
+               (blob_id,facts_version,source_bytes,occurrence_count,declaration_count,
+                declaration_unit_count,node_count,role_count,occurrence_role_count,
+                logical_rows,payload_bytes,publication_state)
+             VALUES(1,1,200,0,0,0,0,0,0,1,0,'building');
+             INSERT INTO source_rust_module_scopes
+               (blob_id,ordinal,parent_ordinal,declaration_id,module_name,
+                imports_macros,resolution_scope)
+             VALUES(1,0,NULL,NULL,'',0,10),(1,1,0,1,'child',0,20),(1,2,1,2,'grand',0,30),
+                   (1,3,0,3,'sibling',0,20),(1,4,0,4,'overlap',0,40),
+                   (1,5,0,5,'a',0,50),(1,6,0,6,'b',0,60),(1,7,0,7,'empty',0,70),
+                   (1,8,0,8,'missing',0,80),(1,9,1,9,'cross',0,20),(2,0,NULL,NULL,'',0,10);
+             INSERT INTO source_rust_module_declarations
+               (blob_id,declaration_id,module_name,body_occurrence_id,body_provenance,
+                macro_use,test_gated,body_start_byte,body_end_byte)
+             VALUES(1,1,'child',1,0,0,0,20,80),(1,2,'grand',2,0,0,0,30,40),
+                   (1,3,'sibling',3,0,0,0,80,100),(1,4,'overlap',4,0,0,0,90,110),
+                   (1,5,'a',5,0,0,0,120,130),(1,6,'b',6,0,0,0,120,130),
+                   (1,7,'empty',7,0,0,0,150,160),(1,9,'cross',9,0,0,0,35,60);
+             WITH spans(blob,id,native,lo,hi) AS (
+               VALUES(1,1,101,0,20),(1,2,101,180,200),(1,3,NULL,161,166),
+                     (1,4,102,20,30),(1,5,103,30,40),(1,6,104,40,80),
+                     (1,7,105,80,90),(1,8,106,90,100),(1,9,107,100,110),
+                     (1,10,108,120,130),(1,11,109,80,80),(2,1,110,0,10),
+                     (1,12,111,35,38)
+             )
+             INSERT INTO source_rust_import_contexts
+               (blob_id,declaration_occurrence_id,owner_module,visibility,cfg_condition,
+                native_scope,declaration_start_byte,declaration_end_byte)
+             SELECT blob,id,'','private','always',native,lo,hi FROM spans;
+             INSERT INTO source_imports
+               (blob_id,import_id,statement,is_wildcard,is_global,declaration_occurrence_id,
+                declaration_start_byte,declaration_end_byte)
+             SELECT blob_id,declaration_occurrence_id,'use',0,0,declaration_occurrence_id,
+                    declaration_start_byte,declaration_end_byte
+             FROM source_rust_import_contexts;
+             INSERT INTO rust_import_targets
+               (blob_id,lang,ordinal,module_path,source_import_id,source_context_occurrence_id,
+                is_glob,leading_absolute,is_extern_crate,is_macro_use,cfg_condition)
+             SELECT blob_id,'rust',import_id,'m',import_id,import_id,NULL,NULL,NULL,NULL,NULL
+             FROM source_imports;",
+        )
+        .unwrap();
+        for (key, expected) in [
+            ([1, 10], &[101][..]),
+            // The grandchild excludes 111 from child, but not from the overlapping cross
+            // scope with the same resolution key. Exclusions must use the outer ordinal.
+            ([1, 20], &[102, 104, 105, 106, 109, 111]),
+            ([1, 30], &[103, 111]),
+            ([1, 40], &[106, 107]),
+            ([1, 50], &[]),
+            ([1, 60], &[]),
+            ([1, 70], &[]),
+            ([1, 80], &[101]),
+            ([1, 90], &[]),
+            ([2, 10], &[]),
+        ] {
+            let read = |sql: &str| {
+                let mut rows = conn
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(key, |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                rows.sort_unstable();
+                rows
+            };
+            let legacy = read(LEGACY);
+            assert_eq!(legacy, expected, "{key:?}");
+            assert_eq!(read(SCOPES), legacy, "{key:?}");
+        }
     }
 }
 

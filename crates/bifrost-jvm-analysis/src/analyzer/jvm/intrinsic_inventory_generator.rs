@@ -111,7 +111,7 @@ fn generate_intrinsic_provider_inventories() {
             &limits,
             None,
             &mut diagnostics,
-            &mut false,
+            |_| {},
         )
         .unwrap();
         let (diagnostics, suppressed) = diagnostics.finish();

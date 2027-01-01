@@ -221,7 +221,8 @@ impl<'store: 'input, 'input> SelectedOperation<'input>
         target: &CodeUnit,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<SelectedResolutionOperationOutcome<NormalizedDirectParents>> {
+    ) -> Result<BoundedResolution<SelectedResolutionOperationOutcome<NormalizedDirectParents>>>
+    {
         SelectedResolutionOperation::selected_normalized_direct_parents(
             self,
             target,
@@ -515,6 +516,7 @@ impl<'store: 'input, 'input> GraphStageOperation<'input>
         placement_context: Option<i64>,
         module_dir: Option<&Path>,
         module_path: Option<&str>,
+        cancellation: &CancellationToken,
     ) -> Result<GraphFileSkipReason> {
         SelectedResolutionOperation::go_graph_file_exclusion_for_domain(
             self,
@@ -523,6 +525,7 @@ impl<'store: 'input, 'input> GraphStageOperation<'input>
             placement_context,
             module_dir,
             module_path,
+            cancellation,
         )
     }
 

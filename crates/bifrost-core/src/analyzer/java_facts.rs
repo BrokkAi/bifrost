@@ -29,6 +29,9 @@ define_dense_id! {
 pub enum JavaTypeSyntaxShape {
     Named {
         name: StructuredTypeName,
+        /// Nearest generic prefix. In Outer<A>.Mid<B>.Leaf this is the
+        /// application of Mid, whose base in turn links to Outer<A>.
+        qualifier: Option<JavaSourceTypeId>,
         parameter: Option<SourceDeclarationId>,
     },
     Generic {
@@ -42,6 +45,24 @@ pub enum JavaTypeSyntaxShape {
     Annotated(JavaSourceTypeId),
     NonNominal,
     Unknown,
+}
+
+impl JavaTypeSyntaxShape {
+    /// All child IDs must already have been validated as earlier arena entries.
+    pub fn nominally_complete(&self, earlier: &[bool]) -> bool {
+        match self {
+            Self::Named { qualifier, .. } => qualifier.is_none_or(|id| earlier[id.index()]),
+            Self::Generic { base, arguments } => {
+                earlier[base.index()] && arguments.iter().all(|id| earlier[id.index()])
+            }
+            Self::Array {
+                element,
+                dimensions,
+            } => *dimensions > 0 && earlier[element.index()],
+            Self::Annotated(inner) => earlier[inner.index()],
+            Self::NonNominal | Self::Unknown => false,
+        }
+    }
 }
 
 /// One parser-derived Java type syntax occurrence. Native lowering and
@@ -189,13 +210,83 @@ impl JavaSourceFacts {
             outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte
         };
         let mut type_occurrences = HashSet::default();
-
+        let mut prefixes = Vec::new();
         for (index, ty) in self.types.iter().enumerate() {
             if !valid_occurrence(ty.occurrence) || !type_occurrences.insert(ty.occurrence) {
                 return false;
             }
+            if matches!(
+                ty.shape,
+                JavaTypeSyntaxShape::Named { .. } | JavaTypeSyntaxShape::Generic { .. }
+            ) {
+                let range = source.occurrence(ty.occurrence).range;
+                if range.start_byte >= range.end_byte {
+                    return false;
+                }
+                prefixes.push((range.start_byte, range.end_byte, index));
+            }
+        }
+
+        // Order by written extent, independently of capture order. Native
+        // lowering can visit Outer<A>.Mid after Outer<A>.Mid.More<B>.
+        prefixes.sort_unstable();
+        for chain in prefixes.chunk_by(|a, b| a.0 == b.0) {
+            let mut previous = None;
+            let mut owner = None;
+            for &(_, end, index) in chain {
+                if previous.is_some_and(|(last_end, _)| last_end == end) {
+                    return false;
+                }
+                match &self.types[index].shape {
+                    JavaTypeSyntaxShape::Named { qualifier, .. } => {
+                        if qualifier.map(JavaSourceTypeId::index) != owner {
+                            return false;
+                        }
+                    }
+                    JavaTypeSyntaxShape::Generic { base, .. } => {
+                        // The closest shorter prefix must be the written base.
+                        if previous.map(|(_, id)| id) != Some(base.index()) {
+                            return false;
+                        }
+                        owner = Some(index);
+                    }
+                    _ => unreachable!("only nominal rows are indexed"),
+                }
+                previous = Some((end, index));
+            }
+        }
+
+        let mut complete = Vec::with_capacity(self.types.len());
+        for (index, ty) in self.types.iter().enumerate() {
             match &ty.shape {
-                JavaTypeSyntaxShape::Named { name, parameter } => {
+                JavaTypeSyntaxShape::Named {
+                    name,
+                    qualifier,
+                    parameter,
+                } => {
+                    if let Some(id) = qualifier {
+                        if id.index() >= index || parameter.is_some() || name.path().len() < 2 {
+                            return false;
+                        }
+                        let JavaTypeSyntaxShape::Generic { base, .. } =
+                            self.types[id.index()].shape
+                        else {
+                            return false;
+                        };
+                        // This earlier application has already passed its base check.
+                        let JavaTypeSyntaxShape::Named { name: prefix, .. } =
+                            &self.types[base.index()].shape
+                        else {
+                            return false;
+                        };
+                        if prefix.path().len() >= name.path().len()
+                            || !name.path().starts_with(prefix.path())
+                            || prefix.lexical_scope() != name.lexical_scope()
+                            || prefix.is_absolute() != name.is_absolute()
+                        {
+                            return false;
+                        }
+                    }
                     if let Some(parameter) = parameter {
                         let Some(parameter_fact) = self
                             .type_parameters
@@ -214,13 +305,22 @@ impl JavaSourceFacts {
                     }
                 }
                 JavaTypeSyntaxShape::Generic { base, arguments } => {
-                    if base.index() >= index
-                        || arguments.iter().any(|id| id.index() >= index)
-                        || !contains_occurrence(ty.occurrence, self.types[base.index()].occurrence)
-                        || arguments.iter().any(|id| {
-                            !contains_occurrence(ty.occurrence, self.types[id.index()].occurrence)
-                        })
-                    {
+                    if base.index() >= index || arguments.is_empty() {
+                        return false;
+                    }
+                    let base = &self.types[base.index()];
+                    if !matches!(base.shape, JavaTypeSyntaxShape::Named { .. }) {
+                        return false;
+                    }
+                    let base_end = source.occurrence(base.occurrence).range.end_byte;
+                    if arguments.iter().any(|id| {
+                        if id.index() >= index {
+                            return true;
+                        }
+                        let argument = self.types[id.index()].occurrence;
+                        source.occurrence(argument).range.start_byte < base_end
+                            || !contains_occurrence(ty.occurrence, argument)
+                    }) {
                         return false;
                     }
                 }
@@ -244,22 +344,7 @@ impl JavaSourceFacts {
                 }
                 JavaTypeSyntaxShape::NonNominal | JavaTypeSyntaxShape::Unknown => {}
             }
-        }
-        let mut complete = Vec::with_capacity(self.types.len());
-        for fact in &self.types {
-            let value = match &fact.shape {
-                JavaTypeSyntaxShape::Named { .. } => true,
-                JavaTypeSyntaxShape::Generic { base, arguments } => {
-                    complete[base.index()] && arguments.iter().all(|id| complete[id.index()])
-                }
-                JavaTypeSyntaxShape::Array {
-                    element,
-                    dimensions,
-                } => *dimensions > 0 && complete[element.index()],
-                JavaTypeSyntaxShape::Annotated(inner) => complete[inner.index()],
-                JavaTypeSyntaxShape::NonNominal | JavaTypeSyntaxShape::Unknown => false,
-            };
-            complete.push(value);
+            complete.push(ty.shape.nominally_complete(&complete));
         }
         let mut parameter_declarations = HashSet::default();
         let mut parameter_ordinals = HashSet::default();

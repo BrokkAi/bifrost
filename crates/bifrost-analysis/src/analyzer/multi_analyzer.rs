@@ -1,3 +1,4 @@
+use super::i_analyzer::{current_query_cancellation, query_stop_observed};
 use crate::analyzer::common::{language_for_file, workspace_language_for_file};
 use crate::analyzer::i_analyzer::JavaAnnotationTypeResolution;
 use crate::analyzer::i_analyzer::*;
@@ -1423,21 +1424,10 @@ fn install_pinned_jvm_workspace_snapshots(
 
 impl MultiAnalyzer {
     fn missing_dependency_evidence_ecosystems(&self, ecosystems: &[String]) -> Vec<String> {
-        let mut missing = Vec::new();
-        for ecosystem in ecosystems {
-            let domain = crate::analyzer::i_analyzer::dependency_evidence_languages_for_ecosystems(
-                std::slice::from_ref(ecosystem),
-            );
-            if domain.is_some_and(|domain| {
-                !domain
-                    .iter()
-                    .any(|language| self.delegates.contains_key(language))
-            }) && !missing.contains(ecosystem)
-            {
-                missing.push(ecosystem.clone());
-            }
-        }
-        missing
+        crate::analyzer::i_analyzer::missing_dependency_evidence_ecosystems(
+            ecosystems,
+            &self.languages(),
+        )
     }
 
     /// Arm `hook` to run once at the start of the next cold listing fill.
@@ -3230,6 +3220,8 @@ impl ImportAnalysisProvider for MultiAnalyzer {
         if files.is_empty() {
             return None;
         }
+        let query_scope = AnalyzerQueryScope::new(self);
+        let token = query_scope.token();
         let grouped = group_files_by_language(files, |file| self.dispatch_language(file));
         let mut out = HashMap::default();
         let mut any = false;
@@ -3243,7 +3235,21 @@ impl ImportAnalysisProvider for MultiAnalyzer {
             };
             any = true;
             if let Some(facts) = provider.file_dependency_facts_for_files(&group) {
+                // A partial map signals incomplete evidence. Only None
+                // requests the per-file fallback.
                 out.extend(facts);
+            } else {
+                // A file whose imports are unavailable stays out of the map,
+                // so the caller sees incomplete evidence, not an empty set.
+                for file in group {
+                    if let Some(imports) = provider.import_info_of_checked(token, &file) {
+                        let facts = FileDependencyFacts {
+                            imports,
+                            contains_tests: None,
+                        };
+                        out.insert(file, facts);
+                    }
+                }
             }
         }
         any.then_some(out)
@@ -6058,16 +6064,11 @@ impl IAnalyzer for MultiAnalyzer {
                     ),
                 );
             }
-            for ecosystem in missing {
-                result.gaps.push(DependencyEvidenceGap {
-                    kind: DependencyEvidenceGapKind::Missing,
-                    build_file: Default::default(),
-                    byte_range: 0..0,
-                    message: format!(
-                        "no workspace delegate for {ecosystem} selected dependency publication"
-                    ),
-                });
-            }
+            result.gaps.extend(
+                missing
+                    .into_iter()
+                    .map(crate::analyzer::i_analyzer::missing_dependency_publisher_gap),
+            );
         }
         for (language, delegate) in &self.delegates {
             if allowed
@@ -6425,19 +6426,6 @@ impl IAnalyzer for MultiAnalyzer {
         crate::analyzer::i_analyzer::record_reuse_refusal(
             || IAnalyzer::read_ledger_attached(self),
             || self.fallback_read_contexts(),
-        );
-    }
-
-    fn mark_execution_dependent_reads(&self, count: usize) {
-        crate::analyzer::i_analyzer::record_execution_dependence(
-            count,
-            || IAnalyzer::read_ledger_attached(self),
-            || {
-                self.query_contexts
-                    .lock()
-                    .expect("multi-analyzer query context mutex poisoned")
-                    .clone()
-            },
         );
     }
 
@@ -7041,7 +7029,11 @@ impl IAnalyzer for MultiAnalyzer {
         let grouped = group_files_by_language(files, |file| self.dispatch_language(file));
 
         let mut findings = Vec::new();
+        let cancellation = current_query_cancellation();
         for (language, group) in grouped {
+            if query_stop_observed(cancellation.as_ref()) {
+                break;
+            }
             if let Some(delegate) = self.delegates.get(&language) {
                 findings.extend(
                     delegate
@@ -8418,8 +8410,12 @@ impl MultiAnalyzer {
                                 // Construction indexed the complete current language
                                 // file set, including this delta. Applying it again is
                                 // redundant and can schedule avoidable store GC work.
-                                return (*language, delegate.clone(), false,
-                                    UpdateEffects::UnboundedSources("new language delegate"));
+                                return (
+                                    *language,
+                                    delegate.clone(),
+                                    false,
+                                    UpdateEffects::UnboundedSources("new language delegate"),
+                                );
                             }
                             let relevant: BTreeSet<ProjectFile> = changed_files
                                 .iter()
@@ -8428,48 +8424,67 @@ impl MultiAnalyzer {
                                 })
                                 .cloned()
                                 .collect();
-                            // Only a language that still holds a listing proof has
-                            // one to withdraw. A read error sends that language to
-                            // its own update, which reads the omissions again and
-                            // records the error.
-                            let withdraws_proof = delegate
-                                .analyzer()
-                                .workspace_fact_indexes()
-                                .iter()
-                                .any(|index| index.holds_workspace_listing_proof())
-                                && crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
-                                    delegate.analyzer().project(),
-                                    listing.as_ref(),
-                                    *language,
-                                )
-                                .unwrap_or(true);
-                            // Hard-won: #13641: a delegate whose hiding omission
-                            // disappeared must run its update to rebuild.
-                            let clears_omission = delegate
-                                .analyzer()
-                                .workspace_fact_indexes()
-                                .iter()
-                                .any(|index| index.hiding_omission_hidden())
-                                && !crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
-                                    delegate.analyzer().project(),
-                                    listing.as_ref(),
-                                    *language,
-                                )
-                                .unwrap_or(true);
+                            let listing_requires_update = || {
+                                use crate::analyzer::tree_sitter_analyzer::{
+                                    listing_has_selected_domain_hiding_omission,
+                                    listing_may_withdraw_proof,
+                                };
+                                let analyzer = delegate.analyzer();
+                                let indexes = analyzer.workspace_fact_indexes();
+                                let holds = indexes
+                                    .iter()
+                                    .any(|index| index.holds_workspace_listing_proof());
+                                let hidden =
+                                    indexes.iter().any(|index| index.hiding_omission_hidden());
+                                // Hard-won: #13641: rebuild when a hiding omission clears.
+                                if holds || hidden {
+                                    let withdraws = listing_may_withdraw_proof(
+                                        analyzer.project(),
+                                        listing.as_ref(),
+                                        *language,
+                                    )
+                                    .unwrap_or(true);
+                                    if (holds && withdraws) || (hidden && !withdraws) {
+                                        return true;
+                                    }
+                                }
+                                if *language == Language::CSharp && !indexes.is_empty() {
+                                    let Ok(selected_hidden) =
+                                        listing_has_selected_domain_hiding_omission(
+                                            analyzer.project(),
+                                            listing.as_ref(),
+                                            *language,
+                                        )
+                                    else {
+                                        return true;
+                                    };
+                                    return indexes.iter().any(|index| {
+                                        index.selected_domain_hiding_omission_hidden()
+                                            != selected_hidden
+                                    });
+                                }
+                                false
+                            };
                             if relevant.is_empty()
                                 && !delegate.inner.listing_changed(listing.as_ref())
-                                && !withdraws_proof
-                                && !clears_omission
+                                && !listing_requires_update()
                                 && delegate.inner.ignore_inputs_verified()
                             {
-                                (*language, delegate.clone(), false, UpdateEffects::no_changes())
+                                (
+                                    *language,
+                                    delegate.clone(),
+                                    false,
+                                    UpdateEffects::no_changes(),
+                                )
                             } else {
                                 #[cfg(any(test, feature = "test-support"))]
                                 if let Some(before) = &before_delegate_update {
                                     before(*language);
                                 }
-                                let prepared = delegate.with_generation_membership(Arc::clone(&membership));
-                                let (inner, report) = prepared.inner.update_report(&relevant, listing.as_ref());
+                                let prepared =
+                                    delegate.with_generation_membership(Arc::clone(&membership));
+                                let (inner, report) =
+                                    prepared.inner.update_report(&relevant, listing.as_ref());
                                 (*language, AnalyzerDelegate { inner }, true, report)
                             }
                         })

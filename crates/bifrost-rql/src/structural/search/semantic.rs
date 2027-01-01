@@ -2601,12 +2601,20 @@ impl<'a> SemanticQueryContext<'a> {
         site_id: &str,
         site_ast_id: &str,
     ) -> Vec<SemanticCallResultValue> {
-        let Ok((artifact, source, quality)) = self.materialize(file) else {
-            return Vec::new();
-        };
-        let Some(indexes) = self.source_call_indexes_for_range(file, &artifact, range) else {
-            return Vec::new();
-        };
+        self.call_results_at_source_with_cause(file, range, site_id, site_ast_id)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn call_results_at_source_with_cause(
+        &mut self,
+        file: &ProjectFile,
+        range: crate::analyzer::Range,
+        site_id: &str,
+        site_ast_id: &str,
+    ) -> Result<Vec<SemanticCallResultValue>, Incompleteness> {
+        let (artifact, source, quality) =
+            self.materialize(file).map_err(ArtifactUnavailable::cause)?;
+        let indexes = self.source_call_indexes_for_range(file, &artifact, range)?;
         let mut candidates = indexes
             .iter()
             .flat_map(|index| index.exact_candidates(range))
@@ -2648,7 +2656,7 @@ impl<'a> SemanticQueryContext<'a> {
                 file,
                 "structural call shape does not identify a semantic call site",
             );
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let rank = (*best_inexact, best.span.len());
         candidates.retain(|(inexact, candidate)| (*inexact, candidate.span.len()) == rank);
@@ -2665,11 +2673,11 @@ impl<'a> SemanticQueryContext<'a> {
                 file,
                 "structural call shape identifies multiple distinct semantic source calls",
             );
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let unique_source_call = candidates.len() == 1;
-        candidates
+        let results = candidates
             .into_iter()
             .flat_map(|(inexact, candidate)| {
                 let call = candidate
@@ -2701,7 +2709,8 @@ impl<'a> SemanticQueryContext<'a> {
                     })
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        Ok(results)
     }
 
     /// The logical actual count already recorded by the file producer. This
@@ -2712,7 +2721,9 @@ impl<'a> SemanticQueryContext<'a> {
         range: crate::analyzer::Range,
     ) -> Option<usize> {
         let (artifact, _, _) = self.materialize(file).ok()?;
-        let indexes = self.source_call_indexes_for_range(file, &artifact, range)?;
+        let indexes = self
+            .source_call_indexes_for_range(file, &artifact, range)
+            .ok()?;
         let candidate = unique_exact_source_call_candidate(&indexes, range)?;
         Some(
             candidate
@@ -2733,7 +2744,9 @@ impl<'a> SemanticQueryContext<'a> {
         range: crate::analyzer::Range,
     ) -> Option<(String, String)> {
         let (artifact, _, _) = self.materialize(file).ok()?;
-        let indexes = self.source_call_indexes_for_range(file, &artifact, range)?;
+        let indexes = self
+            .source_call_indexes_for_range(file, &artifact, range)
+            .ok()?;
         let Some(candidate) = unique_exact_source_call_candidate(&indexes, range) else {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
@@ -2900,7 +2913,9 @@ impl<'a> SemanticQueryContext<'a> {
     )> {
         let file = &site.0.file;
         let (artifact, source, quality) = self.materialize(file).ok()?;
-        let indexes = self.source_call_indexes_for_range(file, &artifact, site.0.range)?;
+        let indexes = self
+            .source_call_indexes_for_range(file, &artifact, site.0.range)
+            .ok()?;
         let Some(candidate) = unique_exact_source_call_candidate(&indexes, site.0.range) else {
             self.push_diagnostic(
                 CodeQueryDiagnosticCode::SemanticAnalysisPartial,
@@ -2987,9 +3002,13 @@ impl<'a> SemanticQueryContext<'a> {
         if !quality.is_complete() {
             return None;
         }
-        let indexes = self.source_call_indexes_for_range(file, &artifact, range)?;
+        let indexes = self
+            .source_call_indexes_for_range(file, &artifact, range)
+            .ok()?;
         let call = unique_exact_source_call_candidate(&indexes, range)?.call;
-        let selected = self.select_procedure_with_evidence(file, call.procedure().clone())?;
+        let selected = self
+            .select_procedure_with_evidence(file, call.procedure().clone())
+            .ok()?;
         Some((call, selected.refusals))
     }
 
@@ -3457,20 +3476,23 @@ impl<'a> SemanticQueryContext<'a> {
         file: &ProjectFile,
         artifact: &Arc<SemanticArtifact>,
         range: crate::analyzer::Range,
-    ) -> Option<Vec<Arc<SemanticSourceCallIndex>>> {
+    ) -> Result<Vec<Arc<SemanticSourceCallIndex>>, Incompleteness> {
         let include_candidate_macro_owners =
             crate::analyzer::languages::language_support(artifact.key().language().language())
                 .is_some_and(|support| support.publishes_candidate_macro_alternates());
         let candidates = if artifact.has_unavailable_slots() {
             enum ScanStop {
                 Cancelled,
-                AlreadyStopped,
+                AlreadyStopped(DerivationExecutionCause),
                 Budget,
             }
             match artifact.source_call_candidates_bounded(
                 range,
                 include_candidate_macro_owners,
                 || {
+                    if self.budget_exhausted {
+                        return Err(ScanStop::AlreadyStopped(DerivationExecutionCause::Budget));
+                    }
                     if self.cancellation().is_cancelled() {
                         return Err(ScanStop::Cancelled);
                     }
@@ -3480,9 +3502,8 @@ impl<'a> SemanticQueryContext<'a> {
                             return Err(ScanStop::Budget);
                         }
                     }
-                    if !self.charge_consumer_traversal(file, 1, "source call owner selection") {
-                        return Err(ScanStop::AlreadyStopped);
-                    }
+                    self.charge_consumer_traversal_cause(file, 1, "source call owner selection")
+                        .map_err(ScanStop::AlreadyStopped)?;
                     self.budget.charge_work(SemanticWork {
                         nested_entries: 1,
                         ..SemanticWork::default()
@@ -3493,14 +3514,16 @@ impl<'a> SemanticQueryContext<'a> {
                 Ok(candidates) => candidates,
                 Err(ScanStop::Cancelled) => {
                     self.report_source_call_index_cancellation(file);
-                    return None;
+                    return Err(ArtifactUnavailable::CANCELLED.cause());
                 }
-                Err(ScanStop::AlreadyStopped) => return None,
+                Err(ScanStop::AlreadyStopped(cause)) => {
+                    return Err(Incompleteness::Operational(cause));
+                }
                 Err(ScanStop::Budget) => {
                     if !self.budget_exhausted {
                         self.exhaust_traversal_budget(file, "source call owner selection");
                     }
-                    return None;
+                    return Err(ArtifactUnavailable::BUDGET.cause());
                 }
             }
         } else {
@@ -3510,7 +3533,7 @@ impl<'a> SemanticQueryContext<'a> {
         for (header, cause) in candidates.unavailable() {
             if self.cancellation().is_cancelled() {
                 self.report_source_call_index_cancellation(file);
-                return None;
+                return Err(ArtifactUnavailable::CANCELLED.cause());
             }
             let detail = cause.source_call_evidence_gap(header);
             self.analyzer().record_query_incomplete(
@@ -3528,8 +3551,9 @@ impl<'a> SemanticQueryContext<'a> {
         if unavailable {
             if self.cancellation().is_cancelled() {
                 self.report_source_call_index_cancellation(file);
+                return Err(ArtifactUnavailable::CANCELLED.cause());
             }
-            return None;
+            return Err(Incompleteness::Content);
         }
         candidates
             .procedures()
@@ -3544,11 +3568,11 @@ impl<'a> SemanticQueryContext<'a> {
         file: &ProjectFile,
         artifact: &Arc<SemanticArtifact>,
         id: ProcedureId,
-    ) -> Option<Arc<SemanticSourceCallIndex>> {
+    ) -> Result<Arc<SemanticSourceCallIndex>, Incompleteness> {
         let base = artifact
             .procedure_handle(id)
             .expect("indexed procedure exists");
-        let procedure_handle = self.select_procedure(file, base)?;
+        let procedure_handle = self.select_procedure_with_evidence(file, base)?.handle;
         let key = (file.clone(), id);
         if let Some(cached) = self
             .source_call_indexes
@@ -3559,25 +3583,25 @@ impl<'a> SemanticQueryContext<'a> {
             if cached.is_none() {
                 self.report_source_call_index_cancellation(file);
             }
-            return cached;
+            return cached.ok_or(ArtifactUnavailable::CANCELLED.cause());
         }
         if self
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
             self.report_source_call_index_cancellation(file);
-            return None;
+            return Err(ArtifactUnavailable::CANCELLED.cause());
         }
         let procedure = procedure_handle.semantics();
         let call_count = procedure.call_sites().len();
         if call_count == 0 {
-            return Some(Arc::new(SemanticSourceCallIndex::default()));
+            return Ok(Arc::new(SemanticSourceCallIndex::default()));
         }
         let reservation_bytes = match SemanticSourceCallIndex::reservation_bytes(call_count) {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.reject_retained_bytes_error(file, error);
-                return None;
+                return Err(ArtifactUnavailable::BUDGET.cause());
             }
         };
         let live_reservation = if self.artifact_window.is_some() {
@@ -3615,7 +3639,7 @@ impl<'a> SemanticQueryContext<'a> {
                                 !artifact_window_fits,
                                 "a refused index reservation latches its lease-window error"
                             );
-                            return None;
+                            return Err(ArtifactUnavailable::BUDGET.cause());
                         }
                     }
                 }
@@ -3631,14 +3655,14 @@ impl<'a> SemanticQueryContext<'a> {
                     !self.active_retained_bytes_fit(file, reservation_bytes),
                     "combined physical bytes exceeded max_retained_bytes without dispatch cache"
                 );
-                return None;
+                return Err(ArtifactUnavailable::BUDGET.cause());
             }
             Some(reservation)
         } else {
             None
         };
         if !self.active_retained_bytes_fit(file, reservation_bytes) {
-            return None;
+            return Err(ArtifactUnavailable::BUDGET.cause());
         }
         let mut candidates = Vec::with_capacity(call_count);
         let candidate_storage_bytes =
@@ -3656,7 +3680,7 @@ impl<'a> SemanticQueryContext<'a> {
             {
                 self.reject_retained_bytes_error(file, error);
             }
-            return None;
+            return Err(ArtifactUnavailable::CANCELLED.cause());
         }
         self.traversal_steps = self.traversal_steps.saturating_add(1);
         for call in procedure.call_sites() {
@@ -3695,12 +3719,14 @@ impl<'a> SemanticQueryContext<'a> {
             reservation_bytes,
         ) {
             self.reject_retained_bytes_error(file, error);
-            return None;
+            return Err(ArtifactUnavailable::BUDGET.cause());
         }
-        self.source_call_indexes
+        Ok(self
+            .source_call_indexes
             .read(&memo_attribution(self.workspace.analyzer()), |indexes| {
                 indexes.get(&key).cloned().flatten()
             })
+            .expect("the populated source-call index was just retained"))
     }
 
     fn report_source_call_index_cancellation(&mut self, file: &ProjectFile) {
@@ -4855,8 +4881,21 @@ impl<'a> SemanticQueryContext<'a> {
         steps: usize,
         operation: &str,
     ) -> bool {
+        self.charge_consumer_traversal_cause(file, steps, operation)
+            .is_ok()
+    }
+
+    /// [`Self::charge_consumer_traversal`] with the refusal's cause: an
+    /// earlier resident refusal is Budget even when the token was cancelled
+    /// afterwards.
+    pub(super) fn charge_consumer_traversal_cause(
+        &mut self,
+        file: &ProjectFile,
+        steps: usize,
+        operation: &str,
+    ) -> Result<(), DerivationExecutionCause> {
         if self.budget_exhausted {
-            return false;
+            return Err(DerivationExecutionCause::Budget);
         }
         if self
             .cancellation
@@ -4869,11 +4908,11 @@ impl<'a> SemanticQueryContext<'a> {
                 file,
                 &format!("semantic traversal was cancelled during {operation}"),
             );
-            return false;
+            return Err(DerivationExecutionCause::Cancelled);
         }
 
         self.traversal_steps = self.traversal_steps.saturating_add(steps);
-        true
+        Ok(())
     }
 
     fn cfg_entry(
@@ -5377,22 +5416,21 @@ impl<'a> SemanticQueryContext<'a> {
         caller: &SemanticProcedureValue,
         max_outputs: usize,
     ) -> Vec<SemanticProcedureCallEdge> {
+        enum Creation {
+            Unresolved,
+            Body {
+                target_id: ProcedureId,
+                quality: SemanticQueryQuality,
+            },
+            Conflict,
+        }
+
+        let mut encounter_order = Vec::new();
         let caller_semantics = caller.handle.semantics();
         let mut creations = HashMap::default();
         for point in caller_semantics.points() {
             for event in &point.events {
                 let SemanticEffect::CallableCreation { result, callable } = &event.effect else {
-                    continue;
-                };
-                let CallableTargetResolution::Proven(CallableTarget::Local(target_id)) =
-                    &callable.targets
-                else {
-                    continue;
-                };
-                let Some(target) = caller.handle.artifact().procedure_handle(*target_id) else {
-                    continue;
-                };
-                let Some(target) = self.select_procedure(&caller.file, target) else {
                     continue;
                 };
                 let value = caller
@@ -5412,6 +5450,13 @@ impl<'a> SemanticQueryContext<'a> {
                         .durable_identity()
                         .expect("callable creation environment has a durable identity")
                 });
+                let candidate = match &callable.targets {
+                    CallableTargetResolution::Proven(CallableTarget::Local(id)) => {
+                        encounter_order.push(*id);
+                        Some(*id)
+                    }
+                    _ => None,
+                };
                 let creation_evidence = caller_semantics
                     .evidence_row(event.evidence)
                     .expect("validated callable creation evidence resolves");
@@ -5428,25 +5473,61 @@ impl<'a> SemanticQueryContext<'a> {
                         &target_evidence.proof,
                         &target_evidence.completeness,
                     ));
-                assert!(
+                // Cleanup copies may share a value but have separate environments.
+                // Conversely, local functions may share an environment locator.
+                for key in std::iter::once(identity).chain(environment_identity) {
                     creations
-                        .insert(identity, (target.clone(), quality.clone()))
-                        .is_none(),
-                    "one callable value has one creation target"
-                );
-                if let Some(environment_identity) = environment_identity {
-                    assert!(
-                        creations
-                            .insert(environment_identity, (target, quality))
-                            .is_none(),
-                        "one closure environment has one creation target"
-                    );
+                        .entry(key)
+                        .and_modify(|existing| match (candidate, &mut *existing) {
+                            (None, Creation::Unresolved) => {}
+                            (
+                                Some(id),
+                                Creation::Body {
+                                    target_id,
+                                    quality: previous,
+                                },
+                            ) if id == *target_id => {
+                                *previous = previous.combine(&quality);
+                            }
+                            _ => *existing = Creation::Conflict,
+                        })
+                        .or_insert_with(|| match candidate {
+                            Some(target_id) => Creation::Body {
+                                target_id,
+                                quality: quality.clone(),
+                            },
+                            None => Creation::Unresolved,
+                        });
                 }
             }
         }
-        if creations.is_empty() || max_outputs == 0 {
+        if max_outputs == 0
+            || creations
+                .values()
+                .all(|entry| matches!(entry, Creation::Unresolved))
+        {
             return Vec::new();
         }
+
+        // Select each surviving body once, in event order so budget consumption
+        // and diagnostics are independent of hash iteration order.
+        let mut needed = creations
+            .values()
+            .filter_map(|entry| match entry {
+                Creation::Body { target_id, .. } => Some(*target_id),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let mut bodies = HashMap::default();
+        for id in encounter_order {
+            if needed.remove(&id)
+                && let Some(handle) = caller.handle.artifact().procedure_handle(id)
+                && let Some(target) = self.select_procedure(&caller.file, handle)
+            {
+                bodies.insert(id, target);
+            }
+        }
+        let mut reported_conflict = false;
 
         let oracle = crate::analyzer::semantic::WorkspaceSemanticOracle::with_semantic_model_input_and_dispatch_hints(
             self.workspace,
@@ -5799,8 +5880,7 @@ impl<'a> SemanticQueryContext<'a> {
                             else {
                                 continue;
                             };
-                            let Some((target, creation_quality)) = creations.get(&actual_identity)
-                            else {
+                            let Some(creation) = creations.get(&actual_identity) else {
                                 continue;
                             };
                             for (invoked_identity, invoked_proof, invoked_completeness) in
@@ -5818,6 +5898,25 @@ impl<'a> SemanticQueryContext<'a> {
                                 {
                                     continue;
                                 }
+                                let (target, creation_quality) = match creation {
+                                    Creation::Body { target_id, quality } => {
+                                        let Some(target) = bodies.get(target_id) else {
+                                            continue;
+                                        };
+                                        (target, quality)
+                                    }
+                                    Creation::Unresolved => continue,
+                                    Creation::Conflict => {
+                                        if !reported_conflict {
+                                            pending_diagnostics.push((
+                                                (CodeQueryDiagnosticCode::SemanticAnalysisPartial, Incompleteness::Content),
+                                                "callback creation events disagree on the invoked target".to_owned(),
+                                            ));
+                                            reported_conflict = true;
+                                        }
+                                        continue;
+                                    }
+                                };
                                 let mut quality = caller
                                     .quality
                                     .combine(&dispatch_quality)
@@ -7057,6 +7156,7 @@ impl<'a> SemanticQueryContext<'a> {
         base: ProcedureHandle,
     ) -> Option<ProcedureHandle> {
         self.select_procedure_with_evidence(file, base)
+            .ok()
             .map(|selected| selected.handle)
     }
 
@@ -7064,7 +7164,7 @@ impl<'a> SemanticQueryContext<'a> {
         &mut self,
         file: &ProjectFile,
         base: ProcedureHandle,
-    ) -> Option<crate::analyzer::semantic::service::SelectedProcedureHandle> {
+    ) -> Result<crate::analyzer::semantic::service::SelectedProcedureHandle, Incompleteness> {
         self.select_procedure_using(file, base, WorkspaceAnalyzer::executable_procedure_handle)
     }
 
@@ -7214,7 +7314,7 @@ impl<'a> SemanticQueryContext<'a> {
             >,
             crate::analyzer::semantic::SemanticProviderError,
         >,
-    ) -> Option<crate::analyzer::semantic::service::SelectedProcedureHandle> {
+    ) -> Result<crate::analyzer::semantic::service::SelectedProcedureHandle, Incompleteness> {
         use crate::analyzer::semantic::SemanticOutcome;
         let cancellation = self.cancellation.unwrap_or(&self.uncancelled);
         let collector = self
@@ -7225,12 +7325,15 @@ impl<'a> SemanticQueryContext<'a> {
         if let Some(collector) = &collector {
             request = request.with_artifact_collector(collector);
         }
-        let outcome = acquire(self.workspace, &base, &mut request);
+        let (outcome, captured_cause) = crate::analyzer::i_analyzer::capture_read_execution_cause(
+            self.workspace.analyzer(),
+            || acquire(self.workspace, &base, &mut request),
+        );
         drop(request);
         match outcome {
             Ok(SemanticOutcome::Complete {
                 value: selected, ..
-            }) => Some(selected),
+            }) => Ok(selected),
             Ok(SemanticOutcome::Cancelled { .. }) => {
                 self.push_diagnostic(
                     CodeQueryDiagnosticCode::Cancelled,
@@ -7241,17 +7344,20 @@ impl<'a> SemanticQueryContext<'a> {
                     file,
                     "procedure selection was cancelled",
                 );
-                None
+                Err(ArtifactUnavailable::CANCELLED.cause())
             }
             Ok(SemanticOutcome::ExceededBudget { exceeded, .. }) => {
                 self.exhaust_procedure_selection_budget(file, exceeded);
-                None
+                Err(ArtifactUnavailable::BUDGET.cause())
             }
-            Ok(_) => None,
+            Ok(other) => Err(captured_cause.map_or_else(
+                || ArtifactUnavailable::of_outcome(&other).cause(),
+                Incompleteness::Operational,
+            )),
             Err(crate::analyzer::semantic::SemanticProviderError::Memory(exceeded)) => {
                 self.budget_exhausted = true;
                 self.push_lease_refusal(file, SemanticArtifactLeaseError::Memory(exceeded));
-                None
+                Err(ArtifactUnavailable::BUDGET.cause())
             }
             Err(error) => {
                 self.push_diagnostic(
@@ -7263,7 +7369,7 @@ impl<'a> SemanticQueryContext<'a> {
                     file,
                     &error.to_string(),
                 );
-                None
+                Err(ArtifactUnavailable::PROVIDER.cause())
             }
         }
     }
@@ -10660,7 +10766,7 @@ mod tests {
                         .is_none()
                 );
             } else {
-                assert!(
+                assert_eq!(
                     context
                         .select_procedure_using(&file, base, |_, _, _| Ok(
                             SemanticOutcome::ExceededBudget {
@@ -10669,7 +10775,10 @@ mod tests {
                                 work: SemanticWork::default(),
                             }
                         ))
-                        .is_none()
+                        .err(),
+                    Some(Incompleteness::Operational(
+                        DerivationExecutionCause::Budget
+                    ))
                 );
             }
             assert!(context.budget_exhausted);
@@ -10688,6 +10797,52 @@ mod tests {
             assert_eq!((charge.limit, charge.attempted), (7, 9));
             assert!(diagnostic.message.contains("procedure selection"));
         }
+    }
+
+    #[test]
+    #[hardwon("#23691: unknown procedure selection hid an operational proof stop")]
+    fn unknown_procedure_selection_preserves_only_its_own_stop() {
+        use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("main.py", "def run():\n    pass\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let mut context =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let file = project.file("main.py");
+        let (artifact, _, _) = context.materialize(&file).expect("fixture artifact");
+        let base = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .expect("procedure");
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        let stop = QueryReadIncomplete::ProofStopped {
+            stop: ProofStop::Provider(
+                ProviderProofStop::ExecutableAcquisitionInputsChangedDuringReceiptVerification,
+            ),
+            scope: QueryReadIncomplete::GLOBAL_STOP,
+        };
+        for (reason, expected) in [
+            (
+                Some(stop.clone()),
+                Incompleteness::Operational(DerivationExecutionCause::Provider),
+            ),
+            (None, Incompleteness::Content),
+        ] {
+            let selected =
+                context.select_procedure_using(&file, base.clone(), |workspace, _, _| {
+                    if let Some(reason) = reason {
+                        workspace.analyzer().record_query_incomplete(reason);
+                    }
+                    Ok(SemanticOutcome::Unknown {
+                        partial: None,
+                        work: SemanticWork::default(),
+                    })
+                });
+            assert_eq!(selected.err(), Some(expected));
+        }
+        assert!(outer.captured_read_incompleteness().contains(&stop));
     }
 
     #[test]
@@ -14612,7 +14767,7 @@ fn outer() {
         assert!(
             fitting
                 .procedure_source_call_index(&file, &artifact, id)
-                .is_some()
+                .is_ok()
         );
         assert_eq!(
             fitting.physical_retained_bytes(),
@@ -14646,10 +14801,13 @@ fn outer() {
         let (artifact, _, _) = refusing
             .materialize(&file)
             .expect("the tight window still admits its artifact and source");
-        assert!(
+        assert_eq!(
             refusing
                 .procedure_source_call_index(&file, &artifact, id)
-                .is_none()
+                .err(),
+            Some(Incompleteness::Operational(
+                DerivationExecutionCause::Budget
+            ))
         );
         let Some(SemanticArtifactLeaseError::Capacity(exceeded)) = refusing
             .artifact_window
@@ -14788,7 +14946,7 @@ fn outer() {
         assert!(
             keeping
                 .procedure_source_call_index(&file, &artifact, id)
-                .is_some()
+                .is_ok()
         );
         assert!(
             keeping
@@ -14837,7 +14995,7 @@ fn outer() {
         assert!(
             evicting
                 .procedure_source_call_index(&file, &artifact, id)
-                .is_some(),
+                .is_ok(),
             "evicting the dispatch session frees physical headroom for the index: {:?}",
             evicting.diagnostics
         );

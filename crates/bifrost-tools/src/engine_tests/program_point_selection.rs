@@ -178,6 +178,55 @@ fn a_method_name_selects_its_call_and_a_receiver_still_selects_its_field_load() 
     );
 }
 
+#[test]
+#[hardwon("#20400: field loads and stores selected under the opposite role")]
+fn field_roles_select_only_matching_operations_and_retries() {
+    use crate::program_point_selection::point_candidates;
+
+    let source = "struct A { f: i32 }\nfn run(a: &mut A, v: i32) -> i32 {\n    a.f = v;\n    a.f += v;\n    a.f\n}\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let cancel = CancellationToken::default();
+    let read = SiteRole::FieldRead {
+        member: "A::f".to_owned(),
+    };
+    let write = SiteRole::FieldWrite {
+        member: "A::f".to_owned(),
+    };
+    let at = |line| SourcePosition::LineColumn { line, column: 7 };
+    let select =
+        |line, role| select_program_point(&fixture.analyzer, &file, at(line), role, &cancel);
+    for (line, expected, wrong) in [(3, &write, &read), (5, &read, &write)] {
+        let hints = |role| {
+            point_candidates(&fixture.analyzer, &file, at(line), role, &cancel)
+                .unwrap()
+                .expect("available field hints")
+        };
+        assert_eq!(site_text(&select(line, expected.clone()).unwrap()), "a.f");
+        assert!(!hints(expected).candidates.is_empty());
+        let retries = hints(wrong);
+        let result = select(line, wrong.clone());
+        assert!(
+            matches!(
+                result,
+                Err(PointSelectionRefusal::UnsupportedNode(
+                    NormalizedKind::FieldAccess
+                ))
+            ) && retries.candidates.is_empty(),
+            "line {line}: {result:?}, {retries:?}"
+        );
+    }
+    // Both operations run at the compound assignment. A role disambiguates them.
+    assert_ne!(
+        select(4, read).unwrap().point.id(),
+        select(4, write).unwrap().point.id()
+    );
+    assert!(matches!(
+        select(4, SiteRole::Value),
+        Err(PointSelectionRefusal::Ambiguous(_))
+    ));
+}
+
 const LINES: &str = "fn a() -> i64 {\n    1\n}\n\nfn b(p: i64, q: i64, r: i64, s: i64, t: i64, u: i64, v: i64, w: i64, x: i64, y: i64) -> i64 {\n    p\n}\n";
 
 #[test]

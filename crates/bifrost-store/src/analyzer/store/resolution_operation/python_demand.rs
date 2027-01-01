@@ -20,6 +20,9 @@
 //! A class-body value is stricter than a method: a definition-only reply calls
 //! its declaration complete only if no unknown receiver writes that name
 //! exactly or by prefix (#21554). Computed names stay in the obligation.
+//! A class-constructor keyword label applies the same rule to __init__ and
+//! __new__ over every owner it visits: a write that may replace either one
+//! opens the label, whichever initializer it would otherwise bind (#23273).
 //!
 //! Every module-cell read, immediate or deferred, asks the structural mutation
 //! inventory about that cell. A same-name (exact, prefix or unknown) write
@@ -43,7 +46,7 @@
 //! no retained mutation operation cannot contribute to that operation count.
 //! Forward and reverse answers share selected-environment query obligations.
 //! They describe query scope and never demote a selected binding (#7362).
-pub(super) mod module_registry;
+pub(in crate::analyzer::store) mod module_registry;
 pub(super) mod super_context;
 
 use super::demand_closure::*;
@@ -79,7 +82,8 @@ pub(super) fn selected_environment_obligations(
 ) -> Result<SelectedPythonGaps> {
     let mut gaps = SelectedPythonGaps::default();
     let mut unknown = Vec::new();
-    let mut statement = ready.inventory.connection().prepare_cached("SELECT gap_kind,subject,json(detail) FROM resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind IN ('python_environment_open','python_unknown_placement','python_manifest_unknown') ORDER BY gap_kind,subject")?;
+    let mut refused = std::collections::HashSet::new();
+    let mut statement = ready.inventory.connection().prepare_cached("SELECT gap_kind,subject,json(detail) FROM resolution_unit_summary_gaps WHERE summary_id=?1 AND gap_kind IN ('python_environment_open','python_unknown_placement','python_manifest_unknown','python_source_admission_refused') ORDER BY gap_kind,subject")?;
     for row in statement.query_map([summary], |row| {
         Ok(QueryObligation::new(
             row.get::<_, String>(0)?,
@@ -94,10 +98,15 @@ pub(super) fn selected_environment_obligations(
                 gaps.unplaced.insert(gap.subject.clone(), gap);
             }
             "python_manifest_unknown" => unknown.push(gap.subject),
+            "python_source_admission_refused" => {
+                refused.insert(gap.subject.clone());
+                unknown.push(gap.subject);
+            }
             _ => unreachable!(),
         }
     }
     gaps.manifest_unknown = ManifestUnknownIndex::new(unknown);
+    gaps.manifest_unknown.refused = refused;
     Ok(gaps)
 }
 
@@ -185,6 +194,8 @@ struct ManifestTrie {
 
 #[derive(Default)]
 pub(super) struct ManifestUnknownIndex {
+    /// Subset of unknown suppliers whose source could not be admitted.
+    pub(super) refused: std::collections::HashSet<String>,
     trie: ManifestTrie,
     by_component: HashMap<String, Vec<String>>,
     wildcards: Vec<String>,
@@ -264,6 +275,18 @@ impl ManifestUnknownIndex {
             .map(String::as_str)
             .collect()
     }
+    /// Refused suppliers that may supply `module`, sorted and unique. Forward
+    /// route obligations and the reverse refused-reach walk share this match.
+    pub(super) fn refused_matching_paths(&self, module: &str) -> Vec<&str> {
+        if self.refused.is_empty() {
+            return Vec::new();
+        }
+        let mut refused = self.matching_paths(module);
+        refused.retain(|path| self.refused.contains(*path));
+        refused.sort_unstable();
+        refused.dedup();
+        refused
+    }
     pub(super) fn any_may_supply(&self, module: &str) -> bool {
         if self.all.is_empty() {
             return false;
@@ -323,6 +346,22 @@ pub(crate) const PYTHON_HALF_PLACEMENTS: &str = "SELECT providers.container_path
                ON mounted.blob_id=members.blob_id AND mounted.persisted_relative_path=members.rel_path
              WHERE providers.summary_id=?1 AND mounted.mount_ordinal=?2
                AND providers.state IN ('selected','alternative')";
+/// The source site one source half names: its route segment's reference, or its
+/// semantic reference site. The unary `+` here and in
+/// [`SOURCE_IMPORT_SITE_SQL`] keeps the planner off the partial index over the
+/// tested column, which it otherwise picks without statistics and which reads
+/// every reference segment of the blob (#23259).
+pub(crate) const REFERENCE_SITE_SQL: &str = "SELECT reference_source_site FROM resolution_root_route_segments WHERE blob_id=?1 AND path_key=?2 AND +reference_source_site IS NOT NULL
+             UNION SELECT source_site FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_key=?3 AND semantic_role='reference'";
+/// The import site one source half demands.
+pub(crate) const SOURCE_IMPORT_SITE_SQL: &str =
+    "SELECT import_site FROM main.resolution_root_import_demands
+             WHERE blob_id=?1 AND target_reference=(
+               SELECT reference_source_site FROM main.resolution_root_route_segments
+               WHERE blob_id=?1 AND path_key=?2 AND +reference_source_site IS NOT NULL)
+             UNION
+             SELECT import_source_site FROM main.resolution_semantic_catalog
+             WHERE blob_id=?1 AND local_key=?3 AND +import_source_site IS NOT NULL";
 const PYTHON_BINDING_SOURCE_FORMAT: &str =
     "SELECT format FROM python_binding_source WHERE blob_id=?1";
 
@@ -347,8 +386,8 @@ type ImportRouteCache = RequestReadCache<(i64, String, u32, i64), std::sync::Arc
 /// operation, that read repeated for every reference resolved in the module:
 /// resolving the 1,179 calls of one 3,000-line test file read the module's
 /// qualified-member paths 1,179 times (#14721). Nothing here outlives the
-/// selected operation. The module initialization walk has its own budgeted
-/// memo, [`PythonInitializationMemo`].
+/// selected operation. Module initialization walks are kept across operations;
+/// see [`module_registry::Initialization`].
 #[derive(Default)]
 pub(super) struct PythonModuleReads {
     selected_gaps: RefCell<RequestReadCache<i64, std::rc::Rc<SelectedPythonGaps>>>,
@@ -358,101 +397,14 @@ pub(super) struct PythonModuleReads {
 
 /// A selected environment's identity is request-owned. The caller validates its
 /// snapshot, profile and output digest before constructing the rules.
-/// The module initialization orders that one `SelectedResolutionOperation`
-/// built, keyed by blob id, so the forward operation of each definition lookup
-/// in a retained Python native request reuses them instead of walking every
-/// reference of the blob again (#14591).
-///
-/// A walk is kept only when the operation needs the same blob's walk a second
-/// time, so a lookup that walks once never charges the shared budget for it.
-/// The walks live in a budget region private to this operation, created on
-/// the first kept walk and invalidated when the operation ends, so requests
-/// never share them and none outlives its request in the shared cache. They are ordinary evictable entries of the store's retention budget:
-/// under memory pressure an idle walk is reclaimed, and the next lookup that
-/// needs it walks again. A reader holds its own handle, which stays charged
-/// until it drops. A walk the region refuses is used for its own forward
-/// operation only.
-///
-/// The operation reads one inventory snapshot, so a blob id names one blob's
-/// content here. A walk reads only facts of that blob (its binding rows; its
-/// resolution observation, site, semantic site, lookup identity, identity,
-/// call obligation, member scope, node catalog and member decorator rows) and
-/// the static builtin table; no environment, profile, overlay or version
-/// input. Only complete walks are kept: a walk in which any lexical selection
-/// stopped on budget or cancellation depends on the session that ran it.
+/// Blobs whose initialization walk the store's retention budget refused during
+/// one `SelectedResolutionOperation`. A refused admission may already have
+/// evicted the blob's binding rows, so the operation does not offer the walk
+/// again for each lookup, which would reload them every time.
+pub(super) type RefusedPythonInitializations = RefCell<HashSet<i64>>;
+
 type SharedInitialization =
     brokk_bifrost_core::retention_budget::BudgetedValue<module_registry::Initialization>;
-
-#[derive(Default)]
-pub(super) struct PythonInitializationMemo(
-    std::cell::OnceCell<
-        brokk_bifrost_core::retention_budget::BudgetRegion<i64, module_registry::Initialization>,
-    >,
-    /// Blobs this operation has walked, and whether it has offered a walk of
-    /// each to the shared budget. A walk is offered only when the operation
-    /// needs that blob's walk again, so a single lookup never admits, and
-    /// never evicts warm entries, for a walk no other lookup would reuse. It
-    /// is offered at most once: a refused admission may already have evicted
-    /// the blob's binding rows, and repeating it per lookup would reload them.
-    RefCell<HashMap<i64, bool>>,
-);
-
-/// The operation's walks are private to it: they leave the shared retention
-/// cache when it ends, whether it finishes, is cancelled or unwinds.
-impl Drop for PythonInitializationMemo {
-    fn drop(&mut self) {
-        if let Some(region) = self.0.get() {
-            region.invalidate_all();
-        }
-    }
-}
-
-impl PythonInitializationMemo {
-    /// The kept walk of `blob`, unless it was evicted.
-    fn get(&self, blob: i64) -> Option<SharedInitialization> {
-        self.0
-            .get()?
-            .get(&blob)
-            .map(brokk_bifrost_core::retention_budget::BudgetedValue::Retained)
-    }
-
-    /// Drop `blob`'s kept walk; its readers keep their handles.
-    fn invalidate(&self, blob: i64) {
-        if let Some(region) = self.0.get() {
-            region.invalidate(&blob);
-        }
-    }
-
-    /// Record a walk of `blob`; true when this operation walked it before.
-    fn record_walk(&self, blob: i64) -> bool {
-        let mut walked = self.1.borrow_mut();
-        let before = walked.contains_key(&blob);
-        walked.entry(blob).or_insert(false);
-        before
-    }
-
-    /// Take the one offer of `blob`'s walk; false once it was taken.
-    fn take_offer(&self, blob: i64) -> bool {
-        self.1
-            .borrow_mut()
-            .get_mut(&blob)
-            .is_some_and(|offered| !std::mem::replace(offered, true))
-    }
-
-    /// Offer `blob`'s complete walk to this operation's region of `budget`.
-    /// The returned handle is retained when the region admitted the walk and
-    /// request-owned when it refused it.
-    fn insert(
-        &self,
-        blob: i64,
-        walk: module_registry::Initialization,
-        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> SharedInitialization {
-        self.0
-            .get_or_init(|| budget.region("store.python-initialization-walks", None))
-            .insert(blob, walk)
-    }
-}
 
 pub(super) struct PythonRules<'a, 'store, 'input> {
     pub ready: &'a ReadySelectedResolution<'store, 'input>,
@@ -527,7 +479,7 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     reference_inputs: RefCell<HashMap<CandidatePathIdentity, PythonReferenceInputs>>,
     module_import_inputs: HashMap<EndpointSignature, PythonModuleImportInputs>,
     module_registry: module_registry::Registry,
-    initializations: &'a PythonInitializationMemo,
+    refused_initializations: &'a RefusedPythonInitializations,
 }
 
 /// A Python file module is the nameless Value declaration. Anonymous callables
@@ -2010,6 +1962,7 @@ pub(super) fn import_route_obligation(
     caller: &str,
     site: u32,
     state: &str,
+    refused: &[&str],
 ) -> Result<(ResolutionCompletion, String)> {
     let kind = match state {
         "relative_context_open" => {
@@ -2019,10 +1972,23 @@ pub(super) fn import_route_obligation(
         _ => unreachable!("only unresolved selected routes have endpoint obligations"),
     };
     let (unit, profile) = unit_metadata(ready, summary)?;
-    let label = format!("{}:{caller}:site={site}:{state}", kind.label());
+    let mut label = format!("{}:{caller}:site={site}:{state}", kind.label());
     let mut hash = CanonicalHasher::new(b"python-import-route-obligation:v1");
     hash.field("unit", &unit);
     hash.field("profile", profile.as_bytes());
+    if !refused.is_empty() {
+        // Every site keeps its own reason, so the label names a bounded
+        // preview while the identity covers the full sorted supplier list.
+        const PREVIEW: usize = 3;
+        label.push_str(":source_admission_refused=");
+        label.push_str(&refused[..refused.len().min(PREVIEW)].join(","));
+        if refused.len() > PREVIEW {
+            label.push_str(&format!(",+{} more", refused.len() - PREVIEW));
+        }
+        for path in refused {
+            hash.field("refused", path.as_bytes());
+        }
+    }
     hash.field("import", label.as_bytes());
     let reason = ready
         .context_identities
@@ -2783,7 +2749,9 @@ impl PythonRules<'_, '_, '_> {
         )?.query_map(rusqlite::params![self.summary,caller,import.import_site.get(),blob], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut completion = ResolutionCompletion::Complete;
         for (state, module) in states {
-            if self.gaps.manifest_unknown.any_may_supply(&module) {
+            let index = &self.gaps.manifest_unknown;
+            if index.any_may_supply(&module) {
+                let refused = index.refused_matching_paths(&module);
                 completion = completion.combine(
                     &import_route_obligation(
                         self.ready,
@@ -2791,6 +2759,7 @@ impl PythonRules<'_, '_, '_> {
                         caller,
                         import.import_site.get(),
                         "provider_open",
+                        &refused,
                     )?
                     .0,
                 );
@@ -2803,6 +2772,7 @@ impl PythonRules<'_, '_, '_> {
                         caller,
                         import.import_site.get(),
                         &state,
+                        &[],
                     )?
                     .0,
                 );
@@ -2892,15 +2862,7 @@ impl PythonRules<'_, '_, '_> {
         self.ready
             .inventory
             .connection()
-            .prepare_cached(
-                "SELECT import_site FROM main.resolution_root_import_demands
-             WHERE blob_id=?1 AND target_reference=(
-               SELECT reference_source_site FROM main.resolution_root_route_segments
-               WHERE blob_id=?1 AND path_key=?2 AND reference_source_site IS NOT NULL)
-             UNION
-             SELECT import_source_site FROM main.resolution_semantic_catalog
-             WHERE blob_id=?1 AND local_key=?3 AND import_source_site IS NOT NULL",
-            )?
+            .prepare_cached(SOURCE_IMPORT_SITE_SQL)?
             .query_row(
                 rusqlite::params![blob, identity.path().local_key(), token.local_key()],
                 |row| row.get(0),
@@ -4049,10 +4011,20 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             stars: RefCell::new(HashMap::default()),
         })
         .collect();
-        let reference_site = self.ready.inventory.connection().prepare_cached("SELECT reference_source_site FROM resolution_root_route_segments WHERE blob_id=?1 AND path_key=?2 AND reference_source_site IS NOT NULL
-             UNION SELECT source_site FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_key=?3 AND semantic_role='reference'")?.query_row(
-            rusqlite::params![blob, source.identity.path().local_key(), source.token.local_key()], |row| row.get(0),
-        ).optional()?;
+        let reference_site = self
+            .ready
+            .inventory
+            .connection()
+            .prepare_cached(REFERENCE_SITE_SQL)?
+            .query_row(
+                rusqlite::params![
+                    blob,
+                    source.identity.path().local_key(),
+                    source.token.local_key()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
         // Module operands resolve their recorded module prefix, never the
         // imported member selector. The PK read lives only in this request.
         let operand = if source.is_import {
@@ -4209,8 +4181,6 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
         let mut builtin_namespace_closed = true;
         let mut root_namespace_gap = None;
         if brokk_bifrost_python::intrinsics::builtin(source.demand.spelling()).is_some() {
-            let origin=crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
-                crate::analyzer::resolution::LoweringGapOrigin::Extracted(brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedRoute));
             (builtin_namespace_closed, root_namespace_gap) = if let Some(site) = reference_site {
                 let owner: Option<u32> = self.ready.inventory.connection().prepare_cached("SELECT definition.semantic_key FROM python_member_sites site
                      JOIN resolution_node_catalog node ON node.blob_id=site.blob_id AND node.source_scope=site.scope
@@ -4227,23 +4197,18 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                             *owner,
                         ))
                 });
-                self.ready
-                    .inventory
-                    .connection()
-                    .prepare_cached(
-                        crate::analyzer::store::python_member_rows::BUILTIN_NAMESPACE_CLOSED_SQL,
-                    )?
-                    .query_row(
-                        rusqlite::params![blob, site, origin, ordinary_owner],
-                        |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get::<_, Option<u32>>(1)?.map(|reason| {
-                                    SemanticId::local(source.identity.fragment().ordinal(), reason)
-                                }),
-                            ))
-                        },
-                    )?
+                (
+                    crate::analyzer::store::python_member_rows::builtin_namespace_closed(
+                        self.ready.inventory.connection(),
+                        &rows,
+                        blob,
+                        site,
+                        ordinary_owner,
+                    )?,
+                    rows.builtin_namespace_gap.map(|reason| {
+                        SemanticId::local(source.identity.fragment().ordinal(), reason)
+                    }),
+                )
             } else {
                 (false, None)
             };
@@ -4948,7 +4913,7 @@ impl PythonHalf<'_, '_, '_> {
                     });
                 }
             };
-            if let Some((_, blob, rows)) = module {
+            if let Some((_, _, rows)) = module {
                 let root = rows
                     .scopes
                     .iter()
@@ -4958,14 +4923,8 @@ impl PythonHalf<'_, '_, '_> {
                     .slots
                     .iter()
                     .any(|slot| slot.scope == root.scope && slot.name == "__getattr__");
-                let origin=crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_code(
-                    crate::analyzer::resolution::LoweringGapOrigin::Extracted(brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnsupportedRoute));
-                let dynamic_sites = self.rules.ready.inventory.connection().prepare_cached(
-                    "SELECT DISTINCT reason.site FROM resolution_gaps gap JOIN resolution_gap_reasons reason ON reason.blob_id=gap.blob_id AND reason.reason=gap.reason WHERE gap.blob_id=?1 AND gap.covers IN (2,5) AND gap.lookup=0 AND reason.origin=?2",
-                )?.query_map(rusqlite::params![blob,origin], |row| row.get::<_,u32>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut dynamic = false;
-                for site in dynamic_sites {
+                for &site in &rows.module_open_route_sites {
                     if rows.imports.iter().any(|import| import.import_site.get() == site
                         && import.form == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::Star) {
                         star_sites.push(site);
@@ -7296,6 +7255,7 @@ impl PythonRules<'_, '_, '_> {
                 &path,
                 site,
                 "provider_open",
+                &[],
             )?
             .0,
         }))
@@ -7318,6 +7278,7 @@ pub(super) fn project_python_named_argument<
     Option<super::native_units::SelectedNativeNamedArgument>,
     Vec<SemanticId>,
     bool,
+    crate::analyzer::resolution::QueryObligations,
 )> {
     struct PythonNamedArguments<'a, P: ?Sized> {
         ready: &'a ReadySelectedResolution<'a, 'a>,
@@ -7330,6 +7291,7 @@ pub(super) fn project_python_named_argument<
         open_reason: Option<&'static str>,
         possible_classes: Vec<SemanticId>,
         callee_complete: bool,
+        dynamic_receiver: Option<QueryObligation>,
         class_constructor: Option<SemanticId>,
         class_owners: Vec<SemanticId>,
         mutations: &'a super::PythonMutationQuery<'a, 'a>,
@@ -7483,6 +7445,13 @@ pub(super) fn project_python_named_argument<
             Ok(
                 match operation.resolve_reference_by_demand(reference, self.provider)? {
                     FactDemandResolution::Ready(answer) => {
+                        if let Some(obligation) =
+                            answer.query_obligations.iter().find(|obligation| {
+                                obligation.kind == "python_dynamic_receiver_mutation_open"
+                            })
+                        {
+                            self.dynamic_receiver = Some(obligation.clone());
+                        }
                         self.callee_complete =
                             answer.binding().completion() == &ResolutionCompletion::Complete;
                         for &target in answer.binding().targets() {
@@ -7579,12 +7548,10 @@ pub(super) fn project_python_named_argument<
                         ],
                         |row| row.get(0),
                     )?;
-                let explicit_init: bool = self.ready.inventory.connection().prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM resolution_member_owner_properties
-                     WHERE blob_id=?1 AND owner_definition_semantic_key=?2 AND member_name='__init__')",
-                )?.query_row(rusqlite::params![class_rows_mount.blob_id(), callable.local_key().expect("source class")], |row| row.get(0))?;
-                let class_rows = if decorator_count > 0 && (!explicit_init || decorator_count == 1)
-                {
+                // Track potential generators until we know which authored
+                // initializer survived and where it falls in C3 order.
+                let mut generators = HashMap::default();
+                let class_rows = if decorator_count == 1 {
                     let Some(rows) = self.load_binding_rows(&class_rows_mount)? else {
                         return Ok(NamedParameter::Open);
                     };
@@ -7592,7 +7559,7 @@ pub(super) fn project_python_named_argument<
                 } else {
                     None
                 };
-                let field_navigation = if !explicit_init && let Some(rows) = class_rows.as_deref() {
+                let field_navigation = if let Some(rows) = class_rows.as_deref() {
                     match python_member_rows::dataclass_keyword_initializer(
                         &self.ready.inventory,
                         self.summary,
@@ -7603,9 +7570,9 @@ pub(super) fn project_python_named_argument<
                     )? {
                         DataclassKeywordInitializer::Fields => true,
                         DataclassKeywordInitializer::Ordinary => false,
-                        DataclassKeywordInitializer::Open => {
-                            self.open_reason = Some("python_dataclass_init_option_open");
-                            return Ok(NamedParameter::Open);
+                        DataclassKeywordInitializer::Uncertain => {
+                            generators.insert(callable, false);
+                            false
                         }
                     }
                 } else {
@@ -7730,6 +7697,24 @@ pub(super) fn project_python_named_argument<
                             {
                                 return Ok(NamedParameter::Open);
                             }
+                            if !field_navigation {
+                                match python_member_rows::dataclass_keyword_initializer(
+                                    &self.ready.inventory,
+                                    self.summary,
+                                    owner,
+                                    &owner_rows,
+                                    self.cancellation,
+                                    self.mutations,
+                                )? {
+                                    DataclassKeywordInitializer::Fields => {
+                                        generators.insert(owner, true);
+                                    }
+                                    DataclassKeywordInitializer::Ordinary => {}
+                                    DataclassKeywordInitializer::Uncertain => {
+                                        generators.insert(owner, false);
+                                    }
+                                }
+                            }
                         }
                     }
                     for (kind, reference) in base_sites {
@@ -7755,88 +7740,153 @@ pub(super) fn project_python_named_argument<
                         pending.push(*base_owner);
                     }
                 }
-                let lookup = ResolutionLookupSemanticRecipe::new(
-                    Language::Python,
-                    ResolutionNamespace::Value,
-                    if field_navigation { label } else { "__init__" },
-                )
-                .semantic(&self.ready.shared_names());
-                if !field_navigation {
-                    let registered = self
-                        .provider
-                        .qualified_members()
-                        .is_some_and(|members| members.register_query_lookup(lookup, "__init__"));
-                    assert!(
-                        registered,
-                        "Python constructor requires a Python member provider"
-                    );
+                let constructor = callable;
+                // A runtime write can replace the constructor protocol on any
+                // owner. Apply the class-entry rule to the whole owner set
+                // before any lookup, so both the authored and the generated
+                // initializer paths, and every Absent answer, see it (#23273).
+                for name in ["__init__", "__new__"] {
+                    if self.mutations.class_entry_may_be_replaced(
+                        &self.class_owners,
+                        name,
+                        false,
+                    )? {
+                        self.open_reason = Some("python_constructor_replacement_open");
+                        return Ok(NamedParameter::Open);
+                    }
                 }
-                let Some(selected) = operation.resolve_member_by_demand(
-                    QualifiedMemberInput {
-                        reference: DemandReferenceKey::caller(self.reference),
-                        route_ordinal: 0,
-                        precedence: 0,
-                        fragment: mount.fragment_id(),
-                        source_lookup: lookup,
-                        lookup,
-                        namespace: ResolutionNamespace::Value,
-                        values: vec![ResolutionSlotValue::type_object(ResolutionTypeRef::new(
-                            callable, 0,
-                        ))],
-                        completion: ResolutionCompletion::Complete,
-                        registration: QualifiedMemberRegistration {
-                            language: Language::Python,
-                            hierarchy_identity: super::python_members::PYTHON_HIERARCHY
-                                .identity()
-                                .0,
-                            member_access: true,
+                // Look up authored constructors first for inheriting classes. If a
+                // generated initializer wins, resolve the label on its declaring
+                // class so subclass attributes cannot shadow the parameter.
+                let mut provider = field_navigation.then_some(constructor);
+                loop {
+                    let root = provider.unwrap_or(constructor);
+                    let field_navigation = provider.is_some();
+                    let lookup = ResolutionLookupSemanticRecipe::new(
+                        Language::Python,
+                        ResolutionNamespace::Value,
+                        if field_navigation { label } else { "__init__" },
+                    )
+                    .semantic(&self.ready.shared_names());
+                    if !field_navigation {
+                        let registered = self.provider.qualified_members().is_some_and(|members| {
+                            members.register_query_lookup(lookup, "__init__")
+                        });
+                        assert!(
+                            registered,
+                            "Python constructor requires a Python member provider"
+                        );
+                    }
+                    let Some(selected) = operation.resolve_member_by_demand(
+                        QualifiedMemberInput {
+                            reference: DemandReferenceKey::caller(self.reference),
+                            route_ordinal: 0,
+                            precedence: 0,
+                            fragment: mount.fragment_id(),
+                            source_lookup: lookup,
+                            lookup,
+                            namespace: ResolutionNamespace::Value,
+                            values: vec![ResolutionSlotValue::type_object(ResolutionTypeRef::new(
+                                root, 0,
+                            ))],
+                            completion: ResolutionCompletion::Complete,
+                            registration: QualifiedMemberRegistration {
+                                language: Language::Python,
+                                hierarchy_identity: super::python_members::PYTHON_HIERARCHY
+                                    .identity()
+                                    .0,
+                                member_access: true,
+                            },
                         },
-                    },
-                    self.provider,
-                )?
-                else {
-                    // A missing member is not a complete negative lookup when
-                    // the hierarchy or constructor may be dynamic.
-                    return Ok(NamedParameter::Open);
-                };
-                // An empty __init__ selection needs the certified absence
-                // proof below; its object intrinsic receipt is incomplete here.
-                if (field_navigation || !selected.access.targets.is_empty())
-                    && super::native_units::ordered_member_binding_completion(
-                        self.ready,
-                        operation,
-                        &selected.access,
-                        selected.order,
-                        callable,
-                        lookup,
-                        self.cancellation,
-                    )? != ResolutionCompletion::Complete
-                {
-                    return Ok(NamedParameter::Open);
-                }
-                if selected.access.targets.is_empty() {
-                    if field_navigation
-                        || !self.class_member_absent(operation, callable, "__init__")?
+                        self.provider,
+                    )?
+                    else {
+                        // A missing member is not a complete negative lookup when
+                        // the hierarchy or constructor may be dynamic.
+                        return Ok(NamedParameter::Open);
+                    };
+                    // An empty __init__ selection needs the certified absence
+                    // proof below; its object intrinsic receipt is incomplete here.
+                    if (field_navigation || !selected.access.targets.is_empty())
+                        && super::native_units::ordered_member_binding_completion(
+                            self.ready,
+                            operation,
+                            &selected.access,
+                            selected.order,
+                            root,
+                            lookup,
+                            self.cancellation,
+                        )? != ResolutionCompletion::Complete
                     {
                         return Ok(NamedParameter::Open);
                     }
-                    // An absent initializer is only a negative constructor
-                    // proof when the other class call surfaces are closed too.
-                    // Member access visits the resolved C3 owners and their
-                    // structural attribute-space mutations for each spelling.
+                    let target = match selected.access.targets.as_slice() {
+                        [target] => Some(target.target.token),
+                        [] if !field_navigation
+                            && self.class_member_absent(operation, constructor, "__init__")? =>
+                        {
+                            None
+                        }
+                        _ => return Ok(NamedParameter::Open),
+                    };
+                    if field_navigation {
+                        callable = target.expect("field lookup requires one target");
+                        break;
+                    }
+                    if !generators.is_empty() {
+                        let authored = if let Some(target) = target {
+                            let Some(evidence) =
+                                selected.access.evidence.member_owners.iter().find(|entry| {
+                                    entry.target() == target && entry.receiver() == constructor
+                                })
+                            else {
+                                return Ok(NamedParameter::Open);
+                            };
+                            if evidence.owner() == constructor {
+                                callable = target;
+                                break;
+                            }
+                            Some(evidence.owner())
+                        } else {
+                            None
+                        };
+                        let Some(order) = selected.order else {
+                            return Ok(NamedParameter::Open);
+                        };
+                        let Some(owners) =
+                            operation.closed_member_order_owners(order, constructor)?
+                        else {
+                            return Ok(NamedParameter::Open);
+                        };
+                        if authored.is_some_and(|owner| !owners.contains(&owner)) {
+                            return Ok(NamedParameter::Open);
+                        }
+                        let Some(first) = owners.into_iter().find(|owner| {
+                            Some(*owner) == authored || generators.contains_key(owner)
+                        }) else {
+                            return Ok(NamedParameter::Open);
+                        };
+                        if Some(first) != authored {
+                            if generators.get(&first) == Some(&false) {
+                                self.open_reason = Some("python_dataclass_init_option_open");
+                                return Ok(NamedParameter::Open);
+                            }
+                            provider = Some(first);
+                            continue;
+                        }
+                    }
+                    if let Some(target) = target {
+                        callable = target;
+                        break;
+                    }
                     for name in ["__new__", "__signature__"] {
-                        if !self.class_member_absent(operation, callable, name)? {
+                        if !self.class_member_absent(operation, constructor, name)? {
                             return Ok(NamedParameter::Open);
                         }
                     }
                     return Ok(NamedParameter::Absent);
                 }
-                let [target] = selected.access.targets.as_slice() else {
-                    return Ok(NamedParameter::Open);
-                };
-                let constructor = callable;
-                callable = target.target.token;
-                if field_navigation {
+                if let Some(provider) = provider {
                     let field_mount = self.ready.inventory.mount_record_by_ordinal(
                         SelectedResolutionMountOrdinal::new(
                             callable.ordinal().expect("source field"),
@@ -7850,7 +7900,7 @@ pub(super) fn project_python_named_argument<
                             &self.ready.inventory,
                             self.summary,
                             callable,
-                            constructor,
+                            provider,
                             &field_rows,
                             self.cancellation,
                             &mut |reference| {
@@ -8052,6 +8102,7 @@ pub(super) fn project_python_named_argument<
         open_reason: None,
         possible_classes: Vec::new(),
         callee_complete: false,
+        dynamic_receiver: None,
         class_constructor: None,
         class_owners: Vec::new(),
         mutations,
@@ -8075,10 +8126,31 @@ pub(super) fn project_python_named_argument<
         ),
         (_, answer) => answer,
     };
+    // A local class name can be mutation-independent, but selecting its
+    // constructor still relies on the class dictionary. A local function
+    // needs only the scope of its callee, without a new inventory scan.
+    let mut obligations = crate::analyzer::resolution::QueryObligations::empty();
+    if matches!(
+        projected,
+        Some(
+            super::native_units::SelectedNativeNamedArgument::Resolved(..)
+                | super::native_units::SelectedNativeNamedArgument::Absent(_)
+        )
+    ) {
+        let constructor_scope = if argument_rules.class_constructor.is_some() {
+            mutations.dynamic_receiver_obligation()?
+        } else {
+            None
+        };
+        if let Some(obligation) = constructor_scope.or(argument_rules.dynamic_receiver) {
+            obligations.insert(obligation);
+        }
+    }
     Ok((
         projected,
         argument_rules.possible_classes,
         argument_rules.callee_complete,
+        obligations,
     ))
 }
 
@@ -8196,7 +8268,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         route,
                         bound_name: row.get(6)?,
                         binding_segment_count: row.get(7)?,
-                        completion: import_route_obligation(&self.ready, summary, caller_path, site, "provider_open")?.0,
+                        completion: import_route_obligation(&self.ready, summary, caller_path, site, "provider_open", &[])?.0,
                     });
                 }
                 Ok(boundaries)
@@ -8503,46 +8575,69 @@ impl SelectedResolutionOperation<'_, '_> {
                             if coverage != ResolutionCompletion::Complete {
                                 answer.combine_binding_completion(&coverage);
                             }
-                            let (named, classes, callee_complete) = project_python_named_argument(
+                            let (named, classes, callee_complete, obligations) = project_python_named_argument(
                                 &self.ready, operation, provider, reference, environment.summary,
                                 cancellation, session, mutations,
                             )?;
                             let Some(named) = named else { return Ok((answer, None)); };
                             let metadata = answer.site_metadata()
                                 .ok_or_else(|| StoreError::corrupt("keyword label has no reference metadata"))?;
+                            let mut candidates = || -> Result<_> {
+                                if !callee_complete {
+                                    return Ok(None);
+                                }
+                                let label = match operation.named_argument_label_for_reference(reference)? {
+                                    crate::analyzer::resolution::NamedArgumentLabelRead::Found(label) => label,
+                                    crate::analyzer::resolution::NamedArgumentLabelRead::Cancelled => return Ok(None),
+                                    _ => return Err(StoreError::corrupt("projected keyword label disappeared")),
+                                };
+                                super::python_members::class_attribute_candidates(
+                                    &self.ready, operation, provider, reference,
+                                    &classes, &label.spelling, cancellation,
+                                )
+                            };
+                            let open = |message: &str, candidates| {
+                                let mut hash = CanonicalHasher::new(b"python-graph-named-argument-open:v1");
+                                hash.field("reference", format!("{reference:?}").as_bytes());
+                                hash.field("reason", message.as_bytes());
+                                let reason = self.ready.context_identities.named_unaudited_semantic(
+                                    hash.finish(), brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen, message,
+                                );
+                                (Vec::new(), ResolutionCompletion::incomplete([
+                                    ResolutionIncompleteReason::UnsupportedSemantic(reason),
+                                ]), candidates)
+                            };
                             let (targets, completion, scoped) = match named {
                                 super::native_units::SelectedNativeNamedArgument::Resolved(target, _) =>
                                     (vec![target], ResolutionCompletion::Complete, None),
-                                super::native_units::SelectedNativeNamedArgument::Absent(_) =>
-                                    (Vec::new(), ResolutionCompletion::Complete, None),
-                                super::native_units::SelectedNativeNamedArgument::Incomplete(message) => {
-                                    let label = match operation.named_argument_label_for_reference(reference)? {
-                                        crate::analyzer::resolution::NamedArgumentLabelRead::Found(label) => label,
-                                        _ => return Err(StoreError::corrupt("projected keyword label disappeared")),
-                                    };
-                                    let candidates = if callee_complete {
-                                        super::python_members::class_attribute_candidates(
-                                            &self.ready, operation, provider, reference,
-                                            &classes, &label.spelling, cancellation,
-                                        )?
+                                super::native_units::SelectedNativeNamedArgument::Absent(_) => {
+                                    // Ordinary first binders are outside this constructor gap.
+                                    let shadowed = candidates()?.and_then(|c| {
+                                        let mut declared = c.declared?;
+                                        declared.retain(|id| c.first.binary_search(id).is_err());
+                                        Some(declared)
+                                    });
+                                    if shadowed.as_ref().is_some_and(Vec::is_empty) {
+                                        (Vec::new(), ResolutionCompletion::Complete, None)
                                     } else {
-                                        None
-                                    };
-                                    let mut hash = CanonicalHasher::new(b"python-graph-named-argument-open:v1");
-                                    hash.field("reference", format!("{reference:?}").as_bytes());
-                                    hash.field("reason", message.as_bytes());
-                                    let reason = self.ready.context_identities.named_unaudited_semantic(
-                                        hash.finish(), brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen, &message,
-                                    );
-                                    (Vec::new(), ResolutionCompletion::incomplete([
-                                        ResolutionIncompleteReason::UnsupportedSemantic(reason),
-                                    ]), candidates)
+                                        open("python_named_argument_absent_shadowed_declaration_open", shadowed)
+                                    }
+                                }
+                                super::native_units::SelectedNativeNamedArgument::Incomplete(message) => {
+                                    let scoped = candidates()?.and_then(|mut c| {
+                                        c.first.extend(c.declared?);
+                                        c.first.sort_unstable();
+                                        c.first.dedup();
+                                        Some(c.first)
+                                    });
+                                    open(&message, scoped)
                                 }
                             };
                             let mut projected = FactResolutionAnswer::from_selected_summary_binding(
                                 metadata, targets, completion,
                             );
                             projected.query_obligations = answer.query_obligations;
+                            projected.query_obligations.union(&obligations);
                             if coverage != ResolutionCompletion::Complete {
                                 projected.combine_binding_completion(&coverage);
                             }
@@ -8655,7 +8750,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 reference_inputs: RefCell::new(HashMap::default()),
                 module_import_inputs: HashMap::default(),
                 module_registry: module_registry::Registry::default(),
-                initializations: &self.python_initializations,
+                refused_initializations: &self.refused_python_initializations,
             },
             &arena,
             paths,
@@ -8795,10 +8890,10 @@ impl SelectedResolutionOperation<'_, '_> {
                 &cancellation,
                 |operation, provider, _, _, _, external_imports, dispatch_extensibility, mutations| {
                     external_imports.borrow_mut().requested_reference = Some(reference);
-                    let named_argument = project_python_named_argument(
+                    let (named_argument, _, _, obligations) = project_python_named_argument(
                         &self.ready, operation, provider, reference, environment.summary,
                         &cancellation, session, mutations,
-                    )?.0;
+                    )?;
                     let answer = if named_argument.is_some() {
                         // Labels have no lexical binding. Retain only their structured
                         // source metadata; the shared parameter projection supplies
@@ -8807,10 +8902,12 @@ impl SelectedResolutionOperation<'_, '_> {
                             crate::analyzer::resolution::ResolutionQuery::new(reference),
                             &cancellation,
                         )?.ok_or_else(|| StoreError::corrupt("keyword label has no reference seed"))?;
-                        FactResolutionAnswer::from_selected_summary_binding(
+                        let mut label = FactResolutionAnswer::from_selected_summary_binding(
                             seed.site_metadata().expect("positioned keyword label metadata"),
                             Vec::new(), ResolutionCompletion::Complete,
-                        )
+                        );
+                        label.query_obligations = obligations;
+                        label
                     } else {
                         match operation.resolve_reference_by_demand(reference, provider)? {
                             FactDemandResolution::Ready(answer) => *answer,
@@ -9073,7 +9170,9 @@ impl SelectedResolutionOperation<'_, '_> {
             self.ready.context_identities.clone(),
         )?;
         let Some(blueprint) = self.prepare_prefix_blueprint(context, cancellation)? else {
-            return Err(StoreError::new("cancelled preparing Python member test"));
+            return Err(StoreError::cancelled(
+                "cancelled preparing Python member test",
+            ));
         };
         let session = ResolutionSession::unbounded();
         self.with_python_forward_operation(
@@ -9147,7 +9246,9 @@ impl SelectedResolutionOperation<'_, '_> {
             self.ready.context_identities.clone(),
         )?;
         let Some(blueprint) = self.prepare_prefix_blueprint(context, cancellation)? else {
-            return Err(StoreError::new("cancelled preparing Python route probe"));
+            return Err(StoreError::cancelled(
+                "cancelled preparing Python route probe",
+            ));
         };
         self.with_python_forward_operation(
             summary, python_version, &blueprint, session, cancellation,
@@ -9171,7 +9272,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     }),
                 )?;
                 if outcome.is_cancelled() {
-                    return Err(StoreError::new("cancelled reading Python route roots"));
+                    return Err(StoreError::cancelled("cancelled reading Python route roots"));
                 }
                 let root_paths = paths.hydrate_candidate_paths(
                     &roots.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -9598,7 +9699,7 @@ mod capped_constructor_tests {
             reference_inputs: RefCell::new(HashMap::default()),
             module_import_inputs: HashMap::default(),
             module_registry: module_registry::Registry::default(),
-            initializations: &PythonInitializationMemo::default(),
+            refused_initializations: &RefCell::default(),
         };
         let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
         let mut operation = FactResolutionOperation::new(&source, &source, &cancellation);

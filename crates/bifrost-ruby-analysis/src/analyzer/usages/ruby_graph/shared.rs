@@ -41,7 +41,7 @@ impl<'a> RubyEdgeResolver<'a> {
     pub(crate) fn build_edges<Output, F>(
         &self,
         analyzer: &dyn IAnalyzer,
-        nodes: &HashSet<String>,
+        domain: EdgeNodeDomain<'_>,
         keep_file: F,
     ) -> Option<Output>
     where
@@ -50,14 +50,7 @@ impl<'a> RubyEdgeResolver<'a> {
         F: Fn(&ProjectFile) -> bool + Sync,
     {
         with_ruby_graph_source(analyzer, |graph| {
-            build_ruby_edges(
-                graph,
-                analyzer,
-                self.ruby,
-                &self.files,
-                EdgeNodeDomain::Closed(nodes),
-                keep_file,
-            )
+            build_ruby_edges(graph, analyzer, self.ruby, &self.files, domain, keep_file)
         })
     }
 

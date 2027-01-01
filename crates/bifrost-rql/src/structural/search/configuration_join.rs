@@ -21,15 +21,6 @@ enum JoinDecision {
     Incomplete(String),
 }
 
-fn fact_value_at(value: &ConfigurationFactValue, index: usize) -> ConfigurationFactValue {
-    ConfigurationFactValue {
-        file: value.file.clone(),
-        document: Arc::clone(&value.document),
-        source: Arc::clone(&value.source),
-        index,
-    }
-}
-
 fn child_indices(
     value: &ConfigurationFactValue,
     parent: usize,
@@ -67,7 +58,7 @@ fn member_value_in_section(
     key: &str,
 ) -> ScalarValue {
     child_indices(value, section)
-        .map(|index| fact_value_at(value, index))
+        .map(|index| value.at_index(index))
         .filter(|candidate| member_key(candidate) == Some(key))
         .map(|candidate| candidate.scalar_value())
         .find(|scalar| !matches!(scalar, ScalarValue::Absent))
@@ -97,7 +88,7 @@ fn enclosing_class(value: &ConfigurationFactValue) -> ScalarValue {
 fn property_name(value: &ConfigurationFactValue) -> ScalarValue {
     let mut current = Some(value.index);
     while let Some(index) = current {
-        let candidate = fact_value_at(value, index);
+        let candidate = value.at_index(index);
         if member_key(&candidate) == Some("name") {
             let name = candidate.scalar_value();
             if !matches!(name, ScalarValue::Absent) {

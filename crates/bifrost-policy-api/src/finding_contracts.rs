@@ -48,6 +48,7 @@ pub enum PolicyIncompleteReason {
     /// inconclusive until then.
     StaleWorkspaceMembership,
     DeclaredInconclusive,
+    MayProofIncomplete,
 }
 
 impl PolicyIncompleteReason {
@@ -55,6 +56,9 @@ impl PolicyIncompleteReason {
     pub const fn fallback_gap_cause(self) -> &'static str {
         match self {
             Self::DeclaredInconclusive => "The policy declares this violation inconclusive.",
+            Self::MayProofIncomplete => {
+                "A may-dependent verdict could not be established or represented."
+            }
             Self::Cancelled => "Analysis was cancelled; no source location was recorded.",
             Self::DeadlineExceeded => {
                 "The analysis deadline expired; no source location was recorded."
@@ -150,6 +154,7 @@ impl PolicyIncompleteReason {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DeclaredInconclusive => "declared_inconclusive",
+            Self::MayProofIncomplete => "may_proof_incomplete",
             Self::Cancelled => "cancelled",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::QueryResultLimit => "query_result_limit",

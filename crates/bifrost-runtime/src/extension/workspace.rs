@@ -1202,14 +1202,42 @@ impl ExtensionWorkspace {
                 .into_iter()
                 .collect::<Vec<_>>();
             let build_cancellation = CancellationToken::new();
-            match self.analyzer.ensure_resolution_for_languages(&languages, &build_cancellation, cancellation.token())
-                .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))? {
+            match self
+                .analyzer
+                .ensure_resolution_for_languages(
+                    &languages,
+                    &build_cancellation,
+                    cancellation.token(),
+                )
+                .map_err(|error| ExtensionError::Execution(error.to_string().into_boxed_str()))?
+            {
                 brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_) => {}
                 brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Cancelled
-                | brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing { .. } => {
-                    return Ok(make_outcome(None, ExtensionCompletion::Cancelled, &self.generation, &echoed, operation, stability, ExtensionWork::default()));
+                | brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::StillPreparing {
+                    ..
+                } => {
+                    return Ok(make_outcome(
+                        None,
+                        ExtensionCompletion::Cancelled,
+                        &self.generation,
+                        &echoed,
+                        operation,
+                        stability,
+                        ExtensionWork::default(),
+                    ));
                 }
-                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { missing_count } => return Err(ExtensionError::Execution(format!("resolution is not prepared for {missing_count} file(s) before typestate check").into_boxed_str())),
+                brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared {
+                    cause,
+                    missing_count,
+                } => {
+                    return Err(ExtensionError::Execution(
+                        format!(
+                            "{} before typestate check",
+                            cause.files_message(missing_count)
+                        )
+                        .into_boxed_str(),
+                    ));
+                }
             }
             let outcome = self
                 .analyzer

@@ -1623,7 +1623,9 @@ binary, so a version range leaves them unknown rather than affected. `go.mod`
 condition; `replace` and `exclude` are constraints and mark the requirements
 they redirect or exclude incomplete. `go.sum` entries are `checksum` rows. A
 `vendor/modules.txt` module is `locked` only when the snapshot agrees with its
-`go.mod`; otherwise it is an unvalidated constraint. Rows are owned by their
+`go.mod` and no `go.work` is in or above the module's directory or `use`s the
+module, because in workspace mode the go command ignores module vendor
+directories; otherwise it is an unvalidated constraint. Rows are owned by their
 module's (or `go.work`'s) BuildProject. Root requirements do not establish the
 module graph that minimal version selection picks, so every Go answer stays
 incomplete.
@@ -1940,7 +1942,16 @@ and exact `configuration_contributors` citations. Different-owner witnesses
 carry no unrelated configuration pair. The dependency's lock citation anchors
 the row, and CLI, MCP, and policy execution use the same evidence.
 
-Properties values whose decoded text contains `${` and HOCON substitutions have unresolved interpolation. Value predicates withhold those rows and report incomplete; a Spring default is not the effective value because the property may be supplied externally. Configuration rows expose `value_unknown_cause` (`unresolved_interpolation` or `undecodable`); their `value` is unknown rather than an absent value. Keys remain literal. This rule does not apply to YAML, JSON, TOML, or XML.
+Value predicates withhold unresolved interpolations and report incomplete. A default inside a placeholder cannot prove the effective value because an external source may override it. Configuration rows expose `value_unknown_cause` (`unresolved_interpolation` or `undecodable`). In either case `value` is unknown. Keys remain literal.
+
+HOCON substitutions use parser evidence. The following inputs conservatively treat `${` anywhere in a decoded value as unresolved, including embedded or unterminated placeholders.
+
+- Java properties
+- [Spring Boot application YAML](https://docs.spring.io/spring-boot/reference/features/external-config.html), including `application.yml`, `application.yaml` and their `application-<profile>` variants
+- [Spring bean XML](https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html) attribute and text values under a `beans` root in the HTTP Spring beans namespace or without a namespace. The engine also treats the HTTPS spelling as possible bean metadata.
+- [Log4j 2 JSON](https://logging.apache.org/log4j/2.x/manual/configuration.html) under a top-level `Configuration` key in `log4j2*.json` files, including context-specific names such as `log4j2-testorders.json`
+
+These conventions identify possible runtime substitutions. The query does not determine which profiles, files or placeholder configurers are active. Ordinary JSON files, including `application.json`, retain literal values. Spring Boot's `SPRING_APPLICATION_JSON` is inline configuration.
 
 `configuration-absence` accepts the same configuration filter fields, including `:value/regex`, as `configuration-facts`. It accepts any configuration fact as its base. `:scope document` (the default) checks all facts in the base document; `:scope subtree` checks the base fact and descendants. Filter routes remain absolute from the document root. A partly recovered document never proves absence.
 

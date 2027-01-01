@@ -28,29 +28,32 @@ use brokk_bifrost_core::analyzer::structural::occurrences::{
     Namespace, OccurrenceRole, OccurrenceRoleSupport, module_path_occurrence_namespace,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::{
-    BindingActivation, BindingKind, DEEP_LEXICAL_ENVIRONMENT_SUPPORT, HoistingClass,
-    LexicalEnvironmentSupport, ScopeFormation, default_scope_formation,
+    BindingActivation, BindingKind, BindingScopeCandidate, BindingScopeSelection,
+    DEEP_LEXICAL_ENVIRONMENT_SUPPORT, HoistingClass, LexicalEnvironmentSupport, ScopeFormation,
+    default_scope_formation,
 };
 use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CollectionCoverage, CollectionElement, ComparisonOperator, KindRoleCapabilityTable,
-    LoopChildFrequency, RoleSink, StructuralSpec,
+    BindingScopeSelector, CollectionCoverage, CollectionElement, ComparisonOperator,
+    KindRoleCapabilityTable, LoopChildFrequency, RoleSink, StructuralSpec,
 };
+use brokk_bifrost_core::analyzer::tree_walk::named_children_iter;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
+use brokk_bifrost_core::text_utils::nfkc_normalize;
 use tree_sitter::Node;
 
 use crate::bindings::{
-    PythonDirectScopeBindingKind, python_direct_scope_bindings_bounded,
-    python_executable_scope_children,
+    PythonDirectScopeBindingKind, is_comprehension, python_direct_scope_bindings_bounded,
+    python_executable_scope_children, python_receiver_canonical_name,
 };
+use crate::resolution::visit_comprehension_iteration_targets;
 use crate::syntax::{
     expression_name_node, python_conditional_expression_operands, python_deferred_annotation_facts,
-    python_is_identifier, python_keyword_argument_label, python_node_is_in_annotation,
-    python_plain_string_literal,
+    python_is_identifier, python_keyword_argument_label, python_plain_string_literal,
 };
 
 #[derive(Debug, Default)]
@@ -63,7 +66,7 @@ pub static PYTHON_STRUCTURAL_SPEC: PythonStructuralSpec = PythonStructuralSpec;
 /// backslash newline is the `line_continuation` extra, so an operand that is
 /// selected by position among every named child can land on an extra instead.
 /// Structural roles and shapes describe the operands, so selection skips extras.
-fn python_first_named_operand(node: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn python_first_named_operand(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .find(|child| !child.is_extra())
@@ -1018,6 +1021,7 @@ fn python_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
         }
         "for_statement" | "for_in_clause" if field == Some("left") => OccurrenceRole::Binder,
         "assignment" if field == Some("left") => OccurrenceRole::Binder,
+        "named_expression" if field == Some("name") => OccurrenceRole::Binder,
         "keyword_argument" if python_keyword_argument_label(node) => OccurrenceRole::LabelOrKey,
         "attribute" => match field {
             Some("attribute") => OccurrenceRole::MemberPosition,
@@ -1083,6 +1087,17 @@ fn python_identifier_is_parameter(node: Node<'_>) -> bool {
 /// lives in the comprehension's own implicit scope; the same exception
 /// `analyzer::python::bindings` records as `PythonComprehensionBinding`.
 fn python_binding_activation(binder: Node<'_>, scope: Range) -> Option<BindingActivation> {
+    // A walrus target is an ordinary local of the scope selected by
+    // `python_binding_scope_selection`. Decide it before the forms below: a
+    // walrus inside a default value, loop header or `with` item would
+    // otherwise inherit the enclosing form's parameter, loop or pattern kind.
+    if python_is_walrus_target(binder) {
+        return Some(BindingActivation {
+            kind: BindingKind::Local,
+            hoisting: HoistingClass::ScopeWide,
+            activation: scope,
+        });
+    }
     // A binder outside every form below is an ordinary assignment target --
     // the members of a module-level or block-level `a, b = ...` pattern list,
     // for example -- and Python's scope-categorical rule makes it a local of
@@ -1154,6 +1169,159 @@ fn python_binding_activation(binder: Node<'_>, scope: Range) -> Option<BindingAc
             hoisting: HoistingClass::ScopeWide,
             activation: scope,
         }),
+    }
+}
+
+/// Whether `binder` is the target name of a walrus (`named_expression`).
+fn python_is_walrus_target(binder: Node<'_>) -> bool {
+    binder.parent().is_some_and(|parent| {
+        parent.kind() == "named_expression" && parent.child_by_field_name("name") == Some(binder)
+    })
+}
+
+/// The owner of a walrus target among its enclosing scopes (PEP 572).
+///
+/// Comprehensions are not lexical-environment scopes here, so a walrus in a
+/// comprehension already reaches the enclosing execution scope. Default
+/// values, annotations and class bases are evaluated in the scope enclosing
+/// the definition, so a function, lambda or class owns the target only when
+/// its body contains it. An `except` clause is a Catch scope for its alias,
+/// but a walrus in its body is a local of the enclosing scope. The selected
+/// owner is answered only when the target is a plain local of it.
+///
+/// The directive names of each function and the iteration targets of each
+/// comprehension are collected once per file, when a walrus first needs them.
+struct PythonBindingScopeSelector<'a> {
+    source: &'a str,
+    /// Function node id -> the names its `global` and `nonlocal` statements
+    /// declare.
+    directive_names: HashMap<usize, HashSet<String>>,
+    /// Comprehension node id -> the names its `for` clauses bind.
+    iteration_targets: HashMap<usize, HashSet<String>>,
+}
+
+impl BindingScopeSelector for PythonBindingScopeSelector<'_> {
+    fn select(
+        &mut self,
+        binder: Node<'_>,
+        candidate: BindingScopeCandidate<'_>,
+    ) -> BindingScopeSelection {
+        if !python_is_walrus_target(binder) {
+            return BindingScopeSelection::Use;
+        }
+        let owner = match candidate {
+            BindingScopeCandidate::File { root } => root,
+            BindingScopeCandidate::Syntax(scope) => match scope.kind() {
+                "except_clause" => return BindingScopeSelection::Continue,
+                "function_definition" | "lambda" | "class_definition" => {
+                    let Some(body) = scope.child_by_field_name("body") else {
+                        return BindingScopeSelection::Unknown;
+                    };
+                    if !(body.start_byte() <= binder.start_byte()
+                        && binder.end_byte() <= body.end_byte())
+                    {
+                        return BindingScopeSelection::Continue;
+                    }
+                    scope
+                }
+                _ => return BindingScopeSelection::Unknown,
+            },
+        };
+        if self.walrus_is_plain_local(binder, owner) {
+            BindingScopeSelection::Use
+        } else {
+            BindingScopeSelection::Unknown
+        }
+    }
+}
+
+impl PythonBindingScopeSelector<'_> {
+    /// Whether a walrus target executed in `owner` binds an ordinary local
+    /// of it.
+    ///
+    /// It does not when CPython rejects it (PEP 572: in a comprehension
+    /// iterable, rebinding an enclosing comprehension's iteration target, or
+    /// in a comprehension executed in a class body), when it is in an
+    /// annotation (rejected when annotations are postponed or deferred, and
+    /// never executed in a function-local variable annotation), or when a
+    /// `global` or `nonlocal` directive of the owning function redirects the
+    /// write to another scope. The lexical environment does not model the
+    /// redirect, so the binding is left unknown rather than published as a
+    /// local.
+    fn walrus_is_plain_local(&mut self, binder: Node<'_>, owner: Node<'_>) -> bool {
+        // Python compares identifiers after NFKC normalization.
+        let name = python_receiver_canonical_name(binder, self.source);
+        let mut in_comprehension = false;
+        let mut current = binder;
+        while let Some(parent) = current.parent() {
+            if parent == owner {
+                break;
+            }
+            match parent.kind() {
+                // Every annotation, return type and type-alias side is a
+                // `type` node.
+                "type" => return false,
+                // Ask for the field only on the kind that uses it: a field
+                // lookup scans the parent's children.
+                "for_in_clause" if field_name_in_parent(parent, current) == Some("right") => {
+                    return false;
+                }
+                kind if is_comprehension(kind) => {
+                    in_comprehension = true;
+                    if self.iteration_targets(parent).contains(name.as_ref()) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            current = parent;
+        }
+        match owner.kind() {
+            "class_definition" => !in_comprehension,
+            "function_definition" => !self.directive_names(owner).contains(name.as_ref()),
+            _ => true,
+        }
+    }
+
+    fn iteration_targets(&mut self, comprehension: Node<'_>) -> &HashSet<String> {
+        let source = self.source;
+        self.iteration_targets
+            .entry(comprehension.id())
+            .or_insert_with(|| {
+                let mut names = HashSet::default();
+                visit_comprehension_iteration_targets(comprehension, source, |target| {
+                    names.insert(nfkc_normalize(target).into_owned());
+                });
+                names
+            })
+    }
+
+    /// The names the `global` and `nonlocal` statements of `function` declare.
+    /// The walk covers the function's own execution scope and skips nested
+    /// function, class and lambda bodies, which own their own directives.
+    fn directive_names(&mut self, function: Node<'_>) -> &HashSet<String> {
+        let source = self.source;
+        self.directive_names
+            .entry(function.id())
+            .or_insert_with(|| {
+                let mut names = HashSet::default();
+                let mut pending: Vec<Node<'_>> =
+                    function.child_by_field_name("body").into_iter().collect();
+                while let Some(node) = pending.pop() {
+                    if matches!(node.kind(), "global_statement" | "nonlocal_statement") {
+                        names.extend(
+                            named_children_iter(node)
+                                .filter(|name| name.kind() == "identifier")
+                                .map(|name| {
+                                    python_receiver_canonical_name(name, source).into_owned()
+                                }),
+                        );
+                        continue;
+                    }
+                    pending.extend(python_executable_scope_children(node));
+                }
+                names
+            })
     }
 }
 
@@ -2121,6 +2289,14 @@ impl StructuralSpec for PythonStructuralSpec {
         python_source_exports(root, source, step)
     }
 
+    fn binding_scope_selector<'a>(&'a self, source: &'a str) -> Box<dyn BindingScopeSelector + 'a> {
+        Box::new(PythonBindingScopeSelector {
+            source,
+            directive_names: HashMap::default(),
+            iteration_targets: HashMap::default(),
+        })
+    }
+
     fn binding_activation(&self, binder: Node<'_>, scope: Range) -> Option<BindingActivation> {
         python_binding_activation(binder, scope)
     }
@@ -2154,7 +2330,7 @@ impl StructuralSpec for PythonStructuralSpec {
         }
 
         crate::regex::embedded_facts_admitted(node, source, sink)?;
-        if node.kind() != "string" || !python_node_is_in_annotation(node) {
+        if node.kind() != "string" {
             return Ok(());
         }
 
@@ -2517,6 +2693,68 @@ impl StructuralSpec for PythonStructuralSpec {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#18508: metadata strings in Python annotations produced deferred type operands")]
+    fn quoted_annotation_type_operands() {
+        use brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink;
+        use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_tree_preorder};
+
+        for (annotation, expected) in [
+            (r#"Annotated[int, "Meta"]"#, &[][..]),
+            (r#"Annotated["User", "Meta"]"#, &["User"]),
+            (r#"Literal["Meta"]"#, &[]),
+            (r#"Outer["User"].Inner"#, &["User"]),
+            (r#"Outer["User"].Mid.Inner"#, &["User"]),
+            // Without parentheses tree-sitter recovers the second index as a separate list.
+            (r#"(Outer["User"]["Inner"])"#, &["User", "Inner"]),
+            (r#"Annotated[int, Outer["Meta"].Inner]"#, &[]),
+            (r#""Meta".__class__"#, &[]),
+            (r#""Meta"[0]"#, &[]),
+            (r#"("Meta").__class__"#, &[]),
+            (r#"("Meta")[0]"#, &[]),
+            (r#"tuple[*tuple["User"]]"#, &["User"]),
+            (r#"tuple[*Annotated["User", "Meta"]]"#, &["User"]),
+            (r#"Annotated["User", "Meta"] | None"#, &["User"]),
+            (r#""User" if flag else "Meta""#, &[]),
+            (r#"Callable[[*"User"], "Ret"]"#, &["User", "Ret"]),
+            (r#"(typing).Annotated[int, "Meta"]"#, &[]),
+            (r#"Annotated[(int, "Meta")]"#, &[]),
+            (r#"Annotated[(int, "User"), "Meta"]"#, &["User"]),
+            (r#"typing_extensions.Annotated[int, "Meta"]"#, &[]),
+            (r#"typing_extensions.Literal["Meta"]"#, &[]),
+            (r#"other.Annotated[int, "User"]"#, &["User"]),
+            (r#"other.Literal["User"]"#, &["User"]),
+            (r#"Annotated[int, Field(description="User")]"#, &[]),
+        ] {
+            let source = format!("x: {annotation}\n");
+            let tree = parse_python(&source);
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{annotation}: {}", root.to_sexp());
+            let mut sink = EmbeddedLeafSink::new(None);
+            walk_tree_preorder(root, true, |node| {
+                if node.kind() == "string" {
+                    PYTHON_STRUCTURAL_SPEC
+                        .embedded_leaf_facts(
+                            node,
+                            NormalizedKind::StringLiteral,
+                            &source,
+                            None,
+                            &mut sink,
+                        )
+                        .unwrap();
+                }
+                WalkControl::Continue
+            });
+            let facts = sink.finish();
+            let operands = facts
+                .iter()
+                .filter(|fact| fact.occurrence_role == Some(OccurrenceRole::TypeOperand))
+                .map(|fact| &source[fact.range.start_byte..fact.range.end_byte])
+                .collect::<Vec<_>>();
+            assert_eq!(operands, expected, "{annotation}: {}", root.to_sexp());
+        }
+    }
 
     #[test]
     fn collection_grammar_and_coverage() {
